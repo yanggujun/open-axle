@@ -46,7 +46,7 @@ interface SpecialKeyConfig {
 // The template is optional: when it is absent the interface still works, it
 // just cannot inject the cooperative ARIA helper script into the page.
 function loadAriaTemplate(): string {
-  const TEMPLATES_DIR = path.join(__dirname, 'runtime-templates');
+  const TEMPLATES_DIR = path.join(__dirname, 'templates');
   try {
     return fs.readFileSync(path.join(TEMPLATES_DIR, 'ariaInteractiveElements.js'), 'utf-8');
   } catch (error) {
@@ -130,6 +130,14 @@ export class ChromeInterface implements BrowserInterface {
         Runtime.enable(),
         Network.enable(),
       ]);
+
+      // Inject once right now as well. The loadEventFired hook below only
+      // fires on *future* navigations, so a page that was already loaded when
+      // we attached could never receive the helper. Kept fire-and-forget: a
+      // missing or broken template must never fail the connection.
+      this.injectAriaScript().catch((error) => {
+        console.warn('[ARIA] Initial injection skipped:', (error as Error).message);
+      });
 
       // Set up simple page load handler that injects the script
       Page.loadEventFired(async () => {
@@ -250,6 +258,207 @@ export class ChromeInterface implements BrowserInterface {
   }
 
   /**
+   * Guarantees that the page-side interactive element registry is present and
+   * current.
+   *
+   * clickElementByIndex / focusElementByIndex address elements through
+   * `window.interactiveElements[index]`, which is populated by the injected
+   * template (templates/ariaInteractiveElements.js). Three cases are handled:
+   *
+   *   1. the registry exists -> rebuild it through the template's own
+   *      createTextRepresentation();
+   *   2. the registry is gone (fresh document, post-navigation) and the
+   *      template asset is available -> re-inject the template;
+   *   3. no template asset at all -> install the inline equivalent below, so
+   *      index-based operations still work without the optional file.
+   *
+   * Refreshing rather than returning early is a correctness requirement: an
+   * index resolved against a stale array would make a click silently land on a
+   * different element than the one getPageInfo reported.
+   */
+  private async ensureInteractiveElements(): Promise<void> {
+    if (!this.client) throw new Error('Chrome not connected');
+    const { Runtime } = this.client;
+
+    const probe: any = await Runtime.evaluate({
+      expression:
+        '({ present: Array.isArray(window.interactiveElements), refreshable: typeof window.createTextRepresentation === "function" })',
+      returnByValue: true,
+    });
+
+    const state = probe && !probe.exceptionDetails && probe.result ? probe.result.value : null;
+
+    if (state && state.present === true) {
+      if (state.refreshable !== true) {
+        // Registry exists but the template's rebuild hook does not: use it as-is.
+        return;
+      }
+
+      const refreshed: any = await Runtime.evaluate({
+        expression:
+          '(function () { window.createTextRepresentation(); return Array.isArray(window.interactiveElements) ? window.interactiveElements.length : -1; })()',
+        returnByValue: true,
+      });
+
+      if (
+        refreshed &&
+        !refreshed.exceptionDetails &&
+        refreshed.result &&
+        typeof refreshed.result.value === 'number' &&
+        refreshed.result.value >= 0
+      ) {
+        return;
+      }
+
+      console.warn('[ARIA] Registry refresh failed; re-injecting the template');
+    }
+
+    // The registry is missing: prefer the real template so that element order
+    // never switches between two different implementations.
+    if (this.ariaScriptTemplate) {
+      try {
+        await this.injectAriaScript();
+
+        const injected: any = await Runtime.evaluate({
+          expression: 'Array.isArray(window.interactiveElements) ? window.interactiveElements.length : -1',
+          returnByValue: true,
+        });
+
+        const injectedCount =
+          injected && !injected.exceptionDetails && injected.result ? Number(injected.result.value) : -1;
+
+        if (Number.isInteger(injectedCount) && injectedCount >= 0) {
+          return;
+        }
+
+        console.warn('[ARIA] Template injection did not create the registry; using the inline fallback');
+      } catch (error) {
+        console.warn(
+          '[ARIA] Template injection failed; using the inline fallback:',
+          (error as Error).message
+        );
+      }
+    }
+
+    const expression = `(function () {
+      if (Array.isArray(window.interactiveElements)) return window.interactiveElements.length;
+
+      var SELECTOR = [
+        'a[href]',
+        'button',
+        'input',
+        'select',
+        'textarea',
+        '[role="button"]',
+        '[role="link"]',
+        '[role="textbox"]',
+        '[contenteditable=""]',
+        '[contenteditable="true"]',
+        '[tabindex]'
+      ].join(', ');
+
+      var MAX_ELEMENTS = 200;
+
+      function isVisible(el) {
+        var rect = el.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return false;
+        var style = window.getComputedStyle(el);
+        if (!style) return true;
+        return style.visibility !== 'hidden' && style.display !== 'none' && style.opacity !== '0';
+      }
+
+      function rebuild() {
+        var nodes = document.querySelectorAll(SELECTOR);
+        var found = [];
+        for (var i = 0; i < nodes.length && found.length < MAX_ELEMENTS; i++) {
+          if (isVisible(nodes[i])) found.push(nodes[i]);
+        }
+        window.interactiveElements = found;
+        return found;
+      }
+
+      window.refreshInteractiveElements = rebuild;
+
+      window.getInteractiveElements = function () {
+        var elements = rebuild();
+        var out = [];
+        for (var i = 0; i < elements.length; i++) {
+          var el = elements[i];
+          var label = el.innerText || el.value ||
+            el.getAttribute('aria-label') || el.getAttribute('placeholder') || '';
+          out.push({
+            index: i,
+            tag: String(el.tagName || '').toLowerCase(),
+            type: el.getAttribute('type') || undefined,
+            role: el.getAttribute('role') || undefined,
+            text: String(label).replace(/ {2,}/g, ' ').trim().slice(0, 120),
+            id: el.id || undefined,
+            name: el.getAttribute('name') || undefined,
+            href: el.getAttribute('href') || undefined
+          });
+        }
+        return out;
+      };
+
+      window.addEventListener('load', rebuild, true);
+      return rebuild().length;
+    })()`;
+
+    const response: any = await Runtime.evaluate({
+      expression,
+      returnByValue: true,
+    });
+
+    if (response && response.exceptionDetails) {
+      const details = response.exceptionDetails;
+      const message =
+        (details.exception && (details.exception.description || details.exception.value)) ||
+        details.text ||
+        'unknown error';
+      throw new Error('Failed to install the interactive element registry: ' + String(message));
+    }
+
+    if (!response || !response.result || typeof response.result.value !== 'number' || response.result.value < 0) {
+      throw new Error('Interactive element registry unavailable in the page context');
+    }
+  }
+
+  /**
+   * Waits until the inspected document reaches readyState === 'complete'.
+   *
+   * Page.navigate resolves as soon as the navigation is acknowledged, so a read
+   * issued immediately afterwards can still target the previous (or a
+   * partially built) document. Polling readyState avoids that race without
+   * relying on loadEventFired, which never fires for a page that was already
+   * loaded before the session attached.
+   */
+  private async waitForPageLoad(timeoutMs: number): Promise<void> {
+    if (!this.client) throw new Error('Chrome not connected');
+
+    const startedAt = Date.now();
+    const pollInterval = 100;
+
+    while (Date.now() - startedAt < timeoutMs) {
+      try {
+        const response: any = await this.client.Runtime.evaluate({
+          expression: 'document.readyState',
+          returnByValue: true,
+        });
+        if (response && !response.exceptionDetails && response.result && response.result.value === 'complete') {
+          return;
+        }
+      } catch {
+        // The execution context is swapped mid-navigation; retry on the next tick.
+      }
+      await new Promise((resolve) => setTimeout(resolve, pollInterval));
+    }
+
+    // Give up waiting but keep going: a page that never reaches 'complete'
+    // (long-polling, hanging sub-resource) should not fail the navigation.
+    console.warn('[Navigation] Timed out waiting for readyState === complete; reading the page as-is');
+  }
+
+  /**
    * Navigates to a URL and waits for page load
    */
   async navigate(url: string): Promise<NavigationResult> {
@@ -268,6 +477,11 @@ export class ChromeInterface implements BrowserInterface {
       ]);
 
       console.log('[Navigation] Navigation successful');
+
+      // Page.navigate only acknowledges the request: wait for the new document
+      // to finish loading, otherwise the reads below hit the old or a
+      // half-built DOM and come back empty.
+      await this.waitForPageLoad(NAVIGATION_TIMEOUT);
       
       const pageInfo = await this.getPageInfo();
       const pageState = await this.getPageState();
@@ -436,6 +650,22 @@ export class ChromeInterface implements BrowserInterface {
     if (!this.client) throw new Error('Chrome not connected');
     const { Runtime } = this.client;
 
+    // Same guard as clickElementByIndex: window.interactiveElements only exists
+    // once the page-side registry has been installed.
+    await this.ensureInteractiveElements();
+
+    const countResponse: any = await Runtime.evaluate({
+      expression: 'Array.isArray(window.interactiveElements) ? window.interactiveElements.length : 0',
+      returnByValue: true,
+    });
+    const available = countResponse && countResponse.result ? Number(countResponse.result.value) : 0;
+    if (!Number.isInteger(index) || index < 0 || index >= available) {
+      throw new Error(
+        'No interactive element at index ' + index + '; the page currently exposes ' + available +
+        ' element(s) (valid range: 0-' + Math.max(available - 1, 0) + '). Call getPageInfo to refresh the list.'
+      );
+    }
+
     // Get element and focus it
     const { result } = await Runtime.evaluate({
       expression: `
@@ -473,6 +703,23 @@ export class ChromeInterface implements BrowserInterface {
   async clickElementByIndex(index: number) {
     if (!this.client) throw new Error('Chrome not connected');
     const { Runtime } = this.client;
+
+    // The index addresses window.interactiveElements, which only exists once
+    // the page-side registry has been installed. Without this guard the page
+    // throw was the opaque "Cannot read properties of undefined (reading '13')".
+    await this.ensureInteractiveElements();
+
+    const countResponse: any = await Runtime.evaluate({
+      expression: 'Array.isArray(window.interactiveElements) ? window.interactiveElements.length : 0',
+      returnByValue: true,
+    });
+    const available = countResponse && countResponse.result ? Number(countResponse.result.value) : 0;
+    if (!Number.isInteger(index) || index < 0 || index >= available) {
+      throw new Error(
+        'No interactive element at index ' + index + '; the page currently exposes ' + available +
+        ' element(s) (valid range: 0-' + Math.max(available - 1, 0) + '). Call getPageInfo to refresh the list.'
+      );
+    }
 
     // Get element info and coordinates
     const elementInfo = await Runtime.evaluate({
@@ -752,11 +999,30 @@ export class ChromeInterface implements BrowserInterface {
     if (!this.client) throw new Error('Chrome not connected');
     const { Runtime } = this.client;
 
-    const result = await Runtime.evaluate({
-      expression: `document.querySelector('${selector}')?.textContent || ''`,
+    // JSON.stringify escapes quotes and backslashes in the selector, which the
+    // previous single-quote interpolation did not: a selector such as
+    // [data-title="it's"] produced a syntax error.
+    const expression =
+      '(function () { var el = document.querySelector(' + JSON.stringify(selector) + '); ' +
+      'return el ? String(el.textContent || \'\') : \'\'; })()';
+
+    const response: any = await Runtime.evaluate({
+      expression,
+      // Without returnByValue the primitive result arrives without a value at
+      // all, so this method used to return undefined even on success.
+      returnByValue: true,
     });
 
-    return result.result.value;
+    if (response && response.exceptionDetails) {
+      const details = response.exceptionDetails;
+      const message =
+        (details.exception && (details.exception.description || details.exception.value)) ||
+        details.text ||
+        'unknown error';
+      throw new Error('getElementText evaluation failed: ' + String(message));
+    }
+
+    return response && response.result ? response.result.value : '';
   }
 
   /**
@@ -771,18 +1037,141 @@ export class ChromeInterface implements BrowserInterface {
   }
 
   /**
-   * Gets semantic information about the page
+   * Gets semantic information about the page.
+   *
+   * The expression below is fully self-contained: it must never depend on a
+   * page-side helper that may not have been injected. The previous version
+   * called window.createTextRepresentation(), which is not defined anywhere in
+   * this codebase, so Runtime.evaluate threw a TypeError; because the CDP
+   * exceptionDetails was never inspected, this method resolved immediately
+   * with undefined and the caller saw an empty result instead of page content.
+   *
+   * Interactive elements are taken from the injected helper only when it is
+   * really available; otherwise they are scanned inline from the DOM. A CDP
+   * exceptionDetails response is surfaced as a thrown Error.
    */
   async getPageInfo() {
     if (!this.client) throw new Error('Chrome not connected');
     const { Runtime } = this.client;
 
-    const { result } = await Runtime.evaluate({
-      expression: 'window.createTextRepresentation(); window.textRepresentation || "Page text representation not available"',
-      returnByValue: true
+    // Install/refresh the page-side registry first so the indices reported
+    // below are guaranteed to be valid for clickElementByIndex /
+    // focusElementByIndex (both address window.interactiveElements[index]).
+    await this.ensureInteractiveElements();
+
+    // No backslash escapes are used inside this template literal: newlines are
+    // produced with String.fromCharCode(10), so the source handed to the page
+    // is identical no matter how this file is transpiled or escaped.
+    const expression = `(function () {
+      var NL = String.fromCharCode(10);
+      var MAX_TEXT = 20000;
+      var MAX_ELEMENTS = 200;
+
+      function visibleText() {
+        var body = document.body;
+        if (!body) return '';
+        var raw = body.innerText || body.textContent || '';
+        var lines = raw.split(NL)
+          .map(function (line) { return line.replace(/ {2,}/g, ' ').trim(); })
+          .filter(function (line) { return line.length > 0; });
+        var text = lines.join(NL);
+        if (text.length > MAX_TEXT) {
+          text = text.slice(0, MAX_TEXT) + NL + '...[truncated]';
+        }
+        return text;
+      }
+
+      function interactiveElements() {
+        // window.interactiveElements is the authoritative index source: the
+        // click/focus operations address window.interactiveElements[index].
+        // Entries are reported in that exact order and are NEVER filtered out,
+        // because filtering would renumber the list and silently retarget a
+        // later click to a different element.
+        if (Array.isArray(window.interactiveElements) && window.interactiveElements.length > 0) {
+          var registered = window.interactiveElements;
+          var described = [];
+          for (var r = 0; r < registered.length; r++) {
+            var node = registered[r];
+            var detached = !node || !node.isConnected;
+            var nodeLabel = detached
+              ? ''
+              : (node.innerText || node.value ||
+                 node.getAttribute('aria-label') || node.getAttribute('placeholder') || '');
+            described.push({
+              index: r,
+              detached: detached || undefined,
+              tag: detached ? '(detached)' : String(node.tagName || '').toLowerCase(),
+              type: detached ? undefined : (node.getAttribute('type') || undefined),
+              role: detached ? undefined : (node.getAttribute('role') || undefined),
+              text: String(nodeLabel).replace(/ {2,}/g, ' ').trim().slice(0, 120),
+              id: detached ? undefined : (node.id || undefined),
+              name: detached ? undefined : (node.getAttribute('name') || undefined),
+              href: detached ? undefined : (node.getAttribute('href') || undefined)
+            });
+          }
+          return described;
+        }
+
+        if (typeof window.getInteractiveElements === 'function') {
+          try {
+            var injected = window.getInteractiveElements();
+            if (injected) return injected;
+          } catch (e) { /* fall back to the inline DOM scan below */ }
+        }
+        var selector = 'a[href], button, input, select, textarea, [role="button"], [role="link"], [role="textbox"], [contenteditable=""], [contenteditable="true"], [tabindex]';
+        var nodes = document.querySelectorAll(selector);
+        var out = [];
+        for (var i = 0; i < nodes.length && out.length < MAX_ELEMENTS; i++) {
+          var el = nodes[i];
+          var rect = el.getBoundingClientRect();
+          var style = window.getComputedStyle(el);
+          if (rect.width <= 0 || rect.height <= 0) continue;
+          if (style.visibility === 'hidden' || style.display === 'none') continue;
+          var label = el.innerText || el.value ||
+            el.getAttribute('aria-label') || el.getAttribute('placeholder') || '';
+          out.push({
+            tag: String(el.tagName || '').toLowerCase(),
+            type: el.getAttribute('type') || undefined,
+            role: el.getAttribute('role') || undefined,
+            text: String(label).replace(/ {2,}/g, ' ').trim().slice(0, 120),
+            id: el.id || undefined,
+            name: el.getAttribute('name') || undefined,
+            href: el.getAttribute('href') || undefined
+          });
+        }
+        return out;
+      }
+
+      return JSON.stringify({
+        url: window.location.href,
+        title: document.title,
+        readyState: document.readyState,
+        text: visibleText(),
+        interactiveElements: interactiveElements()
+      }, null, 2);
+    })()`;
+
+    const response: any = await Runtime.evaluate({
+      expression,
+      returnByValue: true,
+      awaitPromise: true,
     });
 
-    return result.value;
+    if (response && response.exceptionDetails) {
+      const details = response.exceptionDetails;
+      const message =
+        (details.exception && (details.exception.description || details.exception.value)) ||
+        details.text ||
+        'unknown error';
+      throw new Error('getPageInfo evaluation failed: ' + String(message));
+    }
+
+    const value = response && response.result ? response.result.value : undefined;
+    if (value === undefined || value === null) {
+      throw new Error('getPageInfo returned no value from the page');
+    }
+
+    return value;
   }
 
   /**
@@ -892,11 +1281,23 @@ export class ChromeInterface implements BrowserInterface {
     if (!this.client) throw new Error('Chrome not connected');
     const { Runtime } = this.client;
 
-    const result = await Runtime.evaluate({
+    const response: any = await Runtime.evaluate({
       expression,
-      returnByValue: true
+      returnByValue: true,
+      // Resolve a promise returned by the expression instead of handing back
+      // an empty promise object.
+      awaitPromise: true,
     });
 
-    return result.result.value;
+    if (response && response.exceptionDetails) {
+      const details = response.exceptionDetails;
+      const message =
+        (details.exception && (details.exception.description || details.exception.value)) ||
+        details.text ||
+        'unknown error';
+      throw new Error('evaluate failed: ' + String(message));
+    }
+
+    return response && response.result ? response.result.value : undefined;
   }
 }

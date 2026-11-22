@@ -1,0 +1,373 @@
+/*
+ * vimTextPane.css - presentation for the vim view.
+ *
+ * Two groups of rules live here, both owned by src/vimTextPane.ts:
+ *
+ *   1. the header TOGGLE (src/viewSpace.ts builds the button, css paints the
+ *      pressed state it carries through aria-pressed / .active), and
+ *   2. the vim SURFACE itself - the absolutely positioned rows, the drawn
+ *      block/bar cursor and the command/status lines that src/vimTextPane.ts
+ *      renders for a text tab whose model has vim view on.
+ *
+ * They were originally appended to src/workingDir.css, which owns the rest of
+ * the view space. They live beside the module that emits these class names
+ * instead, the same way attachment.ts / diffView.ts keep their own stylesheets,
+ * so the whole vim feature (engine, pane, styles) reads as one unit.
+ *
+ * The pane deliberately reuses the .file-editor* class names for its DIALOG
+ * chrome, so the embedded-viewer rules in workingDir.css keep sizing it; only
+ * the pieces drawn here are styled in this file.
+ */
+
+/* ==========================================================================
+   HEADER TOGGLE
+   ========================================================================== */
+
+/* The toggle sits immediately LEFT of #view-space-modal. Unlike that one-shot
+   command it LATCHES, so it is the only header button with a pressed state:
+   aria-pressed carries it (src/viewSpace.ts paints it from the active MODEL's
+   own flag) and .active is toggled alongside for older engines.
+
+   It is deliberately a little LARGER than the 22px buttons beside it: the Vim
+   logo is a detailed mark and it turns to mush at the size of a stroke glyph.
+   The box grows to 26px so the icon can be 20px, and `align-items: center` from
+   .view-space-btn keeps it optically centred in the actions row - the row is
+   flex-end aligned, so the extra height does not shift the tabs. */
+.view-space-vim {
+  width: 26px;
+  height: 26px;
+}
+
+.view-space-vim svg {
+  display: block;
+  width: 20px;
+  height: 20px;
+}
+
+.view-space-vim[aria-pressed="true"],
+.view-space-vim.active {
+  color: var(--accent, #0a84ff);
+  background: var(--btn-active-bg, rgba(10, 132, 255, 0.16));
+}
+
+.view-space-vim[aria-pressed="true"]:hover,
+.view-space-vim.active:hover {
+  color: var(--accent, #0a84ff);
+  background: var(--btn-active-bg-hover, rgba(10, 132, 255, 0.28));
+}
+
+/* ==========================================================================
+   THE EDITING SURFACE
+   ========================================================================== */
+
+/* The pane stacks the SHARED path box (src/pathBox.ts, .path-box-inline), this
+   surface, the command line and the status line in one flex column, so the
+   surface must claim the leftover height - exactly what
+   .file-editor-inline .file-editor-surface does for the Monaco pane. Without
+   this the buffer would collapse to its content and the status line would ride
+   up under the path box. */
+.vim-pane-surface {
+  flex: 1 1 auto;
+  outline: none;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--editor-bg, var(--panel-body-bg, #1e1e1e));
+  font-family: Consolas, "Cascadia Mono", "Courier New", monospace;
+  font-size: 13px;
+  line-height: 19px;
+}
+
+/* The modifier that carries the keyboard focus must never paint a ring around
+   the whole panel, matching .file-editor-inline:focus-within. */
+.vim-pane-surface:focus,
+.vim-pane-surface:focus-within {
+  outline: none;
+}
+
+.vim-pane-scroll {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  overflow: auto;
+  /* SCROLLBAR FALLBACK for engines without ::-webkit-scrollbar (Firefox and
+     newer Chromium honour these).
+
+     'thin' is the closest the standard properties can get to the 14px bar the
+     ::-webkit- rules below draw and the 14px bar Monaco draws (see the
+     scrollbar block in src/fileEditor.ts). The two colours are the same vs-dark
+     slider pair: rgba(121,121,121,0.4) for the thumb and a transparent track,
+     because a painted track is something Monaco never draws either. */
+  scrollbar-width: thin;
+  scrollbar-color: rgba(121, 121, 121, 0.4) transparent;
+}
+
+/* ---- Scrollbar: ONE SPEC, TWO SURFACES ----
+
+   The vim pane scrolls with a real DOM element, Monaco scrolls with a bar it
+   paints itself, and until now the two disagreed: the pane got whatever
+   scrollbar the platform hands a div (a chunky light bar on Windows), while the
+   editor beside it drew Monaco's slim, shadowless overlay bar - so toggling VIM
+   VIEW visibly re-arranged the right edge of the same tab.
+
+   The rules below deliberately reproduce Monaco's vs-dark scrollbar instead of
+   inventing a house style: 14px wide (the verticalScrollbarSize pinned in
+   src/fileEditor.ts), a TRANSPARENT track, and the same slider greys - 
+   rgba(121,121,121,0.4) at rest, rgba(100,100,100,0.7) on hover, and
+   rgba(191,191,191,0.4) while dragged. Square corners and no shadow, matching
+   the useShadows: false above, so the bar reads as part of the surface rather
+   than a box drawn on top of it. */
+.vim-pane-scroll::-webkit-scrollbar {
+  width: 14px;
+  height: 14px;
+}
+
+.vim-pane-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.vim-pane-scroll::-webkit-scrollbar-thumb {
+  background-color: rgba(121, 121, 121, 0.4);
+  border: none;
+  border-radius: 0;
+  box-shadow: none;
+}
+
+.vim-pane-scroll::-webkit-scrollbar-thumb:hover {
+  background-color: rgba(100, 100, 100, 0.7);
+}
+
+.vim-pane-scroll::-webkit-scrollbar-thumb:active {
+  background-color: rgba(191, 191, 191, 0.4);
+}
+
+/* The two corner cells only exist once BOTH bars are on screen. Monaco leaves
+   that square empty, so an opaque one here would be the only visible seam. */
+.vim-pane-scroll::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+/* Sized to the WHOLE buffer (lines * row height) so the scrollbar is honest,
+   while only the visible window of rows is ever in the DOM.
+
+   This box also OWNS the gutter geometry, as two custom properties, so the
+   gutter column, the text viewport and the cursor cannot drift apart:
+
+     --vim-gutter-ch  digits the gutter must show; src/vimTextPane.ts writes it
+                      from the buffer length on every repaint (default 3).
+     --vim-gutter-w   the resulting width in pixels, computed the way Monaco
+                      computes its own gutter (see the GUTTER AGREEMENT note
+                      below): max(3, digits) characters of room for the
+                      numbers, and nothing else. The 8px this column does NOT
+                      add is the gap before the text, which .vim-pane-line
+                      supplies as its left padding - the same 8px Monaco
+                      reserves through lineDecorationsWidth in
+                      src/fileEditor.ts. */
+.vim-pane-sizer {
+  position: relative;
+  width: 100%;
+  --vim-gutter-ch: 3;
+  --vim-gutter-w: calc(max(var(--vim-gutter-ch), 3) * 1ch);
+}
+
+/* The text starts INSIDE the gutter's right edge, so line 1 begins where the
+   numbers end instead of underneath them. */
+.vim-pane-viewport {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: var(--vim-gutter-w);
+}
+
+/* ---- Line-number gutter ----
+
+   A column pinned to the left edge of the sizer, so it scrolls with the text
+   (both children of the same box) and needs no scroll synchronisation. Numbers
+   are right-aligned like the plain editor's, which is what makes a file whose
+   length crosses a power of ten stop shifting sideways.
+
+   GUTTER AGREEMENT (the plain view is Monaco, see src/fileEditor.ts):
+     - NO separator border. Monaco's vs-dark gutter is told apart from the text
+       by COLOUR alone, so the 1px --panel-border rule this column used to
+       carry made the vim view the only surface drawing a line down the file.
+       The width now ends exactly where the digits end for the same reason: the
+       8px of air before the text is .vim-pane-line's left padding, which is the
+       same 8px Monaco reserves through lineDecorationsWidth.
+     - The colours are Monaco's vs-dark values, not the palette defaults this
+       rule shipped with (#6e7681 / #c8c8c8 painted a colder, brighter column
+       than the editor beside it). The variables are kept so a host theme can
+       still override both surfaces coherently. */
+.vim-pane-gutter {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: var(--vim-gutter-w);
+  bottom: 0;
+  overflow: hidden;
+  user-select: none;
+  pointer-events: none;
+  color: var(--editor-gutter-fg, #858585);
+  background: var(--editor-gutter-bg, transparent);
+}
+
+.vim-pane-lineno {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 19px;
+  /* Flush against the column's right edge, i.e. flush against the 8px text
+     inset supplied by .vim-pane-line - the same place Monaco stops drawing a
+     number. Nothing is added on the right, and the column is already sized to
+     the digits it must show. */
+  padding: 0;
+  line-height: 19px;
+  text-align: right;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+/* The cursor's line reads brighter, the way an editor highlights the active
+   row's number - Monaco's vs-dark active line number, which is a lighter grey
+   rather than the accent, so the two views agree. */
+.vim-pane-lineno-current {
+  color: var(--editor-gutter-fg-current, #c6c6c6);
+}
+
+/* Numbers OFF (' :set nonumber'): collapse the column to nothing so the text
+   reclaims the full width. The cursor's left offset reads the same variable and
+   therefore follows automatically. */
+.vim-pane-no-gutter {
+  --vim-gutter-w: 0px;
+}
+
+.vim-pane-no-gutter .vim-pane-gutter {
+  display: none;
+}
+
+/* One row. The 8px left padding and 19px row height are repeated as PAD_X /
+   LINE_HEIGHT in src/vimTextPane.ts, which positions the cursor with them. */
+.vim-pane-line {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 19px;
+  padding: 0 8px;
+  line-height: 19px;
+  white-space: pre;
+  tab-size: 4;
+  color: var(--editor-fg, #d4d4d4);
+  overflow: hidden;
+}
+
+.vim-pane-sel {
+  background: var(--editor-selection-bg, rgba(38, 79, 120, 0.9));
+  color: inherit;
+}
+
+/* The cursor is DRAWN, not left to the browser: a block over the character in
+   normal/visual mode (Vim's own look) and a thin bar in insert/replace. */
+.vim-pane-cursor {
+  position: absolute;
+  width: 1ch;
+  height: 19px;
+  pointer-events: none;
+}
+
+.vim-pane-cursor-block {
+  background: var(--editor-cursor-bg, rgba(174, 175, 173, 0.5));
+}
+
+.vim-pane-cursor-bar {
+  width: 0;
+  background: transparent;
+  border-left: 2px solid var(--accent, #0a84ff);
+}
+
+/* Past the end of a line there is no character to invert; keeping the same
+   width stops the cursor from jumping a pixel shorter on an empty line. */
+.vim-pane-cursor-empty {
+  width: 1ch;
+}
+
+/* ==========================================================================
+   COMMAND LINE AND STATUS LINE
+   ========================================================================== */
+.vim-pane-cmdline {
+  flex: 0 0 auto;
+  min-height: 20px;
+  padding: 2px 8px;
+  font-family: Consolas, "Cascadia Mono", "Courier New", monospace;
+  font-size: 12px;
+  white-space: pre;
+  color: var(--editor-fg, #d4d4d4);
+  background: var(--editor-status-bg, rgba(0, 0, 0, 0.25));
+  border-top: 1px solid var(--panel-border, #333);
+}
+
+.vim-pane-status {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 22px;
+  padding: 0 8px;
+  font-size: 11px;
+  white-space: nowrap;
+  color: var(--editor-status-fg, #9d9d9d);
+  background: var(--editor-status-bg, rgba(0, 0, 0, 0.25));
+  border-top: 1px solid var(--panel-border, #333);
+  user-select: none;
+}
+
+.vim-pane-mode {
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--accent, #0a84ff);
+}
+
+.vim-pane-mode-insert,
+.vim-pane-mode-replace {
+  color: var(--editor-mode-insert, #89d185);
+}
+
+.vim-pane-mode-visual,
+.vim-pane-mode-visual-line {
+  color: var(--editor-mode-visual, #d7ba7d);
+}
+
+.vim-pane-mode-cmdline {
+  color: var(--editor-mode-cmdline, #c586c0);
+}
+
+.vim-pane-status-info {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.vim-pane-status-pos {
+  margin-left: auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* ==========================================================================
+   DIALOG CHROME EXTRAS
+   ========================================================================== */
+.vim-pane-spacer {
+  flex: 1 1 auto;
+}
+
+/* `.vim-pane-footer` used to live here: the bottom strip that held the pane's
+   Save button. Both went together (see the note in src/vimTextPane.ts) - an
+   embedded surface is closed by its view-space tab and saved with Ctrl/Cmd+S,
+   exactly like the embedded Monaco editor, which mounts no footer buttons
+   either, and the strip was making the vim view one row taller than the plain
+   view showing the same file. Leaving a selector nothing emits behind is the
+   quiet way dead CSS turns into a second source of truth, so it is deleted
+   rather than silenced. `.file-editor-footer` itself is untouched: the
+   FLOATING Monaco dialog still uses it, and `vim-pane-footer` was only ever
+   this pane's modifier on top of it. */

@@ -45,8 +45,13 @@ export interface PastedImage {
  */
 export interface AttachmentState {
   items: PastedImage[];
-  /** The 'Images' button on the controls bar (disabled while nothing is pending). */
+  /** The attachment icon button above the chat box (disabled while nothing is pending). */
   btn: HTMLButtonElement;
+  /**
+   * Small counter in the button's top-right corner showing how many images are
+   * pending. Hidden while the list is empty.
+   */
+  badge: HTMLElement;
   /** The popover listing the pending images (shown/hidden by `btn`). */
   popup: HTMLElement;
   /** The scrolling list inside the popover holding one row per image. */
@@ -196,6 +201,13 @@ export function renderAttachments(state: AttachmentState): void {
   }
   state.clearBtn.disabled = count === 0;
 
+  // Mirror the count in the small badge on the icon button so the pending
+  // images stay visible at a glance even while the popover is closed.
+  if (state.badge) {
+    state.badge.textContent = String(count);
+    state.badge.classList.toggle('hidden', count === 0);
+  }
+
   // Close the popover ONLY when the list just became empty. Otherwise leave
   // its open/closed state alone so removing one image keeps the popover open
   // for the next removal.
@@ -343,9 +355,21 @@ export function createAttachmentState(): { state: AttachmentState; button: HTMLB
   const btn = document.createElement('button');
   btn.type = 'button';
   btn.className = 'attachment-btn';
-  btn.textContent = 'Attachments';
   btn.title = 'No pasted attachments';
   btn.disabled = true;
+
+  // The button is an ICON button (paperclip) so it lines up with the other
+  // chat-input tool icons; the count of pending images is shown as a small
+  // badge in its top-right corner instead of in the label text.
+  btn.innerHTML =
+    '<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false" ' +
+    'fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">' +
+    '<path d="M20.4 11.6 L12.3 19.7 A5 5 0 0 1 5.2 12.6 L13.9 3.9 A3.4 3.4 0 0 1 18.7 8.7 L10.4 17 A1.8 1.8 0 0 1 7.8 14.4 L15.6 6.6"/>' +
+    '</svg>';
+
+  const badge = document.createElement('span');
+  badge.className = 'attachment-badge hidden';
+  btn.appendChild(badge);
 
   const popup = document.createElement('div');
   popup.className = 'attachment-popup hidden';
@@ -367,7 +391,7 @@ export function createAttachmentState(): { state: AttachmentState; button: HTMLB
   popup.appendChild(list);
   popup.appendChild(footer);
 
-  const state: AttachmentState = { items: [], btn, popup, list, clearBtn };
+  const state: AttachmentState = { items: [], btn, badge, popup, list, clearBtn };
 
   // stopPropagation keeps the module-level outside-click handler from
   // immediately re-closing the popover the button just opened.
@@ -425,6 +449,529 @@ if (typeof window !== 'undefined') {
 document.addEventListener('click', (ev: MouseEvent) => {
   const target = ev.target as Node | null;
   for (const state of attachmentsByModel.values()) {
+    if (!state || !state.popup || !state.btn) continue;
+    if (state.popup.classList.contains('hidden')) continue;
+    if (state.popup.contains(target)) continue;
+    if (state.btn.contains(target)) continue;
+    state.popup.classList.add('hidden');
+  }
+});
+
+/* ============================================================
+   'Previous response id' control (Responses API chaining)
+   ------------------------------------------------------------
+   A second ICON button in the chat box's top-left tool row, right next to the
+   paperclip. Clicking it opens a small popover with ONE text input where the
+   user pastes a previous response id (e.g. 'resp_abc123'). The value travels
+   renderer -> preload -> main -> agent.talk on send (see doSend in
+   renderer.ts) and is CLEARED once the message has been sent, so the next send
+   starts a fresh conversation unless the user enters an id again.
+   ============================================================ */
+
+/** One chat box's 'previous response id' control. */
+export interface PrevRespIdState {
+  /** The icon button in the tool row. */
+  btn: HTMLButtonElement;
+  /** The popover holding the input (shown/hidden by `btn`). */
+  popup: HTMLElement;
+  /** The text input where the id is typed/pasted. */
+  input: HTMLInputElement;
+  /** Small 'an id is set' dot in the button's top-right corner. */
+  dot: HTMLElement;
+  /** The 'Clear' button in the popover footer. */
+  clearBtn: HTMLButtonElement;
+  /**
+   * Whether this model can actually USE a previous response id, i.e. whether
+   * it talks to the Responses API. When false the icon button still opens the
+   * popover (so the feature is discoverable), but the input is disabled and
+   * nothing can be typed into it.
+   */
+  enabled: boolean;
+}
+
+// Per-model control state, so each tab keeps its own previous response id.
+const prevRespByModel = new Map<string, PrevRespIdState>();
+
+/** True when the state currently holds a non-empty id. */
+export function hasPrevRespId(state: PrevRespIdState): boolean {
+  return !!state && state.input.value.trim().length > 0;
+}
+
+/**
+ * Sync the button, its dot and the footer with the input's current value.
+ * Called on every keystroke and after set/clear, so the UI always mirrors the
+ * real state (accent tint + dot only while an id is present).
+ */
+export function refreshPrevRespId(state: PrevRespIdState): void {
+  if (!state) return;
+  const enabled = state.enabled !== false;
+  const has = enabled && hasPrevRespId(state);
+  state.btn.classList.toggle('prev-resp-active', has);
+  if (!enabled) {
+    state.btn.title = 'Previous response id (model does not use the Responses API)';
+  } else {
+    state.btn.title = has
+      ? `Previous response id: ${state.input.value.trim()}`
+      : 'Set a previous response id';
+  }
+  // The Clear button only makes sense when an id can actually be held.
+  state.clearBtn.disabled = !has || !enabled;
+  if (state.dot) state.dot.classList.toggle('hidden', !has);
+}
+
+/** Programmatically set the id (does not send anything). */
+export function setPrevRespId(state: PrevRespIdState, id: string): void {
+  // A model that does not use the Responses API can never hold an id.
+  if (!state || state.enabled === false) return;
+  state.input.value = id ?? '';
+  refreshPrevRespId(state);
+}
+
+/** Clear the id (called after a send, and by the popover's 'Clear' button). */
+export function clearPrevRespId(state: PrevRespIdState): void {
+  if (!state) return;
+  state.input.value = '';
+  refreshPrevRespId(state);
+}
+
+/**
+ * Show/hide the popover. Opening focuses and selects the current id — but only
+ * when the control is ENABLED: for a model that does not use the Responses API
+ * the popover still opens (so the feature is discoverable), it just has no
+ * editable field to focus.
+ */
+export function togglePrevRespIdPopup(state: PrevRespIdState): void {
+  if (!state || !state.popup) return;
+  const isHidden = state.popup.classList.contains('hidden');
+  state.popup.classList.toggle('hidden');
+  if (isHidden && state.enabled !== false) {
+    state.input.focus();
+    state.input.select();
+  } else {
+    // Closing the popover takes its menu with it, so no orphan child and no
+    // dismissal listener outlives the popover.
+    hidePrevRespMenu();
+  }
+}
+
+/* ---- Copy / Cut / Paste menu for the id field ------------------------------
+   The popover holds a NATIVE <input type="text">, so Ctrl+C / Ctrl+X / Ctrl+V
+   already work: those are Chromium's own editing commands and nothing in this
+   app intercepts them (no global keydown handler swallows c/x/v -- the chat
+   renderer's document listener only watches for Escape to close the image
+   overlay).
+
+   What was genuinely MISSING is the right-click menu: an Electron page has no
+   built-in context menu, so a right click on the id did nothing at all. The
+   menu below restores exactly the three editing actions the field needs and
+   nothing more.
+
+   It is ONE shared instance, appended INSIDE the popover -- so the popover's
+   outside-click handler (which only closes when the click lands outside the
+   popup) never dismisses the popover while the user is picking a menu item --
+   and absolutely positioned against it. Every dismissal listener is torn down
+   when it closes. */
+
+let prevRespMenuEl: HTMLElement | null = null;
+let prevRespMenuCleanup: (() => void) | null = null;
+
+/**
+ * Remove the menu, if any, and detach its dismissal listeners.
+ *
+ * @returns true when a menu was actually open, so the caller (the Escape key)
+ *   can tell 'the Escape closed the menu' from 'the Escape should close the
+ *   popover'.
+ */
+export function hidePrevRespMenu(): boolean {
+  const wasOpen = !!prevRespMenuEl;
+  if (prevRespMenuCleanup) {
+    prevRespMenuCleanup();
+    prevRespMenuCleanup = null;
+  }
+  if (prevRespMenuEl && prevRespMenuEl.parentNode) {
+    prevRespMenuEl.parentNode.removeChild(prevRespMenuEl);
+  }
+  prevRespMenuEl = null;
+  return wasOpen;
+}
+
+/**
+ * The field's current selection. An <input> keeps its selection in
+ * selectionStart/selectionEnd (window.getSelection() does NOT see inside a
+ * form field), which is also why the menu reads it here instead of from the
+ * document selection.
+ */
+function prevRespSelection(input: HTMLInputElement): {
+  start: number;
+  end: number;
+  text: string;
+} {
+  const start = input.selectionStart ?? 0;
+  const end = input.selectionEnd ?? 0;
+  return { start, end, text: end > start ? input.value.slice(start, end) : '' };
+}
+
+/** Write text to the clipboard (async Clipboard API, execCommand fallback). */
+async function writeClipboardText(text: string): Promise<boolean> {
+  if (!text) return false;
+  const nav = navigator as Navigator & { clipboard?: { writeText(t: string): Promise<void> } };
+  if (nav.clipboard && typeof nav.clipboard.writeText === 'function') {
+    try {
+      await nav.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall through to the legacy path below.
+    }
+  }
+
+  // Legacy fallback: a throwaway textarea the browser can copy FROM.
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.style.position = 'fixed';
+  ta.style.top = '-1000px';
+  ta.style.opacity = '0';
+  document.body.appendChild(ta);
+  ta.select();
+  let ok = false;
+  try {
+    ok = document.execCommand('copy');
+  } catch {
+    ok = false;
+  }
+  document.body.removeChild(ta);
+  return ok;
+}
+
+/** Read the clipboard (async Clipboard API only; null when unavailable). */
+async function readClipboardText(): Promise<string | null> {
+  const nav = navigator as Navigator & { clipboard?: { readText(): Promise<string> } };
+  if (!nav.clipboard || typeof nav.clipboard.readText !== 'function') return null;
+  try {
+    return await nav.clipboard.readText();
+  } catch {
+    // Reading needs permission / a user gesture: the caller falls back.
+    return null;
+  }
+}
+
+/**
+ * Replace the field's selected range with `text` (empty = delete) and put the
+ * caret after the insertion. Dispatching 'input' keeps the button, its dot and
+ * the Clear button in sync through the existing listener.
+ */
+function replacePrevRespSelection(state: PrevRespIdState, text: string): void {
+  const input = state.input;
+  const { start, end } = prevRespSelection(input);
+  input.value = input.value.slice(0, start) + text + input.value.slice(end);
+  const caret = start + text.length;
+  input.focus();
+  try {
+    input.setSelectionRange(caret, caret);
+  } catch {
+    // setSelectionRange can throw on some input types; the value is already set.
+  }
+  input.dispatchEvent(new Event('input', { bubbles: true }));
+}
+
+/**
+ * Open the Copy / Cut / Paste menu at the pointer, clamped inside the popover.
+ *
+ * Entries that cannot apply are DISABLED rather than hidden, so the menu always
+ * shows the same three actions: Copy and Cut need a selection, and everything
+ * needs an editable (enabled) field.
+ */
+function showPrevRespMenu(state: PrevRespIdState, ev: MouseEvent): void {
+  hidePrevRespMenu();
+  if (!state || state.enabled === false || state.input.disabled) return;
+
+  const input = state.input;
+  const hasSelection = prevRespSelection(input).text.length > 0;
+
+  const menu = document.createElement('div');
+  menu.className = 'prev-resp-menu';
+  menu.setAttribute('role', 'menu');
+
+  const addItem = (label: string, hint: string, enabled: boolean, action: () => void): void => {
+    const item = document.createElement('button');
+    item.type = 'button';
+    item.className = 'prev-resp-menu-item';
+    item.textContent = label;
+    item.title = hint;
+    item.setAttribute('role', 'menuitem');
+    if (!enabled) {
+      item.disabled = true;
+      item.classList.add('disabled');
+    } else {
+      item.addEventListener('click', (e: MouseEvent) => {
+        e.stopPropagation();
+        hidePrevRespMenu();
+        action();
+      });
+    }
+    menu.appendChild(item);
+  };
+
+  addItem(
+    'Copy',
+    hasSelection ? 'Copy the selected text' : 'Select part of the id first',
+    hasSelection,
+    () => {
+      void writeClipboardText(prevRespSelection(input).text);
+    }
+  );
+
+  addItem(
+    'Cut',
+    hasSelection ? 'Cut the selected text' : 'Select part of the id first',
+    hasSelection,
+    () => {
+      const text = prevRespSelection(input).text;
+      if (!text) return;
+      void writeClipboardText(text);
+      replacePrevRespSelection(state, '');
+    }
+  );
+
+  addItem(
+    'Paste',
+    'Paste the clipboard content into the id',
+    true,
+    () => {
+      void (async () => {
+        const text = await readClipboardText();
+        if (text !== null) {
+          replacePrevRespSelection(state, text);
+          return;
+        }
+        // Clipboard read refused: let the browser paste into the focused field.
+        input.focus();
+        try {
+          document.execCommand('paste');
+        } catch {
+          // Nothing else to try; the keyboard shortcut still works.
+        }
+        refreshPrevRespId(state);
+      })();
+    }
+  );
+
+  state.popup.appendChild(menu);
+  prevRespMenuEl = menu;
+
+  // Position at the pointer, relative to the popover (the menu is absolutely
+  // positioned inside it) and clamped so it never spills out of the popover.
+  const popupRect = state.popup.getBoundingClientRect();
+  const menuRect = menu.getBoundingClientRect();
+  const pad = 4;
+  let left = ev.clientX - popupRect.left;
+  let top = ev.clientY - popupRect.top;
+  if (left + menuRect.width > popupRect.width - pad) {
+    left = popupRect.width - menuRect.width - pad;
+  }
+  if (top + menuRect.height > popupRect.height - pad) {
+    top = popupRect.height - menuRect.height - pad;
+  }
+  menu.style.left = Math.max(pad, left) + 'px';
+  menu.style.top = Math.max(pad, top) + 'px';
+
+  // Dismiss on an outside press, Escape, a scroll, a resize or a lost focus.
+  // The outside press is watched on Mousedown so the menu disappears as soon as
+  // the user starts interacting elsewhere, not one click later.
+  const onDown = (e: MouseEvent): void => {
+    if (prevRespMenuEl && !prevRespMenuEl.contains(e.target as Node)) hidePrevRespMenu();
+  };
+  const onKey = (e: KeyboardEvent): void => {
+    if (e.key !== 'Escape') return;
+    // Consume the Escape so the input's own handler does not ALSO close the
+    // popover: the first Escape closes the menu, the next one the popover.
+    if (hidePrevRespMenu()) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+  };
+  const onAway = (): void => {
+    hidePrevRespMenu();
+  };
+  document.addEventListener('mousedown', onDown, true);
+  document.addEventListener('keydown', onKey, true);
+  document.addEventListener('scroll', onAway, true);
+  window.addEventListener('resize', onAway, false);
+  window.addEventListener('blur', onAway, false);
+
+  prevRespMenuCleanup = () => {
+    document.removeEventListener('mousedown', onDown, true);
+    document.removeEventListener('keydown', onKey, true);
+    document.removeEventListener('scroll', onAway, true);
+    window.removeEventListener('resize', onAway, false);
+    window.removeEventListener('blur', onAway, false);
+  };
+}
+
+/**
+ * Build the 'previous response id' button + popover DOM and return the new
+ * state together with the two nodes to insert into the chat box. The caller
+ * appends `button` to the tool row and `popup` to .input-area.
+ */
+export function createPrevRespIdState(options?: { enabled?: boolean }): {
+  state: PrevRespIdState;
+  button: HTMLButtonElement;
+  popup: HTMLElement;
+} {
+  // A model that does not use the Responses API has no use for this id, so its
+  // input is rendered disabled (the button still opens the popover, which then
+  // explains why the field cannot be edited).
+  const enabled = options?.enabled !== false;
+
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'prev-resp-btn';
+  btn.title = 'Set a previous response id';
+
+  // Reply-arrow glyph: reads as 'continue from an earlier response'.
+  btn.innerHTML =
+    '<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false" ' +
+    'fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">' +
+    '<polyline points="9 14 4 9 9 4"/>' +
+    '<path d="M4 9h9.5a5.5 5.5 0 0 1 0 11H12"/>' +
+    '</svg>';
+
+  const dot = document.createElement('span');
+  dot.className = 'prev-resp-dot hidden';
+  btn.appendChild(dot);
+
+  const popup = document.createElement('div');
+  popup.className = 'prev-resp-popup hidden';
+  if (!enabled) popup.classList.add('prev-resp-disabled');
+
+  const label = document.createElement('label');
+  label.className = 'prev-resp-label';
+  label.textContent = 'Previous response id';
+
+  const input = document.createElement('input');
+  input.type = 'text';
+  input.className = 'prev-resp-input';
+  input.placeholder = 'resp_...';
+  input.spellcheck = false;
+  input.autocomplete = 'off';
+  input.setAttribute('aria-label', 'Previous response id');
+  // The icon stays clickable either way; only the FIELD is shut off when the
+  // model cannot use a previous response id.
+  input.disabled = !enabled;
+
+  const hint = document.createElement('p');
+  hint.className = 'prev-resp-hint';
+  hint.textContent = enabled
+    ? 'Chains this message to an earlier response (Responses API). Cleared after sending.'
+    : 'Unavailable: this model does not use the Responses API.';
+
+  const footer = document.createElement('div');
+  footer.className = 'prev-resp-footer';
+
+  const clearBtn = document.createElement('button');
+  clearBtn.type = 'button';
+  clearBtn.className = 'prev-resp-clear';
+  clearBtn.textContent = 'Clear';
+  clearBtn.title = 'Remove the previous response id';
+  clearBtn.disabled = true;
+
+  footer.appendChild(clearBtn);
+
+  const field = document.createElement('div');
+  field.className = 'prev-resp-field';
+  field.appendChild(label);
+  field.appendChild(input);
+
+  popup.appendChild(field);
+  popup.appendChild(hint);
+  popup.appendChild(footer);
+
+  const state: PrevRespIdState = { btn, popup, input, dot, clearBtn, enabled };
+  // Prime the button title / dot / Clear state so they are correct before the
+  // popover is ever opened.
+  refreshPrevRespId(state);
+
+  // stopPropagation keeps the module-level outside-click handler below from
+  // immediately re-closing the popover the button just opened.
+  btn.addEventListener('click', (e: MouseEvent) => {
+    e.stopPropagation();
+    togglePrevRespIdPopup(state);
+  });
+  input.addEventListener('input', () => refreshPrevRespId(state));
+
+  // Right-click offers Copy / Cut / Paste. An Electron page has NO built-in
+  // context menu, which is why right-clicking the id used to do nothing at all.
+  // preventDefault is only taken when the field is editable: a disabled field
+  // must keep whatever default the platform gives it.
+  input.addEventListener('contextmenu', (e: MouseEvent) => {
+    if (state.enabled === false || input.disabled) return;
+    e.preventDefault();
+    e.stopPropagation();
+    showPrevRespMenu(state, e);
+  });
+
+  input.addEventListener('keydown', (e: KeyboardEvent) => {
+    // The id is only USED when the message is sent, so Enter/Escape just close
+    // the popover (and never bubble into the chat box's send handler).
+    // When the right-click menu is open, its own capture-phase handler has
+    // already consumed Escape -- the first Escape closes the menu, the next one
+    // closes the popover.
+    if (e.key === 'Enter' || e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      hidePrevRespMenu();
+      state.popup.classList.add('hidden');
+      state.btn.focus();
+    }
+  });
+  clearBtn.addEventListener('click', (e: MouseEvent) => {
+    e.stopPropagation();
+    clearPrevRespId(state);
+    state.input.focus();
+  });
+
+  return { state, button: btn, popup };
+}
+
+/** Register a model's control state so it can be resolved by name. */
+export function registerPrevRespId(modelName: string, state: PrevRespIdState): void {
+  if (!modelName) return;
+  prevRespByModel.set(modelName, state);
+}
+
+/** The previous response id for a model ('' when none is set). */
+export function getPrevRespId(modelName?: string): string {
+  const name = modelName ?? activeModelName ?? undefined;
+  const state = name ? prevRespByModel.get(name) : undefined;
+  return state ? state.input.value.trim() : '';
+}
+
+/** Forget a model's control state (its panel/DOM was destroyed). */
+export function disposePrevRespId(modelName: string): void {
+  const state = prevRespByModel.get(modelName);
+  if (state) {
+    state.input.value = '';
+    state.popup.classList.add('hidden');
+  }
+  // The menu lives INSIDE the popover, so removing the panel would take the
+  // element away while its document/window listeners stayed armed. Close it
+  // properly here.
+  hidePrevRespMenu();
+  prevRespByModel.delete(modelName);
+}
+
+/** Forget EVERY model's control state (all panels are being rebuilt). */
+export function clearAllPrevRespIds(): void {
+  for (const modelName of Array.from(prevRespByModel.keys())) {
+    disposePrevRespId(modelName);
+  }
+}
+
+// One shared outside-click listener dismisses any OPEN 'previous response id'
+// popover when the click lands outside that popover and outside its own button.
+// (The button itself stopPropagates its click so opening is never undone.)
+document.addEventListener('click', (ev: MouseEvent) => {
+  const target = ev.target as Node | null;
+  for (const state of prevRespByModel.values()) {
     if (!state || !state.popup || !state.btn) continue;
     if (state.popup.classList.contains('hidden')) continue;
     if (state.popup.contains(target)) continue;

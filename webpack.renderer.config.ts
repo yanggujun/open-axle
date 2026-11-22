@@ -76,7 +76,22 @@ export const rendererConfig: Configuration = {
         'sql',
         'c',
         'cpp',
-        'ini'
+        'ini',
+        // Extra grammars the vim pane can resolve (see EXTENSION_LANGUAGE in
+        // src/vimHighlight.ts). A language missing from this list is simply not
+        // registered in the bundle, which used to leave those files uncoloured
+        // with no visible reason.
+        'bat',
+        'lua',
+        'r',
+        'dart',
+        'groovy',
+        'graphql',
+        'proto',
+        'hcl',
+        'coffee',
+        'objective-c',
+        'dockerfile'
       ],
       features: ['!gotoSymbol'],
       filename: 'monaco-[name].worker.js'

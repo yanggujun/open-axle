@@ -32,10 +32,24 @@
  */
 
 import { openFileEditor } from './fileEditor';
-import { buildPathBox, setPathBoxOpenHandler } from './pathBox';
+import { enterSearchInVisiblePathBox, setPathBoxOpenHandler } from './pathBox';
 import type { PathBoxHandle } from './pathBox';
+// ONE markdown-it configuration, shared with the chat log (src/renderer.ts), so
+// a .md file previewed here renders exactly as the same text does in the chat.
+import { renderMarkdownHtml } from './markdown';
 import type { FileEditorSaveResult } from './fileEditor';
 import { openImageViewer } from './imageViewer';
+// VIM VIEW: the modal-editor surface mounted for text tabs while the model's
+// vim toggle is on. It mirrors the openFileEditor contract (same options, same
+// handle), so this module can pick either surface without knowing which one it
+// mounted.
+import { openVimTextPane, buildVimLogoSvg } from './vimTextPane';
+// The per-file-type SVG artwork the right-dock Files tab already paints on its
+// rows (src/filesTab.ts). Reused here so a tab in this area is identifiable at a
+// glance by the SAME mark the file carries in the tree it was opened from,
+// instead of only by its name. getFileIcon() returns a plain SVG document
+// string resolved per file name and then per extension, with its own fallback.
+import { getFileIcon } from './fileIcons';
 
 // ---------------------------------------------------------------------------
 // Renderer bridge used by the file path box
@@ -53,8 +67,26 @@ interface ViewSpaceBridge {
   // (PathBoxBridge) when the searchable path box became ONE shared control: the
   // box mounted by this area, by the code editor and by the image preview is
   // the same object, so exactly one module owns the query and its base
-  // directory. What stays here are the two READ methods openSearchResult still
-  // needs after a match is picked.
+  // directory. What stays here are the READ methods openSearchResult needs
+  // after a match is picked - plus the CLASSIFIER that tells it which one to
+  // use.
+  /**
+   * Ask MAIN what kind of file this is: 'image', 'text', or neither.
+   *
+   * Only main can sniff bytes - this module must not import
+   * src/common/common.ts, which pulls in fs and ssh2 - so the extension tables
+   * mirrored in this file are blind to a text file whose extension is unlisted
+   * or absent (Makefile, .gitignore, README, ...). This channel runs the
+   * byte-sniffing classifier in main and is therefore the AUTHORITY on whether
+   * a picked search result can be opened at all.
+   *
+   * OPTIONAL on purpose: a bridge that does not offer it simply leaves the
+   * mirrored tables in charge, exactly as before this channel existed.
+   */
+  canViewFile?(
+    filePath: string,
+    modelName?: string
+  ): Promise<{ viewable: boolean; kind?: 'image' | 'text' | ''; reason?: string; }>;
   /** Read a file as RAW text (no code fence) so a view-only tab can show it. */
   readFileRaw(
     filePath: string,
@@ -101,8 +133,18 @@ function baseNameOf(filePath: string): string {
   return cut >= 0 ? filePath.slice(cut + 1) : filePath;
 }
 
-/** Which viewer a file needs. */
-export type ViewFileKind = 'text' | 'image';
+/**
+ * Which viewer a file needs.
+ *
+ *   'text'      Monaco, read-only or editable (code, JSON, plain text, ...)
+ *   'image'     the picture viewer (raster images and SVG bytes)
+ *   'markdown'  RENDERED markdown: the .md source is turned into formatted
+ *               HTML by the shared markdown-it configuration (src/markdown.ts)
+ *               instead of being shown as source in Monaco. The 'View' action
+ *               asks for this kind; 'Edit' still opens the same file as 'text'
+ *               so the source stays editable.
+ */
+export type ViewFileKind = 'text' | 'image' | 'markdown';
 
 /** A file to show, with its payload already loaded by the caller. */
 export interface ViewSpaceEntry {
@@ -114,7 +156,10 @@ export interface ViewSpaceEntry {
   kind: ViewFileKind;
   /** Text files: open view-only instead of editable. */
   readOnly?: boolean;
-  /** Text files: the initial buffer. */
+  /**
+   * Text files: the initial buffer.
+   * Markdown files: the .md SOURCE, which this area renders to formatted HTML.
+   */
   content?: string;
   /** Text files: persist the edited buffer (omitted for view-only tabs). */
   save?: (content: string) => Promise<FileEditorSaveResult>;
@@ -176,6 +221,20 @@ function extensionOf(filePath: string): string {
 }
 
 /**
+ * True when the extension names a RASTER image: bytes only a picture viewer
+ * can make sense of.
+ *
+ * This is the NARROW half of {@link isImageFilePath}: it deliberately leaves
+ * SVG out, because an SVG is also XML text that Monaco can open, edit and save.
+ * Callers that must refuse a file it cannot possibly render as characters (the
+ * text branch of {@link openInViewSpace}) test THIS one, while callers asking
+ * 'is there a picture here?' test the union below.
+ */
+export function isRasterImagePath(filePath: string): boolean {
+  return RASTER_IMAGE_EXTENSIONS.has(extensionOf(filePath));
+}
+
+/**
  * True when this area can draw the file as a PICTURE.
  *
  * That is any raster image, plus SVG: the main process serves SVG bytes
@@ -183,8 +242,7 @@ function extensionOf(filePath: string): string {
  * the image viewer can render it even though its source is XML.
  */
 export function isImageFilePath(filePath: string): boolean {
-  const ext = extensionOf(filePath);
-  return RASTER_IMAGE_EXTENSIONS.has(ext) || PICTURE_ONLY_IMAGE_EXTENSIONS.has(ext);
+  return isRasterImagePath(filePath) || PICTURE_ONLY_IMAGE_EXTENSIONS.has(extensionOf(filePath));
 }
 
 /**
@@ -204,6 +262,20 @@ export function isTextFilePath(filePath: string): boolean {
 }
 
 /**
+ * True when this area can RENDER the file as formatted markdown.
+ *
+ * Only .md and .markdown: those are the extensions whose whole purpose is to
+ * be rendered, so the 'View' action turns them into formatted HTML (headings,
+ * lists, tables, highlighted code) instead of showing the source. They stay in
+ * STRUCTURED_TEXT_EXTENSIONS as well, because isTextFilePath must keep saying
+ * yes for them: 'Edit' still opens a .md file as editable source in Monaco.
+ */
+export function isMarkdownFilePath(filePath: string): boolean {
+  const ext = extensionOf(filePath);
+  return ext === '.md' || ext === '.markdown';
+}
+
+/**
  * The PREFERRED viewer for a file: 'image', 'text', or an empty verdict when
  * this area cannot show it at all.
  *
@@ -218,6 +290,11 @@ export function isTextFilePath(filePath: string): boolean {
  * so it defers to the verdict the caller already obtained instead of guessing.
  */
 export function classifyViewFile(filePath: string): ViewFileKind | '' {
+  // Markdown FIRST: a .md file is also a text file (its source is editable),
+  // but the PREFERRED way to show it is the rendered document. The 'View'
+  // action reads this verdict, so without this branch a README would open as
+  // source in Monaco - which is exactly the behaviour being fixed here.
+  if (isMarkdownFilePath(filePath)) return 'markdown';
   if (isImageFilePath(filePath)) return 'image';
   if (isTextFilePath(filePath)) return 'text';
   return '';
@@ -261,6 +338,25 @@ interface ViewTab {
   readOnly: boolean;
   /** Retained so the header action can re-open this file in a modal dialog. */
   entry: ViewSpaceEntry;
+  /**
+   * The text this tab's buffer was last PERSISTED as, carried across a vim-view
+   * toggle.
+   *
+   * Switching between Monaco and the vim pane REPLACES the surface, and the new
+   * one is seeded with the live buffer. Without the matching baseline it would
+   * treat those already-edited bytes as saved, drop the unsaved marker and give
+   * the user no way to persist the edits. Undefined means 'the buffer is clean',
+   * which is what a freshly opened tab reports.
+   */
+  savedContent?: string;
+  /**
+   * True while a vim toggle is swapping this tab's surface.
+   *
+   * Disposing the old viewer calls its onClose, which normally lands in
+   * handleViewerClosed and REMOVES the tab - so a remount would tear down the
+   * tab it is rebuilding. While this flag is set, the close is ignored.
+   */
+  remounting?: boolean;
   tabEl: HTMLButtonElement;
   panelEl: HTMLDivElement;
   /**
@@ -297,6 +393,8 @@ let rootEl: HTMLElement | null = null;
 let tabsEl: HTMLElement | null = null;
 let panelsEl: HTMLElement | null = null;
 let modalBtn: HTMLButtonElement | null = null;
+/** Header toggle that switches this area's text surfaces into vim mode. */
+let vimBtn: HTMLButtonElement | null = null;
 let closeBtn: HTMLButtonElement | null = null;
 let resizerEl: HTMLElement | null = null;
 
@@ -323,6 +421,14 @@ const ICON_FLOATING = ['M2.5 4.5h7v5h-7z', 'M11 7.5h2.5v6h-8v-2.5'];
 /** Tooltip and accessible name of that action (mirrored in src/index.html). */
 const MODAL_BUTTON_LABEL = 'Open the active file in a modal dialog';
 
+/* VIM LOGO: the artwork and its builder now live in src/vimTextPane.ts (the
+   surface this header switches text tabs into) and are imported at the top of
+   this file as buildVimLogoSvg. Keeping one copy there means the whole vim
+   feature ships as a single unit and nothing here has to carry SVG markup. */
+
+/** Tooltip of the vim toggle, in both states (it names the state it switches TO). */
+const VIM_BUTTON_LABEL = 'Toggle vim view for this model';
+
 /** Build a small stroke icon from path data, matching the viewer headers. */
 const buildIcon = (paths: string[]): SVGSVGElement => {
   const svg = document.createElementNS(SVG_NS, 'svg');
@@ -343,6 +449,119 @@ const buildIcon = (paths: string[]): SVGSVGElement => {
   }
   return svg;
 };
+
+// ---------------------------------------------------------------------------
+// Vim view: per-model toggle
+// ---------------------------------------------------------------------------
+
+/**
+ * Is vim view on for this model tab?
+ *
+ * An absent map entry is OFF, so a model that has just been activated - and
+ * every model after a restart, when the map is empty again - starts in plain
+ * view/edit mode. A null model has no tab to belong to and is therefore OFF.
+ */
+function isVimViewEnabled(modelName: string | null): boolean {
+  if (!modelName) return false;
+  return vimViewByModel.get(modelName) === true;
+}
+
+/**
+ * Paint the header toggle to match the ACTIVE model's vim state.
+ *
+ * aria-pressed is what carries the state, exactly as a real toggle button
+ * should: it drives the pressed styling in src/workingDir.css (.view-space-vim
+ * [aria-pressed="true"]) and tells assistive technology that the control
+ * latches, unlike the one-shot modal button beside it.
+ */
+function syncVimButton(): void {
+  if (!vimBtn) return;
+  const on = isVimViewEnabled(currentModelName);
+  vimBtn.classList.toggle('active', on);
+  vimBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
+  vimBtn.title = on
+    ? 'Vim view is on \u2014 click for plain view'
+    : VIM_BUTTON_LABEL + ' (currently plain view)';
+}
+
+/**
+ * Swap ONE text tab's surface, carrying its buffer and its dirty baseline.
+ *
+ * The tab keeps its identity, its position and its unsaved edits: only the
+ * widget drawing the buffer changes, from Monaco to the vim pane (or back).
+ * The live text is read BEFORE the old surface is disposed, because a disposed
+ * editor reports ''.
+ *
+ * Two details make the swap invisible to the user:
+ *   - the outgoing editor is marked saved with its own live text first, so its
+ *     close() does not treat this internal disposal as a discard and prompt;
+ *   - the carried baseline (getSavedContent) is re-applied to the new surface,
+ *     so a buffer that was dirty stays dirty, with Save still available.
+ */
+function remountTextTab(tab: ViewTab): void {
+  const handle = tab.handle;
+  const live = handle?.getContent?.();
+  const liveText = typeof live === 'string' ? live : (tab.entry.content ?? '');
+  const baseline = handle?.getSavedContent?.();
+
+  // Keep the entry in step with the buffer: openModal's fallback path and a
+  // later re-render must see the text the user is actually looking at.
+  tab.entry.content = liveText;
+  tab.savedContent =
+    typeof baseline === 'string' && baseline !== liveText ? baseline : undefined;
+
+  tab.handle = null;
+  if (handle) {
+    // Clear the outgoing surface's dirty state so its close() is a silent
+    // disposal rather than a 'discard these changes?' prompt. The edits are
+    // not lost: they travel to the new surface below, baseline included.
+    handle.markSaved?.(liveText);
+    tab.remounting = true;
+    try {
+      handle.close();
+    } finally {
+      tab.remounting = false;
+    }
+  }
+
+  mountViewer(tab);
+  // Mount fires onDirtyChange only on a TRANSITION, so restate the marker from
+  // the baseline the tab is carrying.
+  setTabDirty(tab, tab.savedContent !== undefined);
+}
+
+/**
+ * Re-mount every TEXT tab in the other surface.
+ *
+ * Markdown tabs are left alone: they render a document rather than a buffer,
+ * and an image tab has nothing to edit, so neither has a vim counterpart. The
+ * list is copied first because a surface that closes itself could otherwise
+ * mutate it while it is being walked.
+ */
+function remountTextTabs(): void {
+  for (const tab of tabs.slice()) {
+    if (tab.kind !== 'text') continue;
+    remountTextTab(tab);
+  }
+}
+
+/**
+ * Header action: flip vim view for the ACTIVE model tab.
+ *
+ * The state is per model and lives only in this module's map, so switching to
+ * another model shows THAT model's own choice and a restart starts plain. The
+ * flip is applied to every open text tab of this model at once, so the viewer
+ * and the editor of a file never disagree, and the floating dialog inherits it
+ * through openModal.
+ */
+function toggleVimView(): void {
+  const model = currentModelName;
+  if (!model) return;
+  const next = !isVimViewEnabled(model);
+  vimViewByModel.set(model, next);
+  syncVimButton();
+  remountTextTabs();
+}
 
 /**
  * Resolve the markup from src/index.html and install the one-time listeners.
@@ -379,7 +598,58 @@ function ensureDom(): boolean {
   }
   if (resizerEl) resizerEl.addEventListener('mousedown', onResizerMouseDown);
 
+  // ---- Ctrl+P: start the file search of the visible path box ----
+  // Inside the view space, Ctrl+P means 'find a file', not 'print'. The
+  // listener is installed ONCE, here, and uses the CAPTURE phase so Monaco
+  // (whose own key handling listens on its textarea) can never consume the
+  // shortcut first.
+  document.addEventListener('keydown', (ev: KeyboardEvent) => {
+    // Ctrl+P only - not Ctrl+Shift+P / Ctrl+Alt+P, which editors use for
+    // other commands. Meta is accepted so the gesture also works on macOS.
+    if (!(ev.ctrlKey || ev.metaKey) || ev.altKey || ev.shiftKey) return;
+    if (ev.key !== 'p' && ev.key !== 'P') return;
+
+    // Nothing to search when the area is closed.
+    if (!rootEl || rootEl.classList.contains('hidden')) return;
+
+    // A text box OUTSIDE this area (the chat input) keeps its own meaning for
+    // the shortcut; only the area's own surfaces hand it over to the search.
+    const target = ev.target as HTMLElement | null;
+    if (target && !rootEl.contains(target)) {
+      const tag = target.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || target.isContentEditable) return;
+    }
+
+    // Open the box that is actually on screen. preventDefault only when a box
+    // was found, so the shortcut is never swallowed for nothing.
+    if (rootEl && enterSearchInVisiblePathBox(rootEl)) {
+      ev.preventDefault();
+      ev.stopPropagation();
+    }
+  }, true);
+
+  // VIM VIEW TOGGLE: inserted immediately LEFT of the modal button, so the
+  // header reads [tabs ...] [path box] [vim] [modal] [close]. Built here rather
+  // than in src/index.html for the same reason the modal glyph is: the icon is
+  // path data and the state lives in this module. A TOGGLE, unlike its
+  // neighbour - it latches (aria-pressed) for as long as the active model has
+  // vim view on.
+  if (modalBtn) {
+    vimBtn = document.createElement('button');
+    vimBtn.type = 'button';
+    vimBtn.className = 'view-space-btn view-space-vim';
+    vimBtn.setAttribute('aria-pressed', 'false');
+    // The builder reports null if the markup ever failed to parse; the button
+    // keeps working on its title/aria-label alone in that case.
+    const logoSvg = buildVimLogoSvg();
+    if (logoSvg) vimBtn.appendChild(logoSvg);
+    vimBtn.addEventListener('click', () => toggleVimView());
+    const actions = modalBtn.parentElement;
+    if (actions) actions.insertBefore(vimBtn, modalBtn);
+  }
+
   updatePathBox();
+  syncVimButton();
 
   wired = true;
   return true;
@@ -503,6 +773,21 @@ function createTabShell(entry: ViewSpaceEntry, readOnly: boolean): ViewTab {
   tabEl.className = 'view-space-tab';
   tabEl.title = entry.filePath;
 
+  // The file-type mark, from the SAME artwork the right-dock Files tab paints
+  // on its rows (src/fileIcons.ts), so a tab is recognisable by the icon it had
+  // in the tree it was opened from. It is a fixed 16px flex item, so it neither
+  // competes with the label for width nor affects the label's ellipsis; the
+  // unsaved-changes dot is a ::before on the LABEL, so it still lands between
+  // this icon and the file name.
+  //
+  // innerHTML is safe and is how src/filesTab.ts injects the same strings:
+  // getFileIcon() returns trusted static SVG built inside fileIcons.ts and never
+  // interpolates the file name into the markup.
+  const iconEl = document.createElement('span');
+  iconEl.className = 'view-space-tab-icon';
+  iconEl.setAttribute('aria-hidden', 'true');
+  iconEl.innerHTML = getFileIcon(entry.fileName, false);
+
   const labelEl = document.createElement('span');
   labelEl.className = 'view-space-tab-label';
   labelEl.textContent = entry.fileName;
@@ -514,6 +799,10 @@ function createTabShell(entry: ViewSpaceEntry, readOnly: boolean): ViewTab {
   tabClose.setAttribute('role', 'button');
   tabClose.setAttribute('aria-label', 'Close ' + entry.fileName);
 
+  // ICON FIRST, then the label, then the close marker. The previous edit built
+  // the span but did not attach it, which would have left the artwork detached:
+  // getFileIcon() would run on every tab and nothing would be painted.
+  tabEl.appendChild(iconEl);
   tabEl.appendChild(labelEl);
   tabEl.appendChild(tabClose);
 
@@ -588,22 +877,74 @@ function activate(key: string): void {
  */
 function mountViewer(tab: ViewTab): void {
   const entry = tab.entry;
+  // A TEXT tab has TWO interchangeable surfaces and the model's vim toggle
+  // decides which one is mounted: the vim pane (src/vimTextPane.ts) while vim
+  // view is on, Monaco otherwise. Both take the same options and return the
+  // same handle, so nothing else in this module has to know which one it got -
+  // the path box, the dirty dot and the modal action all keep working.
+  //
+  // `savedContent` is the baseline the tab carried across a toggle, and it is
+  // what keeps a re-mounted surface honest about edits that are not on disk.
   if (tab.kind === 'text') {
-    tab.handle = openFileEditor({
+    const shared = {
       fileName: entry.fileName,
       filePath: entry.filePath,
       content: entry.content ?? '',
+      savedContent: tab.savedContent,
       readOnly: tab.readOnly,
       save: tab.readOnly ? undefined : entry.save,
       embedded: true,
       parent: tab.panelEl,
       onClose: () => handleViewerClosed(tab),
-      // The embedded editor renders no title bar, so the unsaved-changes dot
+      // The embedded surface renders no title bar, so the unsaved-changes dot
       // is painted on this tab instead of inside the editor.
-      onDirtyChange: (dirty) => setTabDirty(tab, dirty)
-    });
+      onDirtyChange: (dirty: boolean) => setTabDirty(tab, dirty)
+    };
+    tab.handle = isVimViewEnabled(currentModelName)
+      ? openVimTextPane(shared)
+      : openFileEditor(shared);
     return;
   }
+
+  // A MARKDOWN tab is a rendered DOCUMENT, not a buffer: the .md source is
+  // turned into formatted HTML by the shared markdown-it configuration (the
+  // same one the chat log uses), so headings, lists, tables, links and fenced
+  // code look exactly as they do in a message. There is nothing to edit here -
+  // 'Edit' on the same file still opens it as source in Monaco - so the handle
+  // only has to remove the element when the tab closes.
+  if (tab.kind === 'markdown') {
+    const doc = document.createElement('div');
+    doc.className = 'view-space-markdown';
+    // A placeholder keeps a genuinely empty file from looking broken.
+    const source = typeof entry.content === 'string' ? entry.content : '';
+    if (source.trim() === '') {
+      const empty = document.createElement('div');
+      empty.className = 'view-space-markdown-empty';
+      empty.textContent = 'This markdown file is empty.';
+      doc.appendChild(empty);
+    } else {
+      // renderMarkdownHtml escapes nothing on its own: markdown-it handles the
+      // text, and the html:/linkify: options match the chat exactly.
+      doc.innerHTML = renderMarkdownHtml(source);
+    }
+    tab.panelEl.appendChild(doc);
+    tab.handle = {
+      // Removing the element is only HALF of closing a viewer. The editor and
+      // the image viewer report their own close through onClose, which lands in
+      // handleViewerClosed -> removeTab and takes the tab button with it. A
+      // handle that only cleared its DOM left the tab in the strip with an
+      // empty panel behind it, which is the bug this fixes.
+      close: () => {
+        doc.remove();
+        // handleViewerClosed nulls tab.handle BEFORE calling removeTab, and
+        // removeTab re-reads that field before closing anything, so this
+        // cannot recurse back into close().
+        handleViewerClosed(tab);
+      }
+    };
+    return;
+  }
+
   tab.handle = openImageViewer({
     fileName: entry.fileName,
     filePath: entry.filePath,
@@ -618,6 +959,11 @@ function mountViewer(tab: ViewTab): void {
 /** A viewer disposed itself: drop its tab. */
 function handleViewerClosed(tab: ViewTab): void {
   tab.handle = null;
+  // A vim toggle disposes this tab's surface in order to mount the other one,
+  // and that disposal calls onClose. Removing the tab here would tear down the
+  // very tab being rebuilt, so the close that belongs to a remount is ignored:
+  // remountTextTab clears the flag and mounts the replacement itself.
+  if (tab.remounting) return;
   removeTab(tab);
 }
 
@@ -667,6 +1013,21 @@ function removeTab(tab: ViewTab): void {
 let currentModelName: string | null = null;
 
 /**
+ * VIM VIEW per MODEL TAB, in memory only.
+ *
+ * Unlike the width remembered by `widthPx`, this is never derived from disk
+ * and never written to it: the module simply starts with an EMPTY map, so a
+ * restart always comes back in plain view/edit mode. Absence means OFF, which
+ * is why no entry has to be seeded when a model is first activated.
+ *
+ * Keyed by model name - the same identity destroyViewSpace() uses - so every
+ * model tab keeps its own toggle and switching models restores that model's
+ * choice: model A can be in vim mode while model B stays plain. A null key
+ * (no model yet) is treated as OFF.
+ */
+const vimViewByModel = new Map<string, boolean>();
+
+/**
  * Destroy everything this area holds for the model being left behind.
  *
  * Every viewer is closed (so no Monaco model, listener or object URL leaks),
@@ -711,6 +1072,11 @@ function destroyViewSpace(): void {
 export function setViewSpaceModelName(modelName: string | null): void {
   if (modelName === currentModelName) return;
   currentModelName = modelName;
+  // The toggle is PER MODEL: repaint it from the incoming model's own state, so
+  // switching tabs restores that model's choice instead of carrying the previous
+  // one over. Absent from the map means plain, so a model that has never been
+  // toggled - and every model after a restart - shows the unpressed button.
+  syncVimButton();
   // Nothing has been mounted yet: there is no earlier view space to destroy.
   if (!wired) return;
   destroyViewSpace();
@@ -766,16 +1132,47 @@ function closeViewSpace(): void {
  */
 function openModal(tab: ViewTab): void {
   const entry = tab.entry;
+
+  // THE DIALOG INHERITS THE TOGGLE. A model showing its files in vim view
+  // expects the floating dialog to behave the same way, so the surface is
+  // chosen from the model's state rather than hard-wired to Monaco. Both
+  // openers take the same options object (the vim pane mirrors the editor's
+  // contract), which is why one variable can stand for either.
+  const openDialog = (isVimViewEnabled(currentModelName)
+    ? openVimTextPane
+    : openFileEditor) as (
+    opts: Parameters<typeof openFileEditor>[0]
+  ) => { close: () => void };
+
+  // A MARKDOWN tab has no editable buffer (its panel holds rendered HTML), so
+  // the dialog shows the .md SOURCE read-only - the same bytes the caller
+  // supplied. Without this branch the entry would fall through to the image
+  // viewer below and open a blank picture, because a markdown entry carries
+  // neither base64 nor a MIME type.
+  if (entry.kind === 'markdown') {
+    openDialog({
+      fileName: entry.fileName,
+      filePath: entry.filePath,
+      content: entry.content ?? '',
+      readOnly: true
+    });
+    return;
+  }
+
   if (entry.kind === 'text') {
     const live = tab.handle?.getContent?.();
     const liveText = typeof live === 'string' ? live : null;
     // Only the LIVE buffer can be dirty: the entry's snapshot is a plain string
     // with no baseline to compare against, so the fallback path leaves the
     // dialog on its default (clean) baseline.
+    // The baseline can come from two places now: the live surface's own getter
+    // (Monaco and the vim pane both expose it), or the value this tab carried
+    // across a vim toggle when the surface is mid-swap. Without the fallback a
+    // dialog opened right after a toggle could mistake edited bytes for saved.
     const baseline = liveText !== null && !tab.readOnly
-      ? tab.handle?.getSavedContent?.()
+      ? (tab.handle?.getSavedContent?.() ?? tab.savedContent)
       : undefined;
-    openFileEditor({
+    openDialog({
       fileName: entry.fileName,
       filePath: entry.filePath,
       content: liveText !== null ? liveText : entry.content ?? '',
@@ -882,9 +1279,39 @@ async function openSearchResult(filePath: string): Promise<void> {
 
   const fileName = baseNameOf(filePath);
 
+  // Which viewer may this match use? Only MAIN can answer that reliably: it
+  // runs the byte-sniffing classifier in src/common/common.ts, which recognises
+  // a text file whose extension is UNLISTED or ABSENT (Makefile, .gitignore,
+  // README, ...). This module must not import that file (it pulls in fs and
+  // ssh2), so the extension tables mirrored above can only act as a FALLBACK.
+  //
+  // A refusal is decisive and opens NOTHING. That is the pre-existing behaviour
+  // for every match the mirror could not name, and it is exactly what keeps a
+  // binary picked out of a search - a .zip, an .exe, a stray object file - from
+  // being dragged into a read-only Monaco tab as mojibake.
+  let verdict: { viewable: boolean; kind?: 'image' | 'text' | ''; } | null = null;
+  if (typeof bridge.canViewFile === 'function') {
+    try {
+      verdict = await bridge.canViewFile(filePath);
+    } catch (e) {
+      // A FAILED verdict is not a refusal: fall through to the mirrored tables.
+      console.error('[viewSpace] Failed to classify the search result', filePath, e);
+      verdict = null;
+    }
+  }
+  if (verdict && !verdict.viewable) return;
+
+  // What survives is a file SOME viewer can draw. The text route takes
+  // everything that is not a RASTER image - and never .svg, whose source is XML
+  // text and must stay openable here even though main reports it as 'image'
+  // because its BYTES are also a picture. When no verdict came back (an older
+  // bridge), the mirrored tables decide exactly as they did before.
+  const raster = isRasterImagePath(filePath);
+  const textRoute = verdict ? !raster : isTextFilePath(filePath);
+
   // TEXT first: a file that is both (an SVG) opens as XML text, matching the
   // text route the 'Files' tab takes for an Edit request.
-  if (isTextFilePath(filePath) && typeof bridge.readFileRaw === 'function') {
+  if (textRoute && typeof bridge.readFileRaw === 'function') {
     try {
       const read = await bridge.readFileRaw(filePath);
       if (!read || !read.ok || typeof read.content !== 'string') {
@@ -975,8 +1402,28 @@ export function openInViewSpace(entry: ViewSpaceEntry): boolean {
   // served, which is how SVG files used to fall back to the modal dialog.
   if (entry.kind === 'image') {
     if (!isImageFilePath(entry.filePath)) return false;
+  } else if (entry.kind === 'markdown') {
+    // A rendered markdown tab: the caller supplies the .md SOURCE in `content`
+    // and this area turns it into formatted HTML. Only .md/.markdown qualify,
+    // so a stray request for another extension is refused (and the caller
+    // falls back to its own viewer).
+    if (!isMarkdownFilePath(entry.filePath)) return false;
   } else if (entry.kind === 'text') {
-    if (!isTextFilePath(entry.filePath)) return false;
+    // An EXPLICIT text request is honoured for any path this area cannot claim
+    // as a RASTER picture, whatever the extension happens to look like. The
+    // caller has already proven the bytes are text: the 'Files' tab obtains the
+    // main-process canEditFile / canViewFile verdict, which is built on
+    // isTextFile() in src/common/common.ts - whose unknown-extension branch
+    // SNIFFS the leading bytes - and then hands over content read with
+    // readFileRaw. The renderer cannot run that sniff (common.ts imports fs and
+    // ssh2), so this module mirrors the extension tables by hand and
+    // isTextFilePath() below is blind to an unlisted or absent extension.
+    // Consulting it here is exactly what made a perfectly readable Makefile /
+    // .gitignore / README fall through to the modal dialog, so it is NOT a
+    // precondition for an explicit text tab. Only a raster image is refused:
+    // those bytes can never be shown as characters, so the caller keeps its own
+    // fallback viewer for them.
+    if (isRasterImagePath(entry.filePath)) return false;
   } else {
     return false;
   }

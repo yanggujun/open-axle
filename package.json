@@ -2,8 +2,14 @@
   "name": "open-axle",
   "productName": "Open-Axle",
   "version": "0.1.0",
-  "description": "My Electron application description",
+  "description": "Open-Axle - an AI agent desktop workbench with file, shell, database, SSH and browser automation skills",
   "main": ".webpack/main",
+  "files": [
+    ".webpack/",
+    "dist/",
+    "README.md",
+    "LICENSE"
+  ],
   "scripts": {
     "play": "npm run build && npm start",
     "start": "electron-forge start",
@@ -21,13 +27,31 @@
     "build:app": "tsc -p tsconfig.json",
     "build:skills": "tsx scripts/build.ts",
     "typecheck:skills": "tsc -p tsconfig.skills.json --noEmit",
-    "build": "npm run build:app && npm run build:skills"
+    "build": "npm run build:app && npm run build:skills",
+    "clean": "node scripts/clean.js",
+    "prepublishOnly": "npm run lint && npm run typecheck:skills && npm run test && npm run build"
   },
-  "keywords": [],
+  "keywords": [
+    "electron",
+    "ai",
+    "harness",
+    "agent",
+    "automation",
+    "electron-forge",
+    "desktop",
+    "llm",
+    "skills"
+  ],
   "author": {
     "name": "Yang, Alan"
   },
   "license": "MIT",
+  "engines": {
+    "node": ">=18"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
   "devDependencies": {
     "@electron-forge/cli": "^7.11.2",
     "@electron-forge/maker-deb": "^7.11.2",

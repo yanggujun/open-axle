@@ -26,6 +26,7 @@ import { EventEmitter } from 'node:events';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { Conduit } from './conduit';
+import { generateMessageId } from '../common/id';
 
 /** Line feed character, used instead of a literal escape sequence. */
 const LF = String.fromCharCode(10);
@@ -249,7 +250,8 @@ export class Tail extends EventEmitter {
     } else if (payload !== undefined && payload !== null) {
       content = String(payload);
     }
-    this.conduit.sendMessage(type, 'log', content);
+    // Every tail event is its own chat message, so it gets its own id.
+    this.conduit.sendMessage(generateMessageId(), type, 'log', content);
   }
 
   private exists(): Promise<boolean> {
@@ -380,7 +382,7 @@ export class Tail extends EventEmitter {
   private async dispatch(): Promise<void> {
     try {
       if (this.conduit) {
-        await this.conduit.sendMessageAsync('flush', 'log', '');
+        await this.conduit.sendMessageAsync(generateMessageId(), 'flush', 'log', '');
       }
       await this.flush();
     } catch (err) {

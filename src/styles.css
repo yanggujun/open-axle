@@ -83,6 +83,87 @@ h1 {
   max-width: 80%;
 }
 
+/* Bubble pop-in for newly added chat messages.
+   ------------------------------------------------------------
+   Every bubble appended to the chat log (user, broadcast, error, reasoning,
+   diff, image) fades and scales in from slightly below its final position, so
+   a message looks like it 'pops' out of the log instead of appearing abruptly.
+   The renderer adds .message-pop for ONE animation and drops it again on
+   animationend, so re-rendering or scrolling the log never replays it. The
+   gentle settle comes from the KEYFRAMES, not the easing: the bubble fades in
+   while it rises, overshoots only slightly (1.012 around 70% of the way
+   through), drifts back through the rest position at 88%, then rests at
+   exactly 1;
+   `both` keeps the bubble hidden before the first frame if the animation is
+   ever delayed. Only opacity/transform are animated, so layout is untouched. */
+@keyframes bubble-pop {
+  /* Start small, low and invisible. */
+  0% {
+    opacity: 0;
+    transform: scale(0.9) translateY(10px);
+  }
+  /* The FADE leads the scale: a third of the way in the bubble is already
+     mostly visible, so it reads as a gentle rise instead of a snap. */
+  35% {
+    opacity: 0.8;
+    transform: scale(0.975) translateY(4px);
+  }
+  /* Overshoot PAST normal size -- the visible 'pop'. Kept deliberately small
+     (1.012): a large jump is exactly what made the reveal look abrupt. */
+  70% {
+    opacity: 1;
+    transform: scale(1.012) translateY(0);
+  }
+  /* Settle back through the rest position. */
+  88% {
+    transform: scale(0.998);
+  }
+  /* Rest at exactly normal size. */
+  100% {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+/* The bounce lives in the KEYFRAMES above, so the timing function is a plain
+   ease-out: an overshoot easing on top of an overshooting keyframe would bounce
+   twice and look wobbly. 560ms is intentionally unhurried -- the fade and the
+   rise now carry most of the duration, so a bubble eases into place instead of
+   snapping into it, while the result still feels responsive. */
+.message.message-pop {
+  animation: bubble-pop 560ms ease-out both;
+}
+
+/* A bubble that is QUEUED but not yet revealed, because several messages
+   arrived together and they are shown one after another (see
+   MESSAGE_REVEAL_STAGGER_MS in renderer.ts). It is already in the log and
+   already occupies its FINAL place: only opacity and transform are touched, so
+   layout, scroll height and the 3/4-height 'more...' truncation measurement are
+   exactly as if the bubble were visible. The reveal then only flips these
+   properties and plays the pop above -- nothing moves, so the log never jumps.
+   The doubled class also out-specifies .message.message-pop, which is why a
+   queued bubble can never be shown by a stale animation class. */
+.message.message-pending {
+  opacity: 0;
+  /* Must equal the 0% keyframe of bubble-pop above, or the bubble would JUMP
+     the moment it is revealed (it would start from the pending transform and
+     snap to the animation's own first frame). */
+  transform: scale(0.9) translateY(10px);
+}
+
+/* Respect the OS 'reduce motion' setting: bubbles then simply appear. */
+@media (prefers-reduced-motion: reduce) {
+  .message.message-pop {
+    animation: none;
+  }
+  /* Nothing is ever parked under reduce-motion, but if a bubble was queued
+     before the setting changed it must not stay invisible. */
+  .message.message-pending {
+    opacity: 1;
+    transform: none;
+  }
+}
+
 .message.user {
   align-self: flex-end;
   background-color: #2e7d32;
@@ -95,15 +176,34 @@ h1 {
   color: #ffebee;
 }
 
+/* The chat input box is a vertical stack: a compact row of icon tool
+   buttons across the top-left, then the text box with the Send button. The
+   old standalone 'controls' bar above the chat log was removed. */
 .input-area {
   display: flex;
-  gap: 10px;
-  padding: 15px 20px;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 20px 15px 20px;
   background-color: #252526;
   border-top: 1px solid #444;
 }
 
-.input-area textarea {
+/* Top-left row of square icon buttons (attachments / skills / reload / clear). */
+.input-tools {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+}
+
+/* Second row: the text box grows, the Send button keeps its natural width. */
+.input-row {
+  display: flex;
+  gap: 10px;
+  align-items: stretch;
+}
+
+.input-row textarea {
   flex: 1;
   resize: none;
   padding: 10px;
@@ -130,12 +230,91 @@ h1 {
 
 .time {
   font-size: 12px;
+  /* An EXPLICIT line box: the collapse toggle's bottom edge is aligned to the
+     bottom of this line (bubble padding-top 10px + 16px line box = 26px), so
+     the height must not depend on the font's default leading. */
+  line-height: 16px;
   opacity: 0.7;
   margin-right: 8px;
 }
 
 .message-body {
-  white-space: pre-wrap; 
+  /* pre-wrap is REQUIRED: a newline typed inside a message must stay a line
+     break. The blank-line inflation it used to cause is handled at the source
+     instead -- renderMarkdownHtml strips the newlines markdown-it writes
+     BETWEEN block tags, so pre-wrap now only sees newlines the author typed. */
+  white-space: pre-wrap;
+}
+
+/* Compact markdown rhythm inside a message bubble.
+   ------------------------------------------------------------
+   Message bodies are markdown, so their spacing came from the browser
+   defaults for <p> (1em top AND bottom), <h1>-<h6> (up to 2.6em above) and
+   <ul>/<ol> (1em above and below), which made the gap between a paragraph and
+   the next heading look enormous. These rules are scoped to .message-body so
+   the global h1 / pre rules that other surfaces rely on stay untouched. The
+   goal is a tight document-like rhythm: 6px between paragraphs, 8px above and
+   4px below a heading, and no leading gap when a block starts the message. */
+.message-body p {
+  margin: 0 0 6px;
+}
+
+.message-body p:last-child {
+  margin-bottom: 0;
+}
+
+.message-body h1,
+.message-body h2,
+.message-body h3,
+.message-body h4,
+.message-body h5,
+.message-body h6 {
+  margin: 8px 0 4px;
+  line-height: 1.25;
+}
+
+/* No gap above a heading that opens the message. */
+.message-body h1:first-child,
+.message-body h2:first-child,
+.message-body h3:first-child,
+.message-body h4:first-child,
+.message-body h5:first-child,
+.message-body h6:first-child {
+  margin-top: 0;
+}
+
+.message-body ul,
+.message-body ol {
+  margin: 0 0 6px;
+  padding-left: 18px;
+}
+
+.message-body li {
+  margin: 0 0 2px;
+}
+
+.message-body li:last-child {
+  margin-bottom: 0;
+}
+
+/* Nested lists sit tight under their parent item. */
+.message-body li > ul,
+.message-body li > ol {
+  margin: 2px 0 0;
+}
+
+.message-body pre,
+.message-body blockquote {
+  margin: 6px 0;
+}
+
+.message-body pre:last-child,
+.message-body blockquote:last-child {
+  margin-bottom: 0;
+}
+
+.message-body hr {
+  margin: 8px 0;
 }
 
 /* ============================================================
@@ -1403,6 +1582,28 @@ pre {
   display: flex;
 }
 
+/* A bubble can own BOTH the top-right action row (delete / collapse) and the
+   hover Save bar. Shift the Save bar left past the row so the two never
+   overlap: 6px row offset + 18px button + 4px gap + 4px breathing room = 32px
+   with only the delete button, 54px once the collapse toggle joins the row. */
+.message:has(> .message-top-actions) .message-actions {
+  right: 32px;
+}
+
+.message:has(> .message-top-actions > .message-shrink-btn) .message-actions {
+  right: 54px;
+}
+
+/* The prompt name editor REPLACES the Save bar in that same corner (see
+   below), so it inherits the same shifted position. */
+.message:has(> .message-top-actions) .chat-image-save-editor.prompt-save-editor {
+  right: 32px;
+}
+
+.message:has(> .message-top-actions > .message-shrink-btn) .chat-image-save-editor.prompt-save-editor {
+  right: 54px;
+}
+
 .message-action-btn {
   padding: 3px 10px;
   font-family: inherit;
@@ -1755,4 +1956,378 @@ pre {
 
 .config-copy:hover {
   background-color: #81d4fa;
+}
+
+/* 'Show whole log' action in the Application Logs bar (see buildLogView in
+   src/logView.ts). It sits immediately LEFT of the refresh icon. The header is
+   a flex row whose path label already fills the free space, so the button needs
+   no auto margin -- it is simply the last-but-one flex item. */
+.log-whole-btn {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  line-height: 1;
+  background: none;
+  border: none;
+  border-radius: 6px;
+  color: #888;
+  cursor: pointer;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+/* The glyph is an inline SVG using currentColor, sized to sit like the refresh
+   icon next to it. */
+.log-whole-btn-icon {
+  display: block;
+  width: 16px;
+  height: 16px;
+}
+
+.log-whole-btn:hover {
+  color: #fff;
+  background-color: #444;
+}
+
+/* One-shot action: the button disables itself once the whole log is loaded. */
+.log-whole-btn:disabled,
+.log-whole-btn:disabled:hover {
+  opacity: 0.5;
+  color: #888;
+  background-color: transparent;
+  cursor: default;
+}
+
+/* The refresh icon follows directly to the right of .log-whole-btn; the header's
+   8px gap already spaces the two, so drop the auto margin .files-refresh
+   carries in the Files card (where it right-aligns a lone button). */
+.log-view-header .files-refresh {
+  margin-left: 0;
+  flex: 0 0 auto;
+}
+
+/* ============================================================
+   Chat-log navigation helpers
+   ------------------------------------------------------------
+   .chat-log-wrap        positioned container that hosts the scroll
+                         container (.chat-log, unchanged) plus the
+                         floating 'jump to an earlier user message'
+                         button, so the button is pinned to the corner
+                         of the chat window and never scrolls away.
+   .chat-log-scroll-btn  up-arrow revealed after a stop-state; each
+                         click walks one user message further up.
+   .message-shrink-btn   collapse toggle in the TOP-RIGHT corner of a
+                         user message.
+   ============================================================ */
+.chat-log-wrap {
+  position: relative;
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+}
+
+/* Floating up-arrow button: bottom-right corner of the chat window,
+   deliberately a little larger than a default icon button so it is easy to
+   hit, and hidden via the .hidden class until a stop-state arrives. */
+.chat-log-scroll-btn {
+  position: absolute;
+  right: 18px;
+  bottom: 18px;
+  z-index: 5;
+  width: 44px;
+  height: 44px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border-radius: 50%;
+  border: 1px solid #4a4a4a;
+  background-color: rgba(37, 37, 38, 0.92);
+  color: #4fc3f7;
+  cursor: pointer;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.55);
+  transition: background-color 0.12s ease, color 0.12s ease,
+    border-color 0.12s ease, transform 0.12s ease;
+}
+
+.chat-log-scroll-btn:hover {
+  background-color: #3c3c3c;
+  border-color: #4fc3f7;
+  color: #81d4fa;
+  transform: translateY(-2px);
+}
+
+.chat-log-scroll-btn:active {
+  transform: translateY(0);
+}
+
+.chat-log-scroll-btn svg {
+  display: block;
+  width: 26px;
+  height: 26px;
+}
+
+/* Brief highlight of the user message a jump landed on. */
+@keyframes user-jump-flash-kf {
+  0% {
+    box-shadow: 0 0 0 0 rgba(79, 195, 247, 0);
+  }
+  20% {
+    box-shadow: 0 0 0 3px rgba(79, 195, 247, 0.85);
+  }
+  100% {
+    box-shadow: 0 0 0 3px rgba(79, 195, 247, 0);
+  }
+}
+
+.message.user.user-jump-flash {
+  animation: user-jump-flash-kf 1.3s ease-out 1;
+}
+
+/* Top-right action row of a message bubble.
+   ------------------------------------------------------------------
+   ONE absolutely positioned row hosts the per-message buttons instead of
+   positioning each button on its own, so the buttons line up and can never
+   overlap however many are present. Children flow LEFT TO RIGHT, which is what
+   puts the DELETE button (inserted at the front of the row) to the LEFT of the
+   COLLAPSE toggle (appended last).
+
+   The TOP offset aligns the row's BOTTOM EDGE with the bottom of the timestamp
+   in the message header:
+     bubble padding-top 10px + .time line box 16px = 26px
+     26px - button height 18px                     = 8px
+   so `top: 8px` lands the bottom exactly on the timestamp's bottom. Change the
+   bubble padding, the .time line-height or the button size and this offset
+   must be recomputed with it. */
+.message-top-actions {
+  position: absolute;
+  top: 8px;
+  right: 6px;
+  z-index: 4;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 4px;
+}
+
+/* The delete button and the collapse toggle share one look; only the glyph and
+   the hover color differ. Neither is positioned: the row above does that. */
+.message-shrink-btn,
+.message-delete-btn {
+  width: 18px;
+  height: 18px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  font-family: inherit;
+  font-size: 14px;
+  line-height: 1;
+  border-radius: 4px;
+  border: 1px solid #555;
+  background: rgba(0, 0, 0, 0.45);
+  color: #d8d8d8;
+  cursor: pointer;
+  opacity: 0.75;
+  transition: background 0.12s ease, color 0.12s ease,
+    border-color 0.12s ease, opacity 0.12s ease;
+}
+
+.message-shrink-btn:hover {
+  background: rgba(0, 0, 0, 0.8);
+  border-color: #4fc3f7;
+  color: #4fc3f7;
+  opacity: 1;
+}
+
+/* A destructive action: red on hover instead of blue, so it never reads as
+   just another view toggle. */
+.message-delete-btn:hover {
+  background: rgba(0, 0, 0, 0.8);
+  border-color: #e05252;
+  color: #e05252;
+  opacity: 1;
+}
+
+/* Messages hidden by the collapse toggle. */
+.message.msg-collapsed {
+  display: none !important;
+}
+
+/* One-line placeholder that replaces a collapsed reply block and expands it
+   again on a click, so nothing stays hidden behind the toggle. */
+.msg-collapsed-note {
+  align-self: flex-start;
+  padding: 6px 10px;
+  font-size: 12px;
+  color: #9aa7b8;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px dashed #4a5568;
+  border-radius: 6px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.msg-collapsed-note:hover {
+  color: #4fc3f7;
+  border-color: #4fc3f7;
+  background: rgba(79, 195, 247, 0.08);
+}
+
+/* ============================================================
+   Chat-input tool icons
+   ------------------------------------------------------------
+   The 'Attachments', 'Get Skills', 'Reload' and 'Clear' buttons
+   lost their text labels: they are square ICON buttons in the
+   top-left row of the chat input box (.input-tools). The labels
+   live on in the tooltips. Selectors are scoped through
+   .input-tools so they beat the generic `.input-area button`
+   accent rule regardless of stylesheet order.
+   ============================================================ */
+.input-area .input-tools .tool-btn {
+  flex: 0 0 auto;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background-color: #3c3c3c;
+  border: 1px solid #555;
+  border-radius: 5px;
+  color: #bdbdbd;
+  font-weight: normal;
+  cursor: pointer;
+  transition: background-color 0.12s ease, color 0.12s ease,
+    border-color 0.12s ease;
+}
+
+.input-area .input-tools .tool-btn:hover {
+  background-color: #4a4a4a;
+  border-color: #4fc3f7;
+  color: #4fc3f7;
+}
+
+.input-area .input-tools .tool-btn:active {
+  background-color: #3a3a3a;
+}
+
+/* 'Clear' is destructive: it turns red on hover instead of cyan. */
+.input-area .input-tools .tool-btn-danger:hover {
+  border-color: #c62828;
+  color: #ef9a9a;
+}
+
+.input-area .input-tools .tool-btn svg {
+  display: block;
+  width: 16px;
+  height: 16px;
+}
+
+/* Small counter in the top-right corner of the attachment icon button. */
+.attachment-badge {
+  position: absolute;
+  top: -5px;
+  right: -5px;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 3px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10px;
+  font-weight: bold;
+  line-height: 1;
+  border-radius: 8px;
+  background-color: #4fc3f7;
+  color: #1e1e1e;
+  pointer-events: none;
+}
+
+/* Down-arrow twin of the floating jump button.
+   ------------------------------------------------------------
+   The pair walks the user's messages in opposite directions and is shown /
+   hidden together. It inherits every visual property from
+   .chat-log-scroll-btn (44px round button, #252526 surface, accent hover,
+   26px svg) and only shifts LEFT by one button width plus an 8px gap so the
+   two never overlap in the bottom-right corner:
+     up   -> right: 18px
+     down -> right: 18 + 44 + 8 = 70px */
+.chat-log-scroll-btn-down {
+  right: 70px;
+}
+
+/* ============================================================
+   Collapsible chat-input tool bar
+   ------------------------------------------------------------
+   The icon tool row (attachments / previous response id / skills / reload /
+   clear) now starts HIDDEN. A double-up-arrow button sits at the LEFT edge of
+   the chat input box; clicking it reveals the row, clicking again hides it.
+   Collapsed is the default so the input box stays compact.
+   ============================================================ */
+
+/* Fold the whole tool row away while collapsed. */
+.input-tools.collapsed {
+  display: none;
+}
+
+/* The toggle: a square ICON button matching .tool-btn, pinned to the left of
+   the text box. Scoped under .input-area so it beats the generic
+   `.input-area button` base rule (accent fill, no border). */
+.input-area .tools-toggle {
+  align-self: flex-start;
+  flex: 0 0 auto;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #3c3c3c;
+  border: 1px solid #555;
+  color: #bdbdbd;
+  border-radius: 5px;
+  font-weight: normal;
+  cursor: pointer;
+  /* Nudge the icon down so its centre lines up with the textarea's first
+     text line (the textarea has 10px padding plus a 1px border). */
+  margin-top: 1px;
+  transition: background-color 0.12s ease, color 0.12s ease,
+    border-color 0.12s ease;
+}
+
+.input-area .tools-toggle:hover {
+  background: #4a4a4a;
+  color: #e0e0e0;
+  border-color: #666;
+}
+
+/* Accent tint while the tool row is open, so the state is obvious. */
+.input-area .tools-toggle.expanded {
+  background: rgba(79, 195, 247, 0.18);
+  border-color: #4fc3f7;
+  color: #4fc3f7;
+}
+
+.input-area .tools-toggle.expanded:hover {
+  background: rgba(79, 195, 247, 0.32);
+  border-color: #81d4fa;
+  color: #81d4fa;
+}
+
+.input-area .tools-toggle svg {
+  display: block;
+  width: 16px;
+  height: 16px;
+  transition: transform 0.16s ease;
+}
+
+/* Open: the double chevron points DOWN (flip), i.e. 'click to collapse'. */
+.input-area .tools-toggle.expanded svg {
+  transform: rotate(180deg);
 }

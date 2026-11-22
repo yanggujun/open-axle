@@ -682,6 +682,11 @@ export function buildImageUri(mimeType: string, base64: string) {
   return `data:${mimeType};base64,${base64}`;
 }
 
+// Message id generation lives in ./id.ts: that module imports nothing, so the
+// sandboxed RENDERER can share the very same generateMessageId() the main
+// process uses (this module pulls in fs / node:path / ssh2 and cannot be
+// imported there). Import it from './id' / '../common/id'.
+
 // ---------------------------------------------------------------------------
 // Code file reading with code-fence wrapping
 // ---------------------------------------------------------------------------

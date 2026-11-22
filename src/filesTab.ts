@@ -43,10 +43,17 @@ import { openImageViewer } from './imageViewer';
 // FALSE only when it declined the request (area missing, or the area cannot
 // render the requested kind), which is the cue to fall back to the modal
 // dialogs above. The header's modal button is a one-shot action, not a mode,
-// so it never diverts a request away from the view space. isTextFilePath is the
-// renderer-side capability check for the text route: it accepts SVG, whose
-// source is XML text even though the main process also offers it as a picture.
-import { openInViewSpace, isTextFilePath } from './viewSpace';
+// so it never diverts a request away from the view space.
+//
+// Both the 'Edit' and the 'View' item now ask the view space FIRST and
+// unconditionally for a text file: text-ness is already proven by the main
+// process (canEditFile / canViewFile run the byte sniffing classifier in
+// common.ts), so the renderer's extension-only mirror isTextFilePath is no
+// longer consulted here - it answered false for a readable file with an
+// unlisted or absent extension (Makefile, .gitignore, README, ...) and sent it
+// to a modal dialog. isMarkdownFilePath still gates the RENDERED-markdown
+// preview, which only .md/.markdown may use.
+import { openInViewSpace, isMarkdownFilePath } from './viewSpace';
 
 /** The dock tab id used to open this view. */
 export const FILES_TAB_ID = 'files';
@@ -1151,15 +1158,21 @@ async function startEditFile(
     };
 
     // Default destination: the tabbed view space between the chat and the dock.
-    // It only accepts text/code files, and it returns false when the area is
-    // absent or cannot render this kind - in which case the modal editor below
-    // keeps the old behaviour. The header's modal button sets no mode, so an
-    // Edit request always lands here when the area can draw the file.
-    // The capability check (not the single preferred label) decides the text
-    // route: an SVG is reported as an image by the main process yet its source
-    // is XML, so it must still be able to open as an editable Monaco tab.
+    // An editable file has ALREADY passed the main-process checks above:
+    // canEditFile ran the shared isTextFile() verdict, whose unknown-extension
+    // branch SNIFFS the leading bytes, so this file is text whatever its
+    // extension happens to look like. The renderer cannot import common.ts
+    // (that module pulls in fs/ssh2), so the local mirror isTextFilePath()
+    // only knows the extension maps and answers false for a text file whose
+    // extension is unlisted, absent or unrecognised - which used to short-
+    // circuit this condition and send the request straight to the modal
+    // editor, even though the view space could draw the file perfectly well.
+    // So the view space is asked FIRST and unconditionally. It still returns
+    // false when the area is missing or cannot render a text tab, which is the
+    // ONLY cue to fall back to the modal editor below and keep the old
+    // behaviour; an SVG likewise still opens as an editable Monaco tab because
+    // the text route no longer depends on a preferred label.
     if (
-      isTextFilePath(filePath) &&
       openInViewSpace({
         filePath,
         fileName,
@@ -1223,12 +1236,43 @@ async function startViewFile(
         window.alert((read && read.error) || 'Unable to read this file.');
         return;
       }
+      // MARKDOWN first: a .md file is ALSO a text file (its source stays
+      // editable through 'Edit'), so the text branch below would otherwise win
+      // and show the raw source. 'View' on a markdown file is asking for the
+      // formatted document, so it goes to the markdown kind, which renders the
+      // source to HTML in a view-space tab. isTextFilePath must keep returning
+      // true for .md for the 'Edit' action, which is why this test comes first
+      // rather than replacing it.
+      if (
+        isMarkdownFilePath(filePath) &&
+        openInViewSpace({
+          filePath,
+          fileName,
+          kind: 'markdown',
+          content: read.content
+        })
+      ) {
+        return;
+      }
+
       // Default destination: a VIEW-ONLY tab in the view space. readOnly keeps
       // the same guarantees as the modal editor (no Save button, no edits, no
       // discard prompt), because openFileEditor is asked for a view-only
       // instance either way. A declined request falls back to the modal below.
+      //
+      // The view space is asked FIRST and unconditionally, exactly like the
+      // 'Edit' path in startEditFile: a text file has already passed the
+      // main-process canViewFile verdict, so its bytes are known to BE text
+      // whatever the extension happens to look like. The renderer-side
+      // isTextFilePath() mirror cannot sniff bytes (it only knows the three
+      // extension tables, because it must not import common.ts) and answers
+      // false for an unlisted or absent extension, which is what used to send
+      // a perfectly readable Makefile / .gitignore / README to the modal
+      // viewer instead of a tab. openInViewSpace still returns false when the
+      // area is missing or refuses the requested kind (a raster image is
+      // refused for 'text'), and that remains the ONLY cue for the fallback
+      // below, so a genuinely unrenderable file still reaches the modal.
       if (
-        isTextFilePath(filePath) &&
         openInViewSpace({
           filePath,
           fileName,
@@ -1776,6 +1820,25 @@ async function renderDir(container: HTMLElement, dir: string): Promise<void> {
       container.appendChild(row);
       container.appendChild(children);
 
+      // DOUBLE-CLICKING a FOLDER copies its path RELATIVE TO THE CURRENT WORKING
+      // DIRECTORY into the active chat box, exactly like a file row above, so a
+      // whole directory can be referenced in the next message without retyping
+      // its long absolute path. A double-click deliberately does NOT also expand
+      // or collapse the folder: the toggle queued by the click handler below is
+      // cancelled here, before it can run.
+      let toggleTimer: number | undefined;
+      const cancelPendingToggle = (): void => {
+        if (toggleTimer !== undefined) {
+          clearTimeout(toggleTimer);
+          toggleTimer = undefined;
+        }
+      };
+      row.title = 'Click to expand, double-click to insert this folder path into the chat box';
+      row.addEventListener('dblclick', () => {
+        cancelPendingToggle();
+        if (insertToChatHandler) insertToChatHandler(relativeToRoot(dir, entry.name));
+      });
+
       row.addEventListener('click', () => {
         // Selecting the folder first makes the Delete action apply to it; the
         // expand/collapse behaviour below is unchanged.
@@ -1786,25 +1849,32 @@ async function renderDir(container: HTMLElement, dir: string): Promise<void> {
           remote: false,
           path: childPath
         });
-        const expanded = !children.classList.contains('hidden');
-        if (!expanded) {
-          // Expanding: track it with the poll loop so later changes on disk are
-          // noticed, and lazily list it the first time it is opened.
-          expandedDirs.add(dirKey('local', childPath));
-          startPolling();
-          children.classList.remove('hidden');
-          caret.textContent = '\u25be'; // expanded triangle
-          if (children.childElementCount === 0) {
-            void renderDir(children, childPath);
+        // The toggle waits ONE double-click interval so the second click of a
+        // double-click can cancel it above: a plain single click still expands
+        // or collapses the folder, a double-click only inserts its path.
+        cancelPendingToggle();
+        toggleTimer = window.setTimeout(() => {
+          toggleTimer = undefined;
+          const expanded = !children.classList.contains('hidden');
+          if (!expanded) {
+            // Expanding: track it with the poll loop so later changes on disk are
+            // noticed, and lazily list it the first time it is opened.
+            expandedDirs.add(dirKey('local', childPath));
+            startPolling();
+            children.classList.remove('hidden');
+            caret.textContent = '\u25be'; // expanded triangle
+            if (children.childElementCount === 0) {
+              void renderDir(children, childPath);
+            }
+          } else {
+            // Collapsing: stop tracking this folder AND every expanded descendant
+            // and drop the now-hidden content so a later expand re-lists it fresh.
+            children.classList.add('hidden');
+            caret.textContent = '\u25b8';
+            children.innerHTML = '';
+            forgetSubtree(dirKey('local', childPath));
           }
-        } else {
-          // Collapsing: stop tracking this folder AND every expanded descendant
-          // and drop the now-hidden content so a later expand re-lists it fresh.
-          children.classList.add('hidden');
-          caret.textContent = '\u25b8';
-          children.innerHTML = '';
-          forgetSubtree(dirKey('local', childPath));
-        }
+        }, 250);
       });
 
       folderRows.push({ childPath, children, caret });
@@ -2089,6 +2159,24 @@ async function renderRemoteDir(
       caret.textContent = '\u25be'; // expanded triangle
     };
 
+    // DOUBLE-CLICKING a remote FOLDER copies its name into the active chat box,
+    // exactly like a remote file row below, so a directory can be referenced in
+    // the next message without retyping it. A double-click deliberately does NOT
+    // also expand or collapse the folder: the toggle queued by the click handler
+    // below is cancelled here, before it can run.
+    let toggleTimer: number | undefined;
+    const cancelPendingToggle = (): void => {
+      if (toggleTimer !== undefined) {
+        clearTimeout(toggleTimer);
+        toggleTimer = undefined;
+      }
+    };
+    row.title = 'Click to expand, double-click to insert this folder name into the chat box';
+    row.addEventListener('dblclick', () => {
+      cancelPendingToggle();
+      if (insertToChatHandler) insertToChatHandler(name);
+    });
+
     row.addEventListener('click', () => {
       // Selecting the folder first makes the Delete action apply to it; the
       // expand/collapse behaviour below is unchanged.
@@ -2100,18 +2188,25 @@ async function renderRemoteDir(
         server,
         path: 'ssh://' + server + childPath
       });
-      const expanded = !children.classList.contains('hidden');
-      if (!expanded) {
-        reveal();
-      } else {
-        // Collapsing: stop tracking this folder AND every expanded descendant,
-        // then drop the hidden content so a later expand re-lists it fresh.
-        children.classList.add('hidden');
-        caret.textContent = '\u25b8';
-        children.innerHTML = '';
-        loaded = false;
-        forgetSubtree(dirKey('remote', childPath, server));
-      }
+      // The toggle waits ONE double-click interval so the second click of a
+      // double-click can cancel it above: a plain single click still expands or
+      // collapses the remote folder, a double-click only inserts its name.
+      cancelPendingToggle();
+      toggleTimer = window.setTimeout(() => {
+        toggleTimer = undefined;
+        const expanded = !children.classList.contains('hidden');
+        if (!expanded) {
+          reveal();
+        } else {
+          // Collapsing: stop tracking this folder AND every expanded descendant,
+          // then drop the hidden content so a later expand re-lists it fresh.
+          children.classList.add('hidden');
+          caret.textContent = '\u25b8';
+          children.innerHTML = '';
+          loaded = false;
+          forgetSubtree(dirKey('remote', childPath, server));
+        }
+      }, 250);
     });
 
     remoteFolderRows.push({ childPath, children, caret, reveal });

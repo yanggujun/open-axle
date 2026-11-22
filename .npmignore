@@ -1,0 +1,71 @@
+# .npmignore - defense-in-depth second gate for `npm pack` / `npm publish`.
+# The PRIMARY gate is the "files" whitelist in package.json:
+#   [".webpack/", "dist/", "README.md", "LICENSE"]
+# A "files" entry overrides ignore rules for included paths, which is required
+# here because .gitignore ignores both '.webpack/' and '**/dist'.
+#
+# DO NOT ignore these - they are the published runtime payload:
+#   .webpack/            -> package.json "main": ".webpack/main" resolves here
+#   dist/                -> tsc output + esbuild skill bundles (dist/skills, dist/common)
+#   dist/skills/**/*.md  -> SKILL docs copied next to the compiled skills
+#   dist/skills/prebuilt -> @sap/hana-client native binaries (*.node) copied by
+#                           copyHanaClientNatives() in scripts/build.ts
+# Never add '*.node' or 'prebuilt' to this file.
+
+# --- SECURITY: never publish credentials -------------------------------
+# .npmrc may contain a registry auth token; .axle holds DB/SSH passwords,
+# users and key file paths. These must NEVER end up in a public tarball.
+.npmrc
+.axle/
+.skill.config
+.llm.config
+.env
+.env.*
+*.pem
+*.key
+id_rsa*
+
+# --- Sources (only compiled output ships) ------------------------------
+src/
+tests/
+__tests__/
+coverage/
+localTest/
+
+# --- Build tooling and local config -----------------------------------
+scripts/
+forge.config.ts
+jest.config.js
+webpack.*.ts
+tsconfig*.json
+.eslintrc*
+.eslintcache
+.vscode/
+.github/
+.git/
+
+# --- Generated packaging artifacts (not runtime code) -----------------
+# build/ holds only app icons copied from resources/ by copyImageAssets()
+# for the electron-forge makers; out/ holds the packaged installers.
+build/
+resources/
+out/
+*.tgz
+
+# --- Source maps: ~700 KB of tsc/esbuild maps, not needed by consumers -
+*.map
+*.tsbuildinfo
+
+# --- Logs / OS noise ---------------------------------------------------
+*.log
+logs/
+.logs/
+.DS_Store
+**/__pycache__/
+**/*.swp
+
+# --- Lockfile: not consumed from a published package -------------------
+package-lock.json
+
+# --- Dependencies (npm always excludes these, listed for clarity) ------
+node_modules/

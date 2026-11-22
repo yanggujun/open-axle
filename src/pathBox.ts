@@ -34,7 +34,17 @@ interface PathBoxBridge {
     basePath: string,
     query: string,
     modelName?: string
-  ): Promise<{ ok: boolean; paths?: string[]; error?: string }>;
+  ): Promise<{
+    ok: boolean;
+    paths?: string[];
+    error?: string;
+    /**
+     * True when the engine hit its own ceiling and stopped looking, so the
+     * list is a prefix of the real matches rather than all of them. The box
+     * SAYS so instead of quietly presenting a partial answer as complete.
+     */
+    truncated?: boolean;
+  }>;
   /**
    * Working directory of the active model, used when the box has no file of
    * its own to search next to. A remote answer is an ssh:// path, which is
@@ -55,6 +65,16 @@ function getBridge(): Partial<PathBoxBridge> | undefined {
 type OpenHandler = (filePath: string) => void | Promise<void>;
 
 let sharedOpenHandler: OpenHandler | null = null;
+
+/**
+ * Every live path box, keyed by its root element.
+ *
+ * Lets a host reach the box WITHOUT threading a typed handle through every
+ * surface: the Ctrl+P shortcut in src/viewSpace.ts only has the DOM, and this
+ * registry turns 'the path box the user can see' back into its handle. A
+ * WeakMap (not a Set) so a disposed box can never keep its element alive.
+ */
+const pathBoxHandles = new WeakMap<HTMLElement, PathBoxHandle>();
 
 /**
  * Install the application-wide "open this file" action.
@@ -105,6 +125,12 @@ export interface PathBoxHandle {
   setPath(path: string): void;
   /** Drop the query and go back to the plain path line. */
   exitSearch(): void;
+  /**
+   * Open search mode programmatically (the Ctrl+P shortcut in the view
+   * space): the box becomes an editable field, ready to type, exactly as if
+   * the magnifier button had been pressed.
+   */
+  enterSearch(): void;
   /** True while the box is an editable search field. */
   isSearching(): boolean;
   /** Remove listeners and timers (idempotent). */
@@ -116,8 +142,15 @@ const SVG_NS = 'http://www.w3.org/2000/svg';
 /** Typing must pause this long before a query runs (it coalesces a burst). */
 const SEARCH_DEBOUNCE_MS = 200;
 
-/** Matches actually rendered in the dropdown (a query may return more). */
-const MAX_VISIBLE_MATCHES = 50;
+/**
+ * Matches actually rendered in the dropdown (a query may return more).
+ *
+ * This is a RENDERING ceiling, not a search limit: the engine returns up to
+ * FIND_MAX_RESULTS hits and the host's accept classifier may discard some, so
+ * a small number here silently hid real matches. When the cap IS reached the
+ * dropdown now says so instead of presenting the list as complete.
+ */
+const MAX_VISIBLE_MATCHES = 300;
 
 /** Toggle glyph: a magnifier drawn with the viewers' own stroke style. */
 const ICON_SEARCH = [
@@ -266,8 +299,11 @@ export function buildPathBox(options: PathBoxOptions = {}): PathBoxHandle {
  * directory. The single-line layout is set by the .path-box-result flex row in
  * src/workingDir.css; this function only builds the two spans, in that order.
  */
-  const renderMatches = (paths: string[]): void => {
+  const renderMatches = (paths: string[], truncated = false): void => {
     resultsEl.textContent = '';
+    // Only the REAL matches go into `matches`: the truncation hint below is a
+    // non-selectable .path-box-hint, so keyboard navigation and Enter can never
+    // land on it.
     matches = paths.slice();
     selected = paths.length > 0 ? 0 : -1;
 
@@ -301,15 +337,65 @@ export function buildPathBox(options: PathBoxOptions = {}): PathBoxHandle {
       });
       resultsEl.appendChild(row);
     }
+
+    // SAY when the list is a prefix. A cut list used to look exactly like a
+    // complete one, which is why "it cannot find all hits" was so hard to see:
+    // the misses looked like non-existence. The hint is a plain span, so it is
+    // never a keyboard target.
+    if (truncated) {
+      const more = document.createElement('span');
+      more.className = 'path-box-hint';
+      more.textContent = 'Showing the first ' + String(paths.length) +
+        ' matches - refine the query to see more.';
+      resultsEl.appendChild(more);
+    }
+
     updateSelection();
     showResults();
   };
 
   // ---- Search ----
   /**
-   * Directory the query runs against: the host's answer when it supplied one,
-   * else the current file's own directory, else the active model's working
-   * directory (an ssh:// path for a remote working directory).
+   * True when `child` lives inside `dir` (or IS `dir`).
+   *
+   * Both separators are normalised to '/', a trailing slash is trimmed and the
+   * comparison is case-insensitive: Windows paths differ in case while POSIX
+   * ones do not, and being lenient here can only ever search a slightly larger
+   * tree, never a wrong one. A trailing '/' on `dir` is what pins the test to a
+   * real path boundary, so '/work/app' does not swallow '/work/application'.
+   */
+  const isInsideDir = (child: string, dir: string): boolean => {
+    const norm = (value: string): string => {
+      let out = value.replace(/\\/g, '/');
+      while (out.length > 1 && out.charAt(out.length - 1) === '/') {
+        out = out.slice(0, out.length - 1);
+      }
+      return out.toLowerCase();
+    };
+    const c = norm(child);
+    const d = norm(dir);
+    if (!c || !d) return false;
+    if (c === d) return true;
+    const prefix = d.charAt(d.length - 1) === '/' ? d : d + '/';
+    return c.indexOf(prefix) === 0;
+  };
+
+  /**
+   * Directory the query runs against.
+   *
+   * The host's answer wins when it supplied one. Otherwise the scope is the
+   * ACTIVE MODEL'S WORKING DIRECTORY - the project the user is working in -
+   * whenever the open file lives inside it, because searching only the file's
+   * own folder hid every match in a sibling directory (the reason a query found
+   * some hits and silently missed the rest).
+   *
+   * The file's own parent directory is the fallback for a file OUTSIDE that
+   * workspace (a log in a temp folder, a file from another project): walking a
+   * whole unrelated tree there would only add noise to a query that cannot
+   * match anything in it anyway. With no file open at all, the working
+   * directory is used directly. A remote working directory arrives as an
+   * ssh:// path, which is exactly what the main process needs to pick its
+   * remote find.
    */
   const resolveBaseDir = async (): Promise<string> => {
     if (options.searchBaseDir) {
@@ -320,18 +406,30 @@ export function buildPathBox(options: PathBoxOptions = {}): PathBoxHandle {
         return '';
       }
     }
-    if (currentPath) return parentDirOf(currentPath);
 
     const bridge = getBridge();
-    if (!bridge || typeof bridge.getWorkingDirInfo !== 'function') return '';
-    try {
-      const info = await bridge.getWorkingDirInfo();
-      if (!info) return '';
-      if (info.kind === 'remote') return 'ssh://' + info.serverName + info.path;
-      return info.path;
-    } catch (err) {
-      return '';
+    let workspaceDir = '';
+    if (bridge && typeof bridge.getWorkingDirInfo === 'function') {
+      try {
+        const info = await bridge.getWorkingDirInfo();
+        if (info) {
+          workspaceDir = info.kind === 'remote'
+            ? 'ssh://' + info.serverName + info.path
+            : info.path;
+        }
+      } catch (err) {
+        workspaceDir = '';
+      }
     }
+
+    // The open file is inside the project: search the PROJECT, not its folder.
+    if (workspaceDir && (!currentPath || isInsideDir(currentPath, workspaceDir))) {
+      return workspaceDir;
+    }
+    // The open file is outside the project: stay in its neighbourhood.
+    if (currentPath) return parentDirOf(currentPath);
+    // Nothing open: whatever working directory the model reports.
+    return workspaceDir;
   };
 
   /** Run the query currently in the field and paint the matches. */
@@ -370,17 +468,36 @@ export function buildPathBox(options: PathBoxOptions = {}): PathBoxHandle {
 
     const found: string[] = [];
     const listed = result.paths || [];
-    for (let i = 0; i < listed.length && found.length < MAX_VISIBLE_MATCHES; i++) {
+    // The cap is checked BEFORE a candidate is consumed, so `capped` means
+    // 'candidates were left over' - a length comparison afterwards could not
+    // tell 300-of-300 from 300-of-3000, and the accept filter below makes the
+    // list length even less informative.
+    let capped = false;
+    for (let i = 0; i < listed.length; i++) {
+      if (found.length >= MAX_VISIBLE_MATCHES) {
+        capped = true;
+        break;
+      }
       const candidate = listed[i];
       if (options.accept && !options.accept(candidate)) continue;
       found.push(candidate);
     }
 
+    // Either of the two ceilings may have cut the list: this one, or the
+    // engine's own (reported by the main process).
+    const truncated = capped || result.truncated === true;
+
     if (found.length === 0) {
-      renderHint('No matching file.');
+      // With the accept filter in play, an empty list after a truncated search
+      // is not proof of absence - say which situation it is.
+      renderHint(
+        truncated
+          ? 'No matching file here - the search was cut short. Refine the query.'
+          : 'No matching file.'
+      );
       return;
     }
-    renderMatches(found);
+    renderMatches(found, truncated);
   };
 
   /**
@@ -506,7 +623,7 @@ export function buildPathBox(options: PathBoxOptions = {}): PathBoxHandle {
   if (options.parent) options.parent.appendChild(rootEl);
 
   // ---- Handle ----
-  return {
+  const handle: PathBoxHandle = {
     el: rootEl,
     setPath(path: string): void {
       if (disposed || path === currentPath) return;
@@ -517,6 +634,11 @@ export function buildPathBox(options: PathBoxOptions = {}): PathBoxHandle {
     },
     exitSearch(): void {
       setSearchMode(false);
+    },
+    enterSearch(): void {
+      // setSearchMode(true) clears the field, focuses and selects it, and
+      // hides any stale dropdown, so the user can start typing at once.
+      setSearchMode(true);
     },
     isSearching(): boolean {
       return searchMode;
@@ -534,6 +656,46 @@ export function buildPathBox(options: PathBoxOptions = {}): PathBoxHandle {
       inputEl.removeEventListener('keydown', onKeyDown);
       document.removeEventListener('mousedown', onDocumentMouseDown, true);
       rootEl.remove();
+      pathBoxHandles.delete(rootEl);
     }
   };
+
+  // Make the box reachable from the DOM alone (see enterSearchInVisiblePathBox).
+  pathBoxHandles.set(rootEl, handle);
+
+  return handle;
+}
+
+/**
+ * Open search mode on the VISIBLE path box inside `scope`.
+ *
+ * Used by the Ctrl+P shortcut of src/viewSpace.ts, which owns the area's DOM
+ * but not the surfaces mounted in it: rather than threading a typed handle
+ * through every viewer, the box is found the way a user finds it - by looking.
+ * Only a box that is really PAINTED qualifies (it must have client rects), so
+ * the box of an inactive tab - hidden with an inline `display: none` - is
+ * skipped and the shortcut lands on whichever tab the user is actually on.
+ *
+ * Returns true when a box was put into search mode (the caller then swallows
+ * the shortcut), false when this area shows nothing searchable.
+ */
+export function enterSearchInVisiblePathBox(scope: ParentNode | null): boolean {
+  if (!scope) return false;
+  const boxes = Array.from(scope.querySelectorAll('.path-box')) as HTMLElement[];
+  for (const el of boxes) {
+    const handle = pathBoxHandles.get(el);
+    if (!handle) continue; // not one of ours (a static copy in some markup)
+
+    // Visibility is decided by LAYOUT, not by a class name: the view space
+    // hides inactive tabs with an inline `display: none` (no .hidden class),
+    // and a box that cannot take focus must not swallow the shortcut. An
+    // element with no client rects is either detached or inside a hidden
+    // ancestor, which covers both cases with one test.
+    if (!el.isConnected) continue;
+    if (el.getClientRects().length === 0) continue;
+
+    handle.enterSearch();
+    return true;
+  }
+  return false;
 }

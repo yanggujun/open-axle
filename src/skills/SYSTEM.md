@@ -1,5 +1,7 @@
 ## Output Requirement
-All the output follow the below format and no code fence should be applied. For responses API, the schema is also advertised to tools.
+All the output follow the ***Action JSON Scheme*** and no code fence should be applied. For responses API, the Action JSON Scheme is also advertised to tools.
+
+### Action JSON Scheme
 > {
 >   "action": "action_name",
 >   "thinking": "the think trace of LLM",

@@ -2,11 +2,22 @@ import 'highlight.js/styles/github.css'
 import './styles.css';
 import './workingDir.css';
 import './attachment.css';
-import MarkdownIt from 'markdown-it';
-import hljs from 'highlight.js';
+import {
+  createPrevRespIdState,
+  registerPrevRespId,
+  disposePrevRespId,
+  clearPrevRespId,
+  clearAllPrevRespIds,
+} from './attachment';
+// The markdown-it configuration lives in src/markdown.ts so the chat log and
+// the view space's markdown tab render identically (see renderMarkdown below).
+import { renderMarkdownHtml } from './markdown';
 import { openFolderChooser } from './workingDir';
 import type { RemoteServer } from './workingDir';
 import { WorkingDir } from './common/common';
+// Message ids: shared with the main process through a dependency-free module
+// (common.ts pulls in fs/ssh2, so ./common/id is the reliable import here).
+import { generateMessageId } from './common/id';
 import {
   registerRightTab,
   openRightTab,
@@ -69,6 +80,12 @@ interface ModelConfig {
 
 /** Broadcast payload forwarded from the main process (includes modelName). */
 interface AxleBroadcast {
+  /**
+   * Conduit Protocol `id`: the uuid of the message that produced this
+   * broadcast, stamped onto the bubble as `data-message-id`. Empty for
+   * non-conversational messages (e.g. the 'running' / 'idle' stop-state).
+   */
+  id?: string;
   message: string;
   format?: string;
   modelName?: string;
@@ -114,7 +131,9 @@ declare global {
       /** Toggle a model's active (open) flag. */
       setModelActive(modelName: string, active: boolean): Promise<boolean>;
 
-      talk(text: string, modelName?: string, attachments?: { format: string; content: string }[]): Promise<void>;
+      talk(text: string, modelName?: string, attachments?: { format: string; content: string }[], prevRespId?: string, messageId?: string): Promise<void>;
+      /** Delete one request/response pair, addressed by its message id. */
+      deleteMessage(messageId: string, modelName?: string): Promise<boolean>;
       saveImage(dataUrl: string, modelName?: string, fileName?: string, targetDir?: string): Promise<{ ok: boolean; path?: string; fileName?: string; error?: string }>;
       savePromptFile(content: string, modelName?: string, fileName?: string, asSkill?: boolean, targetDir?: string): Promise<{ ok: boolean; path?: string; fileName?: string; error?: string }>;
       switchAgent(modelName: string): Promise<boolean>;
@@ -166,6 +185,29 @@ interface Workspace {
   btnSend: HTMLButtonElement;
   /** Images pasted into this model's chat box, awaiting send. */
   attachments: AttachmentState;
+  /**
+   * Floating up-arrow button in the bottom-right corner of the chat window.
+   * It is shown once a stop-state broadcast is received. Each click jumps to
+   * the NEWEST user message and then one user message further up.
+   */
+  scrollToUserBtn: HTMLButtonElement;
+  /**
+   * Floating down-arrow button, the mirror of scrollToUserBtn: it walks the
+   * user's messages in the opposite direction (oldest first). Shown and hidden
+   * together with the up arrow.
+   */
+  scrollToUserDownBtn: HTMLButtonElement;
+  /**
+   * Index of the user message the floating arrows are currently sitting on,
+   * or -1 when no message has been visited since the walk was reset.
+   *
+   * ONE cursor shared by both arrows: the up arrow steps toward older
+   * messages, the down arrow toward newer ones. Because they move the same
+   * cursor, pressing up a few times and then down retraces exactly the same
+   * messages in the same order (two independent counters would instead send
+   * the down arrow to the opposite end of the log).
+   */
+  userJumpIndex: number;
 }
 
 // ---- UI state ----
@@ -179,44 +221,16 @@ let currentModelName: string | null = null;
 // DOM (and therefore its own chat history), so no shared buffering is needed.
 const workspaceMap = new Map<string, Workspace>();
 
-function escapeHtml(text: string): string {
-  return text
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#039;');
-}
-
+/**
+ * Render markdown for the chat log.
+ *
+ * The markdown-it instance, its options and its table renderer rules live in
+ * src/markdown.ts, shared with the view space's markdown tab, so a README
+ * previewed there and the same text pasted into the chat cannot drift apart.
+ * The name and signature are kept so no caller changes.
+ */
 function renderMarkdown(text: string): string {
-  const md = new MarkdownIt({
-    html: true,
-    linkify: true,
-    highlight: function (str, lang) {
-      if (lang && hljs.getLanguage(lang)) {
-        try {
-          return '<pre><code class="hljs language-'+ lang+ '">' +
-                hljs.highlight(str, { language: lang, ignoreIllegals: true }).value +
-                '</code></pre>';
-        } catch (__) {}
-      }
-      // fallback: escape
-      return '<pre class="hljs"><code>' + escapeHtml(str) + '</code></pre>';
-    }
-  });
-
-  // Wrap rendered tables in a horizontally scrollable container so that wide
-  // tables (too large for the message width) show a horizontal scroll bar
-  // instead of overflowing the layout.
-  md.renderer.rules.table_open = () => '<div class="table-scroll" style="overflow-x:auto; max-width:100%;">\n<table style="border-collapse: collapse; border: 1px solid #d0d7de;">\n';
-  md.renderer.rules.table_close = () => '</table>\n</div>\n';
-
-  // Add a border (and padding) to every header and data cell so that each
-  // table cell is visually separated by a border line.
-  md.renderer.rules.th_open = () => '<th style="border: 1px solid #d0d7de; padding: 6px 13px;">';
-  md.renderer.rules.td_open = () => '<td style="border: 1px solid #d0d7de; padding: 6px 13px;">';
-
-  return md.render(text) as string;
+  return renderMarkdownHtml(text);
 }
 
 function formatBody(text: string, format = ''): string {
@@ -262,6 +276,165 @@ function showImageOverlay(src: string, alt = ''): void {
   imageOverlay.classList.remove('hidden');
 }
 
+/**
+ * Reveal cadence for chat messages that arrive TOGETHER.
+ *
+ * One model turn often produces several bubbles in a single burst (text, a
+ * diff, an image, a reasoning note). Appending them all synchronously made them
+ * appear at the same instant, so a burst read as one wall of text. Instead the
+ * bubbles are still APPENDED at once -- DOM order, log scroll height,
+ * `lastElementChild` and the user-message scans stay exactly as before -- but a
+ * bubble can be appended and still be INVISIBLE: a bubble that has to wait
+ * carries .message-pending (see styles.css), which hides it without touching
+ * layout, and is uncovered MESSAGE_REVEAL_STAGGER_MS after the previous one so
+ * the existing pop animation plays. A burst therefore arrives as a short
+ * ripple of bubbles instead of a single frame.
+ *
+ * The cadence is measured against the time of the LAST reveal rather than
+ * relying on a chain of timers alone: a message that arrives long after the
+ * previous one (the normal, unrelated case) is still shown immediately, and
+ * only arrivals inside the stagger window are held back.
+ *
+ * 260ms is tuned against the 560ms bubble-pop animation in styles.css: each
+ * bubble gets a good quarter-second to establish its rise before the next one
+ * starts, so a burst reads as a smooth ripple. The two durations deliberately
+ * OVERLAP -- waiting for each animation to finish before starting the next
+ * would make a long reply crawl in.
+ */
+const MESSAGE_REVEAL_STAGGER_MS = 260;
+
+interface MessageRevealQueue {
+  /** Bubbles that are already in the log but still hidden, in arrival order. */
+  waiting: HTMLElement[];
+  /** Timer that reveals the next one, or null when none is armed. */
+  timer: number | null;
+  /** performance.now() of the last reveal, for the stagger measurement. */
+  lastRevealAt: number;
+}
+
+const messageRevealQueues = new Map<HTMLElement, MessageRevealQueue>();
+
+/** True when the OS asks for reduced motion: bubbles then appear at once. */
+function prefersReducedMotion(): boolean {
+  return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+}
+
+function messageRevealQueueOf(log: HTMLElement): MessageRevealQueue {
+  let q = messageRevealQueues.get(log);
+  if (!q) {
+    q = { waiting: [], timer: null, lastRevealAt: -Infinity };
+    messageRevealQueues.set(log, q);
+  }
+  return q;
+}
+
+/**
+ * Show one queued bubble: drop the hiding class, play the pop, follow it with
+ * the scroll. The animation class is removed again on animationend, so nothing
+ * replays the animation later. Under reduce-motion the class is skipped and the
+ * bubble simply appears.
+ */
+function revealMessage(log: HTMLElement, el: HTMLElement): void {
+  el.classList.remove('message-pending');
+
+  if (!prefersReducedMotion()) {
+    el.classList.add('message-pop');
+    el.addEventListener(
+      'animationend',
+      () => el.classList.remove('message-pop'),
+      { once: true }
+    );
+  }
+
+  messageRevealQueueOf(log).lastRevealAt = performance.now();
+  log.scrollTop = log.scrollHeight;
+}
+
+/** Arm the timer that reveals the next queued bubble, honouring the cadence. */
+function pumpMessageReveal(log: HTMLElement): void {
+  const q = messageRevealQueueOf(log);
+  if (q.timer !== null || q.waiting.length === 0) return;
+
+  // Wait only for the REST of the stagger: the bubbles of one burst are
+  // appended in the same tick, so the first one was revealed just now.
+  const elapsed = performance.now() - q.lastRevealAt;
+  const delay = Math.max(0, MESSAGE_REVEAL_STAGGER_MS - elapsed);
+
+  q.timer = window.setTimeout(() => {
+    q.timer = null;
+    const next = q.waiting.shift();
+    if (!next) return;
+    revealMessage(log, next);
+    pumpMessageReveal(log);
+  }, delay);
+}
+
+/**
+ * Append `el` to the chat log and give it its turn on screen.
+ *
+ * `showNow` forces an immediate reveal; the chat log passes it for the user's
+ * OWN message, which must never be held back (the send path also reads
+ * `log.lastElementChild` straight after this call).
+ *
+ * The element always enters the DOM immediately -- only its VISIBILITY may be
+ * delayed -- so `lastElementChild`, the user-message scans and the measured log
+ * height stay correct at every moment.
+ */
+function enqueueMessage(log: HTMLElement, el: HTMLElement, showNow = false): void {
+  log.appendChild(el);
+
+  if (showNow || prefersReducedMotion()) {
+    revealMessage(log, el);
+    return;
+  }
+
+  const q = messageRevealQueueOf(log);
+  const idle = q.waiting.length === 0 && q.timer === null;
+
+  // A bubble that arrives on its own -- or the first of a burst -- is shown at
+  // once: the cadence may not be needed at all, and holding back a lone message
+  // would only make the log feel laggy.
+  if (idle && performance.now() - q.lastRevealAt >= MESSAGE_REVEAL_STAGGER_MS) {
+    revealMessage(log, el);
+    return;
+  }
+
+  // Part of a burst: park it invisible and let the pump feed it its turn.
+  el.classList.add('message-pending');
+  q.waiting.push(el);
+  pumpMessageReveal(log);
+}
+
+/**
+ * Reveal every waiting bubble right now and stop the cadence. Used when the log
+ * is about to be emptied: a bubble that is still hidden must never outlive the
+ * Clear it was queued behind.
+ */
+function flushMessageReveal(log: HTMLElement): void {
+  const q = messageRevealQueues.get(log);
+  if (!q) return;
+  if (q.timer !== null) {
+    window.clearTimeout(q.timer);
+    q.timer = null;
+  }
+  const waiting = q.waiting;
+  q.waiting = [];
+  for (const el of waiting) revealMessage(log, el);
+  // The burst is over: the next message must appear without any delay.
+  q.lastRevealAt = -Infinity;
+}
+
+/**
+ * Drop all state for a log that is going away (its panel was removed), so the
+ * Map cannot keep a detached chat log alive.
+ */
+function forgetMessageReveal(log: HTMLElement): void {
+  const q = messageRevealQueues.get(log);
+  if (!q) return;
+  if (q.timer !== null) window.clearTimeout(q.timer);
+  messageRevealQueues.delete(log);
+}
+
 function renderMessageInto(
   log: HTMLElement,
   type: string,
@@ -269,10 +442,17 @@ function renderMessageInto(
   format = '',
   signal = '',
   modelName?: string,
-  misc?: Record<string, string>
+  misc?: Record<string, string>,
+  messageId = ''
 ): void {
   const msgDiv = document.createElement('div');
   msgDiv.className = `message ${type}${format === 'reasoning' ? ' reasoning' : ''}${format === 'diff' ? ' diff' : ''}`;
+  // The id travels with the bubble as a data attribute: it ties the rendered
+  // message back to the turn (and the conversation-history entry) that
+  // produced it. Non-conversational messages have no id and get none.
+  if (messageId) {
+    msgDiv.dataset.messageId = messageId;
+  }
   const time = new Date().toLocaleTimeString();
 
   // A 'diff' message (a successful change_file operation) carries the file
@@ -293,7 +473,16 @@ function renderMessageInto(
     <div class="message-divider"></div>
     <div class="message-body">${hasDiff ? '' : text ? formatBody(text, format) : ''}</div>
   `;
-  log.appendChild(msgDiv);
+  // The bubble enters the log NOW but may be revealed a moment later, so that
+  // the several messages of one turn pop in one after another (see
+  // enqueueMessage). The user's own message is always shown immediately: the
+  // send path reads `log.lastElementChild` right after this call.
+  enqueueMessage(log, msgDiv, type === 'user');
+
+  // NOTE: the pair DELETE button is deliberately NOT attached here. Like the
+  // collapse toggle it only becomes available once the turn is finished (the
+  // stop-state branch of handleResponse grants it), because deleting a pair
+  // mid-stream would pull the conversation out from under the running loop.
 
   // Original text on the LEFT, new text on the RIGHT, differing lines and
   // words highlighted, with the edited file's path shown above the grid.
@@ -349,7 +538,8 @@ function renderMessageInto(
     attachPersistableActions(msgDiv, text, modelName);
   }
 
-  log.scrollTop = log.scrollHeight;
+  // No scroll here: the bubble may still be waiting for its turn, and
+  // revealMessage scrolls the log to the bottom when it actually uncovers it.
 }
 
 /**
@@ -556,6 +746,401 @@ function attachPersistableActions(
 }
 
 /**
+ * Up-arrow glyph of the floating 'jump to an earlier user message' button in
+ * the bottom-right corner of the chat window. Inlined as SVG so the button
+ * needs no external asset and stays crisp at any size.
+ */
+const UP_ARROW_SVG =
+  '<svg viewBox="0 0 24 24" width="26" height="26" aria-hidden="true" focusable="false">' +
+  '<path d="M12 4.6 L12 19.4" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" fill="none"/>' +
+  '<path d="M5.2 11.2 L12 4.6 L18.8 11.2" stroke="currentColor" stroke-width="2.4" ' +
+  'stroke-linecap="round" stroke-linejoin="round" fill="none"/>' +
+  '</svg>';
+
+/**
+ * Down-arrow glyph of the second floating jump button. It is the exact mirror
+ * of UP_ARROW_SVG (same 26px box, same 2.4 stroke) so the pair reads as one
+ * control; the two buttons walk the user's messages in opposite directions.
+ */
+const DOWN_ARROW_SVG =
+  '<svg viewBox="0 0 24 24" width="26" height="26" aria-hidden="true" focusable="false">' +
+  '<path d="M12 4.6 L12 19.4" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" fill="none"/>' +
+  '<path d="M5.2 12.8 L12 19.4 L18.8 12.8" stroke="currentColor" stroke-width="2.4" ' +
+  'stroke-linecap="round" stroke-linejoin="round" fill="none"/>' +
+  '</svg>';
+
+/**
+ * Double-chevron glyph of the chat input's tool-bar toggle: two stacked
+ * upward chevrons, i.e. 'expand the toolbar upwards'. It sits at the LEFT of
+ * the chat input box and is the only part of the tool row visible while the
+ * toolbar is collapsed (which is the default). CSS flips it 180deg while the
+ * toolbar is open so the same button then reads as 'collapse'.
+ */
+const DOUBLE_UP_ARROW_SVG =
+  '<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false" ' +
+  'fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">' +
+  '<path d="M6 13 L12 7 L18 13"/>' +
+  '<path d="M6 18 L12 12 L18 18"/>' +
+  '</svg>';
+
+/**
+ * Inline SVG glyphs of the chat-input tool buttons. The text labels these
+ * buttons used to carry ('Get Skills', 'Reload', 'Clear') moved into their
+ * tooltips so the chat input keeps a single compact icon row. They use
+ * `currentColor` so the CSS hover / disabled colours apply to the strokes.
+ */
+const ICON_SKILLS =
+  '<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false" ' +
+  'fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">' +
+  '<path d="M4 5.5 A1.5 1.5 0 0 1 5.5 4 H11 v16 H5.5 A1.5 1.5 0 0 1 4 18.5 Z"/>' +
+  '<path d="M20 5.5 A1.5 1.5 0 0 0 18.5 4 H13 v16 h5.5 A1.5 1.5 0 0 0 20 18.5 Z"/>' +
+  '</svg>';
+
+const ICON_RELOAD =
+  '<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false" ' +
+  'fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">' +
+  '<path d="M20 12 A8 8 0 1 1 17.4 6.2"/>' +
+  '<path d="M20 4 V9 H15"/>' +
+  '</svg>';
+
+const ICON_CLEAR =
+  '<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false" ' +
+  'fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">' +
+  '<path d="M4 7 H20"/>' +
+  '<path d="M9 7 V4.8 A0.8 0.8 0 0 1 9.8 4 H14.2 A0.8 0.8 0 0 1 15 4.8 V7"/>' +
+  '<path d="M6.3 7 L7.2 19.2 A1.9 1.9 0 0 0 9.1 21 H14.9 A1.9 1.9 0 0 0 16.8 19.2 L17.7 7"/>' +
+  '<path d="M10.2 11 V17"/>' +
+  '<path d="M13.8 11 V17"/>' +
+  '</svg>';
+
+/**
+ * The chat messages written by the user, OLDEST first. User image messages
+ * (class 'message user image-message') count as user messages too: they are
+ * rendered as the same green bubble the typed messages use.
+ */
+function userMessagesOf(log: HTMLElement): HTMLElement[] {
+  return Array.from(log.querySelectorAll('.message.user')) as HTMLElement[];
+}
+
+/**
+ * Scroll the chat log so `el` sits at its top edge. The offset is measured from
+ * the bounding rects (not offsetTop) so it stays correct no matter what the
+ * offsetParent of the message happens to be, and it is clamped to the real
+ * scroll range so a short log cannot produce a negative scrollTop.
+ */
+function scrollLogToElement(log: HTMLElement, el: HTMLElement): void {
+  const logRect = log.getBoundingClientRect();
+  const elRect = el.getBoundingClientRect();
+  const target = log.scrollTop + (elRect.top - logRect.top) - 8;
+  const max = Math.max(0, log.scrollHeight - log.clientHeight);
+  log.scrollTop = Math.max(0, Math.min(target, max));
+}
+
+/**
+ * Hide BOTH floating jump buttons and forget how far the user had walked in
+ * either direction. The pair behaves as one control: they appear together and
+ * disappear together.
+ */
+function hideScrollToUser(ws: Workspace): void {
+  ws.scrollToUserBtn.classList.add('hidden');
+  if (ws.scrollToUserDownBtn) ws.scrollToUserDownBtn.classList.add('hidden');
+  ws.userJumpIndex = -1;
+}
+
+/**
+ * Show the floating jump buttons once a task loop has stopped. They are
+ * pointless (and stay hidden) while the log holds no user message at all.
+ */
+function showScrollToUser(ws: Workspace): void {
+  if (userMessagesOf(ws.chatLog).length === 0) {
+    hideScrollToUser(ws);
+    return;
+  }
+  ws.userJumpIndex = -1;
+  ws.scrollToUserBtn.classList.remove('hidden');
+  if (ws.scrollToUserDownBtn) ws.scrollToUserDownBtn.classList.remove('hidden');
+}
+
+/**
+ * Walk UP through the user's messages: the first click lands on the NEWEST user
+ * message, the next one on the message before it, and so on. The walk stops at
+ * the oldest message (it stays there and the button stays visible); the cursor
+ * is only reset when the buttons are hidden again (new send / logout of the
+ * stop-state) or when a fresh stop-state arrives.
+ *
+ * The cursor is SHARED with the down arrow (see jumpToUserMessageDown), so the
+ * two buttons walk one single sequence of user messages instead of each keeping
+ * its own position.
+ */
+function jumpToUserMessage(ws: Workspace): void {
+  const users = userMessagesOf(ws.chatLog);
+  if (users.length === 0) {
+    hideScrollToUser(ws);
+    return;
+  }
+  // No message visited yet: start at the newest one. Otherwise step one
+  // message further up and stay on the oldest one when the top is reached.
+  const next = ws.userJumpIndex < 0 ? users.length - 1 : Math.max(0, ws.userJumpIndex - 1);
+  ws.userJumpIndex = next;
+  const target = users[next];
+
+  scrollLogToElement(ws.chatLog, target);
+
+  // Flash the message briefly so the jump target is easy to follow.
+  target.classList.remove('user-jump-flash');
+  void target.offsetWidth; // restart the CSS animation
+  target.classList.add('user-jump-flash');
+  window.setTimeout(() => target.classList.remove('user-jump-flash'), 1400);
+}
+
+/**
+ * Walk DOWN through the user's messages -- the exact mirror of
+ * jumpToUserMessage: the first click lands on the OLDEST user message, the next
+ * one on the message after it, and so on toward the newest. The walk stops at
+ * the newest message (it stays there and the button stays visible); the cursor
+ * is only reset when the buttons are hidden again or when a fresh stop-state
+ * arrives.
+ *
+ * It moves the SAME cursor as the up arrow, so pressing it after walking up
+ * retraces those very messages back toward the newest instead of jumping to the
+ * opposite end of the log.
+ */
+function jumpToUserMessageDown(ws: Workspace): void {
+  const users = userMessagesOf(ws.chatLog);
+  if (users.length === 0) {
+    hideScrollToUser(ws);
+    return;
+  }
+  // No message visited yet: start at the oldest one. Otherwise step one
+  // message further down and stay on the newest one when the bottom is reached.
+  const next = ws.userJumpIndex < 0 ? 0 : Math.min(users.length - 1, ws.userJumpIndex + 1);
+  ws.userJumpIndex = next;
+  const target = users[next];
+
+  scrollLogToElement(ws.chatLog, target);
+
+  // Same flash treatment as the up arrow, so both directions feel identical.
+  target.classList.remove('user-jump-flash');
+  void target.offsetWidth; // restart the CSS animation
+  target.classList.add('user-jump-flash');
+  window.setTimeout(() => target.classList.remove('user-jump-flash'), 1400);
+}
+
+/**
+ * Make sure EVERY user message in the log owns a small collapse toggle in its
+ * top-right corner.
+ *
+ * The toggle is a PERMANENT, per-message affordance: an earlier message never
+ * loses its button when a new user message arrives, and calling this again is
+ * harmless (existing toggles are left exactly as they are).
+ */
+function attachShrinkButton(log: HTMLElement): void {
+  for (const userMsg of userMessagesOf(log)) {
+    attachShrinkButtonTo(log, userMsg);
+  }
+}
+
+/**
+ * Give ONE user message its collapse toggle, unless it already has one.
+ * Clicking the toggle hides every message between this user message and the
+ * NEXT user message (i.e. its whole reply block, or everything after it when
+ * it is the newest one) and replaces them with a one-line note; clicking
+ * again brings all of those messages back.
+ */
+/**
+ * The shared TOP-RIGHT action row of a message bubble.
+ *
+ * It hosts the per-message buttons and is created on demand (only for bubbles
+ * that actually own one). The row is right-aligned and its children are laid
+ * out left to right, which is what puts the DELETE button to the LEFT of the
+ * collapse toggle: the delete button is inserted first.
+ *
+ * Why a row instead of absolutely positioning each button: the number of
+ * buttons per bubble varies (delete needs a data-message-id, collapse is only
+ * granted to user messages once their turn ends), and a flex row keeps them
+ * aligned and non-overlapping without recomputing offsets.
+ */
+function ensureMessageActions(msgDiv: HTMLElement): HTMLElement {
+  let row = msgDiv.querySelector(':scope > .message-top-actions') as HTMLElement | null;
+  if (!row) {
+    row = document.createElement('div');
+    row.className = 'message-top-actions';
+    msgDiv.appendChild(row);
+  }
+  return row;
+}
+
+/**
+ * Give ONE message bubble its delete button, unless it already has one.
+ *
+ * Only bubbles that carry a `data-message-id` earn the button: the id is what
+ * makes a request/response PAIR addressable, both in the log (every bubble of
+ * that turn shares it) and in the agent (local history for the completion API,
+ * the stored response on the server for the responses API).
+ *
+ * Clicking it asks for confirmation, then removes EVERY bubble carrying the
+ * same id and tells the agent to drop the pair from the conversation.
+ */
+function attachDeleteButtonTo(log: HTMLElement, msgDiv: HTMLElement, modelName?: string): void {
+  const messageId = msgDiv.dataset.messageId ?? '';
+  if (!messageId) return;
+
+  const row = ensureMessageActions(msgDiv);
+  // Idempotent: never stack a second delete button on the same bubble.
+  if (row.querySelector(':scope > .message-delete-btn')) return;
+
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'message-delete-btn';
+  btn.textContent = '\u00d7'; // multiplication sign: 'delete'
+  btn.title = 'Delete this request and its response';
+  // FIRST child of the row, so it sits LEFT of the collapse toggle.
+  row.insertBefore(btn, row.firstChild);
+
+  btn.addEventListener('click', (e: MouseEvent) => {
+    e.stopPropagation();
+    // A delete removes the turn from the CONVERSATION too, so it must be
+    // confirmed: unlike collapsing, it cannot be undone by a second click.
+    const ok = window.confirm(
+      'Delete this request and its response?\n\n' +
+        'Every message of this turn is removed from the chat log and from the conversation.'
+    );
+    if (!ok) return;
+
+    deleteMessagePair(log, messageId, modelName);
+  });
+}
+
+/**
+ * Ensure a bubble owns its delete button when it has a message id. Bubbles
+ * without an id (stop-state signals, notes) are left untouched.
+ */
+function attachDeleteButton(log: HTMLElement, msgDiv: HTMLElement, modelName?: string): void {
+  if (!msgDiv.dataset.messageId) return;
+  attachDeleteButtonTo(log, msgDiv, modelName);
+}
+
+/**
+ * Grant the pair delete button to EVERY bubble in the log that carries a
+ * message id.
+ *
+ * Called when a turn finishes (the idle stop-state), never while it streams:
+ * a request/response pair is only deletable once the conversation is at rest.
+ * Rendered bubbles are never finished before then, so one sweep covers the
+ * whole turn - all of its bubbles share the message id, and the button is
+ * idempotent per bubble.
+ */
+function attachDeleteButtons(log: HTMLElement): void {
+  for (const msgDiv of Array.from(log.querySelectorAll('.message')) as HTMLElement[]) {
+    attachDeleteButton(log, msgDiv);
+  }
+}
+
+/**
+ * Remove EVERY bubble in the log that belongs to `messageId`, then ask the
+ * agent to drop the pair from the conversation.
+ *
+ * Bubbles hidden behind a collapse toggle are expanded first, so the user sees
+ * exactly what is going away and no collapsed block is left with a stale
+ * 'N messages collapsed' note. The IPC call is fire-and-forget with an error
+ * log: the log is already correct from the user's point of view, and a failed
+ * server-side delete (e.g. an already-expired response) must not resurrect the
+ * bubbles.
+ */
+function deleteMessagePair(log: HTMLElement, messageId: string, modelName?: string): void {
+  // Reveal anything currently collapsed, so the removal is visible and the
+  // collapse notes disappear with their blocks.
+  for (const el of Array.from(log.querySelectorAll('.msg-collapsed'))) {
+    el.classList.remove('msg-collapsed');
+  }
+  for (const el of Array.from(log.querySelectorAll('.msg-collapsed-note'))) {
+    el.remove();
+  }
+  // A toggle that stayed expanded still holds its state in a closure; the
+  // buttons go away with their bubbles below, so no stale handler survives.
+
+  for (const el of Array.from(log.children) as HTMLElement[]) {
+    if (el.dataset.messageId === messageId) {
+      el.remove();
+    }
+  }
+
+  void window.axle
+    .deleteMessage(messageId, modelName)
+    .catch((err: unknown) => console.error('[axle] deleteMessage failed:', err));
+}
+
+function attachShrinkButtonTo(log: HTMLElement, userMsg: HTMLElement): void {
+  // Idempotent: never stack a second toggle on the same message.
+  if (userMsg.querySelector(':scope > .message-top-actions > .message-shrink-btn') ||
+      userMsg.querySelector(':scope > .message-shrink-btn')) return;
+  // Image bubbles are separate user messages without a reply block.
+  if (userMsg.classList.contains('image-message')) return;
+
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'message-shrink-btn';
+  btn.textContent = '\u2212'; // minus sign: 'collapse'
+  btn.title = 'Collapse the replies to this message';
+  // Appended to the shared top-right row LAST, so it sits RIGHT of the delete
+  // button (which is inserted at the front of the same row).
+  ensureMessageActions(userMsg).appendChild(btn);
+
+  let collapsedEls: HTMLElement[] = [];
+  let note: HTMLElement | null = null;
+
+  const expand = (): void => {
+    for (const el of collapsedEls) el.classList.remove('msg-collapsed');
+    collapsedEls = [];
+    if (note) {
+      note.remove();
+      note = null;
+    }
+    btn.textContent = '\u2212';
+    btn.title = 'Collapse the replies to this message';
+  };
+
+  const collapse = (): void => {
+    const children = Array.from(log.children) as HTMLElement[];
+    const start = children.indexOf(userMsg);
+    if (start < 0) return;
+
+    // Collect the sibling messages that follow this user message, stopping at
+    // the NEXT user message (there is none for the newest one, so in that case
+    // everything after it is part of the block).
+    const collected: HTMLElement[] = [];
+    for (let i = start + 1; i < children.length; i++) {
+      const el = children[i];
+      if (el.classList.contains('message') && el.classList.contains('user')) break;
+      if (el.classList.contains('msg-collapsed-note')) continue;
+      if (el.classList.contains('message')) collected.push(el);
+    }
+    if (collected.length === 0) return; // Nothing to collapse.
+
+    collapsedEls = collected;
+    for (const el of collected) el.classList.add('msg-collapsed');
+
+    // The note makes the hidden replies discoverable and expands them again on
+    // a click, so nothing can be lost behind a collapsed block.
+    note = document.createElement('div');
+    note.className = 'msg-collapsed-note';
+    note.textContent = collected.length + (collected.length === 1 ? ' message collapsed' : ' messages collapsed');
+    note.title = 'Click to show the collapsed messages';
+    note.addEventListener('click', () => expand());
+    userMsg.insertAdjacentElement('afterend', note);
+
+    btn.textContent = '+';
+    btn.title = 'Show the collapsed replies';
+  };
+
+  btn.addEventListener('click', (e: MouseEvent) => {
+    e.stopPropagation();
+    if (collapsedEls.length > 0) expand();
+    else collapse();
+  });
+}
+
+/**
  * Build an isolated workspace panel for a single model and wire up all of its
  * per-tab event handlers (bound to this model's name). Returns the Workspace.
  */
@@ -566,21 +1151,33 @@ function buildWorkspace(model: ModelConfig): Workspace {
   panel.className = 'chat-area workspace hidden';
   panel.dataset.model = modelName;
 
-  // Controls (skills / reload / clear + cd control)
-  const controls = document.createElement('div');
-  controls.className = 'controls';
-
+  // Chat-input tool buttons. They used to be text buttons on a separate
+  // 'controls' bar above the chat box; they are now ICON buttons that sit on
+  // the top-left of the chat input box itself, so the input keeps a single
+  // compact row of tools. The visible labels moved into the tooltips.
   const btnSkills = document.createElement('button');
-  btnSkills.textContent = 'Get Skills';
-  const btnReload = document.createElement('button');
-  btnReload.textContent = 'Reload';
-  const btnClear = document.createElement('button');
-  btnClear.textContent = 'Clear';
+  btnSkills.type = 'button';
+  btnSkills.className = 'tool-btn';
+  btnSkills.innerHTML = ICON_SKILLS;
+  btnSkills.title = 'Get Skills';
 
-  const cdControl = document.createElement('div');
-  cdControl.className = 'cd-control';
+  const btnReload = document.createElement('button');
+  btnReload.type = 'button';
+  btnReload.className = 'tool-btn';
+  btnReload.innerHTML = ICON_RELOAD;
+  btnReload.title = 'Reload the conversation';
+
+  const btnClear = document.createElement('button');
+  btnClear.type = 'button';
+  btnClear.className = 'tool-btn tool-btn-danger';
+  btnClear.innerHTML = ICON_CLEAR;
+  btnClear.title = 'Clear the chat log';
+
+  // The current-directory label is no longer displayed (the working directory
+  // is shown in the right-dock Files tab), but the element is kept so
+  // ws.dirLabel.textContent assignments elsewhere still work.
   const dirLabel = document.createElement('span');
-  dirLabel.className = 'current-dir';
+  dirLabel.className = 'current-dir hidden';
   dirLabel.textContent = 'Loading...';
 
   // NOTE: the 'Change Dir' control now lives in the right-dock 'Files' tab
@@ -602,31 +1199,109 @@ function buildWorkspace(model: ModelConfig): Workspace {
   // NOTE: the 'Files' button was removed from the controls bar. The Files dock
   // tab can still be opened programmatically (openRightTab(FILES_TAB_ID)).
 
-  controls.appendChild(btnSkills);
-  controls.appendChild(btnReload);
-  controls.appendChild(btnClear);
-  controls.appendChild(cdControl);
 
-  // Chat log
+  // Chat log. The log itself stays the scroll container; it is placed inside
+  // a positioned wrapper so the floating 'jump to an earlier user message'
+  // button can be pinned to the bottom-right corner of the chat window
+  // WITHOUT taking part in the layout (and without ever scrolling away with
+  // the messages).
+  const chatLogWrap = document.createElement('div');
+  chatLogWrap.className = 'chat-log-wrap';
+
   const chatLog = document.createElement('div');
   chatLog.className = 'chat-log';
-  panel.appendChild(chatLog);
+  chatLogWrap.appendChild(chatLog);
 
-  // Controls row sits directly ABOVE the input area (moved from the top).
-  panel.appendChild(controls);
+  // Floating up-arrow button (hidden until a stop-state broadcast arrives).
+  const scrollToUserBtn = document.createElement('button');
+  scrollToUserBtn.type = 'button';
+  scrollToUserBtn.className = 'chat-log-scroll-btn hidden';
+  scrollToUserBtn.title = 'Jump to the latest user message';
+  scrollToUserBtn.innerHTML = UP_ARROW_SVG;
+  chatLogWrap.appendChild(scrollToUserBtn);
 
-  // Input area (chat box)
+  // Second floating button: the down arrow. It mirrors the up arrow (same
+  // size/shape) and walks the user's messages in the OPPOSITE direction --
+  // oldest first, then forward toward the newest. The `-down` class only
+  // changes where it sits (see styles.css) so the two never overlap.
+  const scrollToUserDownBtn = document.createElement('button');
+  scrollToUserDownBtn.type = 'button';
+  scrollToUserDownBtn.className = 'chat-log-scroll-btn chat-log-scroll-btn-down hidden';
+  scrollToUserDownBtn.title = 'Jump to the earliest user message';
+  scrollToUserDownBtn.innerHTML = DOWN_ARROW_SVG;
+  chatLogWrap.appendChild(scrollToUserDownBtn);
+
+  panel.appendChild(chatLogWrap);
+
+  // Input area (chat box). It is a vertical stack: a compact row of ICON
+  // TOOL buttons across the top-left, then the text box with the Send button.
+  // The old 'controls' bar was removed entirely.
   const inputArea = document.createElement('div');
   inputArea.className = 'input-area';
 
   // Pasted-image attachments: createAttachmentState() (src/attachment.ts) builds
-  // the 'Images' button, pinned to the LEFT of the chat box. While nothing is
-  // pending it stays grayed out; as soon as at least one image is attached it
-  // takes the Send button's accent color. Clicking it toggles the popover that
-  // lists every pending image (thumbnail + name + size + '×' remove), with a
+  // the attachment icon button. While nothing is pending it stays grayed out;
+  // as soon as at least one image is attached it takes the Send button's accent
+  // color and shows a count badge. Clicking it toggles the popover that lists
+  // every pending image (thumbnail + name + size + '×' remove), with a
   // 'Clear all' action in its footer.
   const attachment = createAttachmentState();
-  inputArea.appendChild(attachment.button);
+  // 'Previous response id' control: a second icon button in the same tool row.
+  // It opens a one-field popover; the value is read at send time and cleared
+  // right after the message is handed to the agent.
+  // The id field is only editable for models that actually talk to the
+  // Responses API; otherwise the icon still opens the popover but the input
+  // is disabled (with a hint explaining why).
+  const prevResp = createPrevRespIdState({ enabled: Boolean(model.responses) });
+
+  // Top-left tool row: attachments, skills, reload, clear.
+  const inputTools = document.createElement('div');
+  inputTools.className = 'input-tools collapsed';
+  inputTools.appendChild(attachment.button);
+  inputTools.appendChild(prevResp.button);
+  inputTools.appendChild(btnSkills);
+  inputTools.appendChild(btnReload);
+  inputTools.appendChild(btnClear);
+  inputTools.appendChild(dirLabel); // kept in the DOM, hidden by CSS
+
+  // Second row: the text box and the Send button.
+  const inputRow = document.createElement('div');
+  inputRow.className = 'input-row';
+
+  // Tools toggle: a double-up-arrow sitting at the LEFT of the chat input box.
+  // The icon tool row above starts COLLAPSED, so this button is the only way to
+  // reveal it; clicking it again hides the row and leaves just the arrow (and
+  // the text box) behind. aria-expanded + the title keep the state announced.
+  const btnToggleTools = document.createElement('button');
+  btnToggleTools.type = 'button';
+  btnToggleTools.className = 'tools-toggle';
+  btnToggleTools.title = 'Show tools';
+  btnToggleTools.setAttribute('aria-expanded', 'false');
+  btnToggleTools.innerHTML = DOUBLE_UP_ARROW_SVG;
+  btnToggleTools.addEventListener('click', (e: MouseEvent) => {
+    e.stopPropagation();
+    const nowCollapsed = inputTools.classList.toggle('collapsed');
+    btnToggleTools.classList.toggle('expanded', !nowCollapsed);
+    btnToggleTools.setAttribute('aria-expanded', String(!nowCollapsed));
+    btnToggleTools.title = nowCollapsed ? 'Show tools' : 'Hide tools';
+  });
+
+  /**
+   * Open the tool row if it is currently collapsed, keeping the toggle button's
+   * class / aria-expanded / title in sync. Idempotent: it is a no-op when the
+   * row is already open, so callers may invoke it unconditionally.
+   *
+   * Used to surface the row automatically when something in it becomes
+   * relevant -- in particular when an image is pasted or dropped, because the
+   * attachment button (and its count badge) lives in there.
+   */
+  const expandTools = (): void => {
+    if (!inputTools.classList.contains('collapsed')) return;
+    inputTools.classList.remove('collapsed');
+    btnToggleTools.classList.add('expanded');
+    btnToggleTools.setAttribute('aria-expanded', 'true');
+    btnToggleTools.title = 'Hide tools';
+  };
 
   const messageInput = document.createElement('textarea');
   messageInput.placeholder = 'Type a message...';
@@ -639,21 +1314,51 @@ function buildWorkspace(model: ModelConfig): Workspace {
   // that rule takes effect automatically whenever the button is toggled
   // (see handleResponse, which disables the button while the agent runs).
   btnSend.className = 'send-btn';
-  inputArea.appendChild(messageInput);
-  inputArea.appendChild(btnSend);
+  inputRow.appendChild(btnToggleTools);
+  inputRow.appendChild(messageInput);
+  inputRow.appendChild(btnSend);
+
+  inputArea.appendChild(inputTools);
+  inputArea.appendChild(inputRow);
   // The popover is absolutely positioned against .input-area, so it floats
   // above the chat box without consuming layout space.
   inputArea.appendChild(attachment.popup);
+  inputArea.appendChild(prevResp.popup);
   panel.appendChild(inputArea);
 
   // Pending images for this chat box (used by the paste handler below).
   const attachments = attachment.state;
 
-  const ws: Workspace = { panel, chatLog, messageInput, dirLabel, isRunning: false, btnSend, attachments };
+  const ws: Workspace = {
+    panel,
+    chatLog,
+    messageInput,
+    dirLabel,
+    isRunning: false,
+    btnSend,
+    attachments,
+    scrollToUserBtn,
+    userJumpIndex: -1,
+    scrollToUserDownBtn,
+  };
 
   // Track this panel's pending pasted images so getPastedImages() /
   // window.pastedImages can resolve them for the model in focus.
   registerAttachment(modelName, attachments);
+  registerPrevRespId(modelName, prevResp.state);
+
+  // Floating up-arrow button: each click walks one user message further up
+  // (newest first) and flashes the message it landed on.
+  scrollToUserBtn.addEventListener('click', (e: MouseEvent) => {
+    e.stopPropagation();
+    jumpToUserMessage(ws);
+  });
+
+  // Down arrow: walk the user's messages in the opposite direction.
+  scrollToUserDownBtn.addEventListener('click', (e: MouseEvent) => {
+    e.stopPropagation();
+    jumpToUserMessageDown(ws);
+  });
 
   // ---- Per-tab event handlers (bound to THIS model name) ----
   const doSend = (): void => {
@@ -671,61 +1376,90 @@ function buildWorkspace(model: ModelConfig): Workspace {
     // Allow sending when there is text OR at least one attached image.
     if (!text && !attachmentsToSend) return;
 
-    // The user's outgoing content is SPLIT into separate chat messages rather
-    // than a single bubble with an inline thumbnail gallery: the typed text
-    // becomes ONE 'user' chat message, and each attached image becomes its
-    // OWN separate image message. Every image is shown at its ORIGINAL size,
-    // but is scaled down (aspect ratio preserved) only when it would exceed
-    // the chat window. The dataUrl stays valid after the pending list is
-    // cleared (clearPastedImages only revokes the optional object URLs, not
-    // the data: URLs).
+    // A new turn begins: the floating 'jump to an earlier user message'
+    // button goes away (it belongs to the turn that just ended).
+    hideScrollToUser(ws);
+    // Blocks the user collapsed STAY collapsed. Sending a message starts a new
+    // turn; it must not reopen history the user deliberately hid. The toggles
+    // are permanent per-message affordances and attaching one is idempotent,
+    // so every earlier block keeps its hidden replies and its 'N messages
+    // collapsed' note, while this turn's replies append below and stay visible.
+
+    // ONE user bubble carries EVERYTHING this send contributed: its attached
+    // images (inline thumbnails, click to enlarge) followed by the typed text.
+    // Keeping them together is what makes the per-message collapse toggle
+    // work: two consecutive 'user' bubbles would look like two separate turns,
+    // and the earlier one's toggle would stop immediately at the next user
+    // message with nothing to collapse. The dataUrl stays valid after the
+    // pending list is cleared (clearPastedImages only revokes the optional
+    // object URLs, not the data: URLs).
     const imagesToShow = pending.map((img) => ({ dataUrl: img.dataUrl, name: img.name }));
 
-    // 1) Chat text message -- rendered only when there is actual text.
-    if (text) {
-      renderMessageInto(chatLog, 'user', text, '');
+    // The id of this turn. The UI GENERATES it before sending, so the user
+    // bubble drawn just below and every message the agent emits for this turn
+    // share one id (each bubble exposes it as data-message-id). It is sent
+    // along with the message so the agent loop can echo it back.
+    const messageId = generateMessageId();
+
+    if (imagesToShow.length > 0 || text) {
+      // The shared bubble builder supplies the header / divider / time and the
+      // (markdown-formatted) text body; the images are added into that very
+      // same body below so one bubble holds both.
+      renderMessageInto(chatLog, 'user', text, '', '', modelName, undefined, messageId);
+
+      if (imagesToShow.length > 0) {
+        const lastMsg = chatLog.lastElementChild as HTMLElement | null;
+        const bodyEl = lastMsg
+          ? (lastMsg.querySelector('.message-body') as HTMLElement | null)
+          : null;
+        if (bodyEl) {
+          // APPENDED BELOW the text, walking FORWARDS so the images keep the
+          // order they were attached in. Appending (rather than inserting at
+          // the front) is what puts the typed text on top; it also handles any
+          // number of images, each on its own row.
+          for (const img of imagesToShow) {
+            const bigImg = document.createElement('img');
+            bigImg.className = 'chat-image';
+            bigImg.src = img.dataUrl;
+            bigImg.alt = img.name || 'attachment';
+            bigImg.title = img.name || 'Click to enlarge';
+            bigImg.style.cursor = 'pointer';
+            // display: block makes every image its own row, so several images
+            // stack vertically instead of flowing inline next to each other.
+            bigImg.style.display = 'block';
+            // Separates the image block from the text above it.
+            bigImg.style.marginTop = '6px';
+            // Original size unless it exceeds the chat window: cap the width to
+            // the message width and the height to the visible chat-log height.
+            // Both are MAX constraints, so the browser scales the image down
+            // preserving its aspect ratio; a smaller image keeps its natural
+            // size untouched. Clicking it enlarges to the TRUE original size in
+            // the full-screen overlay.
+            bigImg.style.maxWidth = '100%';
+            bigImg.style.height = 'auto';
+            bigImg.style.maxHeight = Math.max(0, chatLog.clientHeight) + 'px';
+            bigImg.addEventListener('click', () => showImageOverlay(img.dataUrl, img.name || ''));
+            bodyEl.appendChild(bigImg);
+          }
+        }
+      }
     }
 
-    // 2) One separate image message per attached image.
-    for (const img of imagesToShow) {
-      const imgMsg = document.createElement('div');
-      imgMsg.className = 'message user image-message';
-      const imgTime = new Date().toLocaleTimeString();
-      imgMsg.innerHTML = `
-        <div class="message-header">
-          <span class="time">${imgTime}</span>
-        </div>
-        <div class="message-divider"></div>
-        <div class="message-body"></div>
-      `;
-
-      const imgBody = imgMsg.querySelector('.message-body') as HTMLElement;
-      const bigImg = document.createElement('img');
-      bigImg.className = 'chat-image';
-      bigImg.src = img.dataUrl;
-      bigImg.alt = img.name || 'attachment';
-      bigImg.title = img.name || 'Click to enlarge';
-      bigImg.style.cursor = 'pointer';
-      // Clicking the image enlarges it to its TRUE original size in the
-      // full-screen overlay (which is not constrained by the chat window).
-      bigImg.addEventListener('click', () => showImageOverlay(img.dataUrl, img.name || ''));
-      imgBody.appendChild(bigImg);
-
-      chatLog.appendChild(imgMsg);
-
-      // Original size unless it exceeds the chat window: cap the width to the
-      // message width and the height to the visible chat-log height. Because
-      // both are MAX constraints, the browser scales the image down while
-      // preserving its aspect ratio when either limit is exceeded; a smaller
-      // image keeps its natural size untouched.
-      bigImg.style.maxWidth = '100%';
-      bigImg.style.height = 'auto';
-      bigImg.style.maxHeight = Math.max(0, chatLog.clientHeight) + 'px';
-    }
-
+    // NOTE: the collapse toggle is NOT attached here. A user message only
+    // earns a toggle once its turn reaches a stop-state (see the idle branch
+    // of the stop-state handler), so a bubble that is still being answered
+    // never shows one. Once granted, the toggle is permanent.
     chatLog.scrollTop = chatLog.scrollHeight;
     messageInput.value = '';
-    window.axle.talk(text, modelName, attachmentsToSend);
+    // A previous response id, when present, chains this turn to that earlier
+    // Responses API response. It is read once here and CLEARED immediately
+    // after the send so the next message starts fresh unless the user sets
+    // another id.
+    const prevRespId = prevResp.state.input.value.trim();
+    window.axle.talk(text, modelName, attachmentsToSend, prevRespId || undefined, messageId);
+    if (prevRespId) {
+      clearPrevRespId(prevResp.state);
+    }
 
     // Clear this model's pending images now that they have been sent (this
     // also refreshes the 'Attachments' button/popover via renderAttachments).
@@ -760,7 +1494,13 @@ function buildWorkspace(model: ModelConfig): Workspace {
   // left untouched: handleImagePaste only preventDefaults when the clipboard
   // actually holds at least one image.
   messageInput.addEventListener('paste', (e: ClipboardEvent) => {
-    void handleImagePaste(e, attachments);
+    // Reveal the tool row once the images are actually attached, so the
+    // paperclip's count badge (and the popover that can remove them) is
+    // visible instead of hidden behind the collapsed row.
+    void (async () => {
+      await handleImagePaste(e, attachments);
+      if (attachments.items.length > 0) expandTools();
+    })();
   });
 
   // Capture images DRAGGED into the chat-box area. Dropped images are COPIED
@@ -783,7 +1523,12 @@ function buildWorkspace(model: ModelConfig): Workspace {
     if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
   });
   inputArea.addEventListener('drop', (e: DragEvent) => {
-    void handleImageDrop(e, attachments);
+    // Same as paste: once images are attached, surface the tool row so the
+    // paperclip badge and its popover are reachable.
+    void (async () => {
+      await handleImageDrop(e, attachments);
+      if (attachments.items.length > 0) expandTools();
+    })();
   });
 
   btnSkills.addEventListener('click', () => {
@@ -795,6 +1540,12 @@ function buildWorkspace(model: ModelConfig): Workspace {
   });
 
   btnClear.addEventListener('click', () => {
+    // The log is emptied, so the floating jump button (which needs at least one
+    // user message) and every collapse toggle disappear with it.
+    hideScrollToUser(ws);
+    // A bubble may still be waiting for its turn in the reveal queue; never
+    // drop it unseen.
+    flushMessageReveal(chatLog);
     chatLog.innerHTML = '';
     window.axle.clear(modelName);
   });
@@ -820,19 +1571,48 @@ function buildWorkspace(model: ModelConfig): Workspace {
  * the add-LLM tab is not lost while rebuilding.
  */
 function buildAllWorkspaces(): void {
-  workspaces.innerHTML = '';
-  workspaceMap.clear();
-  // The panels (and therefore their attachment buttons/popovers) are being
-  // destroyed. Drop the per-model attachment registry so no stale state
-  // survives (this also revokes any pending object URLs).
-  clearAllAttachments();
+  // INCREMENTAL rebuild. A workspace panel is EXPENSIVE and STATEFUL: it owns
+  // its own chat-log DOM node (see buildWorkspace), its Send/Stop button, its
+  // attachment button/popover and its input listeners. Wiping `workspaces` and
+  // rebuilding every panel from scratch therefore DESTROYED the conversation
+  // of every other model, which is exactly what made adding a new model (or
+  // activating an inactive one) clear the existing tabs. Instead, KEEP the
+  // panel of every model that still exists and only build the genuinely new
+  // ones.
+  const live = new Set(models.map((m) => m.name));
 
-  for (const model of models) {
-    const ws = buildWorkspace(model);
-    workspaceMap.set(model.name, ws);
-    workspaces.appendChild(ws.panel);
+  // Drop the panels of models that were DELETED (or renamed): their DOM goes
+  // away together with their pending attachments, so no stale state and no
+  // leaked object URL survives.
+  for (const [name, ws] of Array.from(workspaceMap.entries())) {
+    if (live.has(name)) continue;
+    ws.panel.remove();
+    forgetMessageReveal(ws.chatLog);
+    workspaceMap.delete(name);
+    clearPastedImages(name);
   }
 
+  // Only when nothing survived (first build, or every model was removed) is
+  // there no per-model state left to preserve, so the whole registry can be
+  // dropped. Doing this unconditionally would also revoke the pending object
+  // URLs of the models that are still open.
+  if (workspaceMap.size === 0) {
+    clearAllAttachments();
+    clearAllPrevRespIds();
+  }
+
+  for (const model of models) {
+    let ws = workspaceMap.get(model.name);
+    if (!ws) {
+      ws = buildWorkspace(model);
+      workspaceMap.set(model.name, ws);
+    }
+    // Re-appending a node that is already a child MOVES it; it never re-creates
+    // it. This keeps the panel order identical to `models` while leaving every
+    // surviving chat log untouched. The open config panel is no longer at risk
+    // either, because `workspaces.innerHTML` is never cleared here.
+    workspaces.appendChild(ws.panel);
+  }
 }
 
 /** Route a broadcast to the matching model's OWN chat-log. */
@@ -857,6 +1637,26 @@ function handleResponse(data: AxleBroadcast): void {
     ws.btnSend.textContent = running ? 'Stop' : 'Send';
     ws.btnSend.classList.toggle('stop-mode', running);
     ws.btnSend.title = running ? 'Stop the running task loop' : 'Send the message';
+
+    // The turn just finished: surface the floating 'jump to an earlier user
+    // message' button and give the newest user message its collapse toggle.
+    // While the loop is running neither belongs on screen (and Send already
+    // hid them), so they are cleared in that case.
+    if (running) {
+      hideScrollToUser(ws);
+      // Nothing else to reset. A previously collapsed block is NOT expanded
+      // here: the loop starting must not reopen history the user hid, so those
+      // blocks keep their hidden replies and their 'N messages collapsed'
+      // note while this turn streams in below them.
+    } else {
+      showScrollToUser(ws);
+      // The turn is at rest, so its messages become manageable: the newest user
+      // message earns its collapse toggle and every bubble of the finished turn
+      // earns the pair delete button. Both are permanent from here on - the
+      // helpers are idempotent and nothing removes them once granted.
+      attachShrinkButton(ws.chatLog);
+      attachDeleteButtons(ws.chatLog);
+    }
     return;
   }
 
@@ -911,7 +1711,7 @@ function handleResponse(data: AxleBroadcast): void {
   // The escaped source is still shown when no picture could be built, so a
   // broken payload is never silently swallowed.
   if (data.message && !(data.format === 'svg' && imageSrc)) {
-    renderMessageInto(ws.chatLog, 'broadcast', data.message, data.format, data.signal ?? '', modelName, data.misc);
+    renderMessageInto(ws.chatLog, 'broadcast', data.message, data.format, data.signal ?? '', modelName, data.misc, data.id ?? '');
   }
 
   // Render the image as a chat message bubble IDENTICAL to a user-sent image:
@@ -924,6 +1724,14 @@ function handleResponse(data: AxleBroadcast): void {
 
     const imgMsg = document.createElement('div');
     imgMsg.className = 'message broadcast image-message';
+    // Same message id as the text bubble of this protocol message, so the
+    // picture can be traced back to the turn that produced it.
+    if (data.id) {
+      imgMsg.dataset.messageId = data.id;
+      // The pair delete button is granted with the rest of the turn when the
+      // stop-state arrives (see attachDeleteButtons), exactly like the collapse
+      // toggle - an image bubble is part of the same request/response pair.
+    }
     const imgTime = new Date().toLocaleTimeString();
     imgMsg.innerHTML = `
       <div class="message-header">
@@ -1185,17 +1993,20 @@ function handleResponse(data: AxleBroadcast): void {
     wrap.appendChild(saveBtn);
     imgBody.appendChild(wrap);
 
-    ws.chatLog.appendChild(imgMsg);
-
     // Match the user-image sizing: show at ORIGINAL size but cap the width to
     // the message width and the height to the visible chat-log height. These
     // inline styles override the scoped `.chat-image-wrap .chat-image` 320px
     // clamp so the conduit image scales exactly like a user-sent image.
+    // Sized BEFORE the bubble joins the log, so its final height is already
+    // known: a queued bubble must never resize when it pops in.
     img.style.maxWidth = '100%';
     img.style.height = 'auto';
     img.style.maxHeight = Math.max(0, ws.chatLog.clientHeight) + 'px';
 
-    ws.chatLog.scrollTop = ws.chatLog.scrollHeight;
+    // Hand the finished bubble to the reveal queue like every other message, so
+    // an image that arrives together with text pops in AFTER it instead of
+    // appearing over it in the same frame.
+    enqueueMessage(ws.chatLog, imgMsg);
   }
 
 }
@@ -1940,6 +2751,7 @@ async function closeModel(name: string): Promise<void> {
     // no state outlives the destroyed attachment button/popover (this also
     // revokes any pending object URLs).
     disposeAttachment(name);
+    disposePrevRespId(name);
   }
 
   if (currentModelName === name) {

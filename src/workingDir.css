@@ -1303,6 +1303,34 @@
   white-space: nowrap;
 }
 
+/* Per-file-type mark on a tab, built by src/viewSpace.ts from the SAME artwork
+   the right-dock Files tab paints on its rows (src/fileIcons.ts), so a file is
+   recognisable by the icon it had in the tree it was opened from.
+
+   A FIXED 16x16 flex item that can neither grow nor shrink: that is what keeps
+   it from competing with the label for width, so .view-space-tab's max-width
+   and the label's ellipsis behave exactly as before. The 16x16 size also
+   matches the box fileIcons.ts was tuned for - labelIcon() sets
+   preserveAspectRatio="none" precisely so its letterforms stretch across a
+   16x16 box - which is why the mark lands on the tab as it does on a row. */
+.view-space-tab-icon {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  line-height: 1;
+}
+
+/* The generated SVG fills the box exactly; display:block removes the inline
+   baseline descender space that would otherwise shift the tab's text. */
+.view-space-tab-icon > svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
 /* Unsaved-changes marker on a tab.
    An EMBEDDED editor renders no title bar (see src/fileEditor.ts), so the dot
    that normally sits in that header is painted here instead: the editor reports
@@ -1750,3 +1778,185 @@
 .path-box-results.hidden {
   display: none !important;
 }
+
+/* ============================================================
+   Rendered markdown tab (view space)
+   ------------------------------------------------------------
+   The 'View' action on a .md/.markdown file renders it to HTML
+   with the shared markdown-it configuration (src/markdown.ts, the
+   same one the chat log uses) and drops the result into this
+   panel. Without these rules the browser defaults would paint
+   black headings and blue links on a dark UI, so the document is
+   styled to read like a chat message.
+   ============================================================ */
+.view-space-markdown {
+  box-sizing: border-box;
+  height: 100%;
+  overflow: auto;
+  padding: 16px 20px 24px 20px;
+  background: #1e1e1e;
+  color: #e0e0e0;
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1.6;
+  /* Long unbreakable tokens (URLs, hashes) must not widen the panel. */
+  overflow-wrap: break-word;
+}
+
+.view-space-markdown > *:first-child {
+  margin-top: 0;
+}
+
+.view-space-markdown > *:last-child {
+  margin-bottom: 0;
+}
+
+.view-space-markdown h1,
+.view-space-markdown h2,
+.view-space-markdown h3,
+.view-space-markdown h4,
+.view-space-markdown h5,
+.view-space-markdown h6 {
+  margin: 1.2em 0 0.5em 0;
+  color: #ffffff;
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.view-space-markdown h1 {
+  font-size: 1.7em;
+  padding-bottom: 0.3em;
+  border-bottom: 1px solid #3c3c3c;
+}
+
+.view-space-markdown h2 {
+  font-size: 1.4em;
+  padding-bottom: 0.25em;
+  border-bottom: 1px solid #3c3c3c;
+}
+
+.view-space-markdown h3 { font-size: 1.2em; }
+.view-space-markdown h4 { font-size: 1.05em; }
+.view-space-markdown h5 { font-size: 1em; }
+.view-space-markdown h6 { font-size: 0.95em; color: #bdbdbd; }
+
+.view-space-markdown p {
+  margin: 0.6em 0;
+}
+
+.view-space-markdown a {
+  color: #4fc3f7;
+  text-decoration: none;
+}
+
+.view-space-markdown a:hover {
+  text-decoration: underline;
+}
+
+.view-space-markdown ul,
+.view-space-markdown ol {
+  margin: 0.6em 0;
+  padding-left: 1.8em;
+}
+
+.view-space-markdown li {
+  margin: 0.25em 0;
+}
+
+/* Task lists ("- [x] done") would otherwise render a stray bullet. */
+.view-space-markdown li > input[type='checkbox'] {
+  margin-right: 0.4em;
+}
+
+.view-space-markdown blockquote {
+  margin: 0.8em 0;
+  padding: 0.2em 0.9em;
+  color: #bdbdbd;
+  background: #252526;
+  border-left: 3px solid #4fc3f7;
+  border-radius: 0 4px 4px 0;
+}
+
+/* Inline code only. Kept dark on a slightly lighter chip so it separates from
+   the surrounding prose without shouting. Scoped to `:not(pre) > code` so the
+   rule cannot paint a second chip inside a fenced block. */
+.view-space-markdown :not(pre) > code {
+  padding: 0.15em 0.4em;
+  font-family: 'Consolas', 'Menlo', 'Courier New', monospace;
+  font-size: 0.92em;
+  color: #e0e0e0;
+  background: #2d2d30;
+  border: 1px solid #3c3c3c;
+  border-radius: 3px;
+}
+
+/* Fenced code blocks. highlight.js emits a <pre><code class="hljs ...">, and an
+   unknown language falls back to a plain <pre class="hljs">, so both are
+   covered. The block scrolls horizontally instead of wrapping mid-token.
+
+   The colours are deliberately NOT defined here: the global `pre` and
+   `pre code.hljs / code.hljs / .hljs` rules in styles.css own the chat-log code
+   appearance, and the view space reuses them so a README previewed here and the
+   same fence pasted into the chat look identical. Only layout is set below
+   (plus the `pre code` reset, which those shared rules already handle). */
+.view-space-markdown pre {
+  margin: 0.8em 0;
+  overflow-x: auto;
+  line-height: 1.45;
+}
+
+/* Tables: the shared renderer already wraps them in .table-scroll with
+   overflow-x auto, and adds an inline border to every cell. These rules only
+   make the header row readable on a dark background. */
+.view-space-markdown .table-scroll {
+  margin: 0.8em 0;
+}
+
+.view-space-markdown table {
+  border-collapse: collapse;
+  color: #e0e0e0;
+}
+
+.view-space-markdown th {
+  background: #2d2d30;
+  color: #ffffff;
+  font-weight: 600;
+  text-align: left;
+}
+
+.view-space-markdown th,
+.view-space-markdown td {
+  border-color: #444 !important;
+}
+
+.view-space-markdown tr:nth-child(even) td {
+  background: #232324;
+}
+
+.view-space-markdown hr {
+  height: 1px;
+  margin: 1.4em 0;
+  background: #3c3c3c;
+  border: 0;
+}
+
+/* Images referenced by the document keep to the panel width. */
+.view-space-markdown img {
+  max-width: 100%;
+  height: auto;
+}
+
+/* Placeholder shown for a markdown file whose body is empty. */
+.view-space-markdown-empty {
+  color: #8a8a8a;
+  font-style: italic;
+}
+
+
+/* NOTE: the VIM VIEW rules (.view-space-vim toggle and the .vim-pane* surface
+   drawn by src/vimTextPane.ts) moved to their own stylesheet,
+   src/vimTextPane.css, which that module imports. They are kept beside the code
+   that emits those class names - the same arrangement src/attachment.ts and
+   src/diffView.ts use - so the vim feature reads as one unit. This file still
+   owns the rest of the view space, including the .file-editor* rules the vim
+   pane reuses for its dialog chrome. */

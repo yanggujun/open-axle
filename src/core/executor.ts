@@ -41,6 +41,13 @@ export function parseActionJson(payload: string | Record<string, any>): Record<s
       isJson = true;
     } catch (exc) {
       logger.log(`not json: ${exc}`);
+      // Never swallow a parse failure: falling through used to return `{}`,
+      // which made every downstream check see 'no action' and hid the real
+      // problem. Throwing lets the caller ask the model to regenerate a
+      // well-formed action JSON instead of silently losing the turn.
+      throw new Error(
+        `Malformed action JSON: ${exc instanceof Error ? exc.message : String(exc)}`
+      );
     }
   } else {
     throw new Error(`Unsupported payload type: ${typeof payload}`);

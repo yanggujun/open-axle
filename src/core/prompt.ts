@@ -425,19 +425,49 @@ export class AxlePrompt {
   }
 
   getSkillsSummary(): string {
-    if (this.selectedSkills.length === 0) {
+    const skillNames = this.selectedSkills;
+    // Project prompts loaded from `<workingDir>/.axle/*.md` (see
+    // _loadProjectPrompts). They are appended to the system prompt exactly
+    // like the skills, so they belong in this summary too.
+    const projectPrompts = this.local.projectPrompts;
+
+    // Nothing to report at all: keep the original short answer.
+    if (skillNames.length === 0 && projectPrompts.length === 0) {
       return 'No skills loaded.';
     }
 
-    const lines: string[] = ['Loaded Skills:'];
-    lines.push('-'.repeat(40));
-    let i = 1;
-    for (const skillName of this.selectedSkills) {
-      lines.push(`  ${i}. ${skillName}`);
-      i++;
+    const lines: string[] = [];
+
+    if (skillNames.length > 0) {
+      lines.push('Loaded Skills:');
+      lines.push('-'.repeat(40));
+      let i = 1;
+      for (const skillName of skillNames) {
+        lines.push(`  ${i}. ${skillName}`);
+        i++;
+      }
+      lines.push('-'.repeat(40));
+      lines.push(`Total: ${skillNames.length} skill(s)`);
+    } else {
+      lines.push('No skills loaded.');
     }
-    lines.push('-'.repeat(40));
-    lines.push(`Total: ${Object.keys(this.selectedSkills).length} skill(s)`);
+
+    // The local project prompts were previously missing here even though they
+    // are part of the system prompt; they would then be invisible whenever a
+    // model ran with no skills selected (the early return above).
+    if (projectPrompts.length > 0) {
+      if (lines.length > 0) lines.push('');
+      lines.push('Loaded Project Prompts:');
+      lines.push('-'.repeat(40));
+      let j = 1;
+      for (const projectPrompt of projectPrompts) {
+        lines.push(`  ${j}. ${projectPrompt.name}`);
+        j++;
+      }
+      lines.push('-'.repeat(40));
+      lines.push(`Total: ${projectPrompts.length} project prompt(s)`);
+    }
+
     return lines.join('\n');
   }
 }

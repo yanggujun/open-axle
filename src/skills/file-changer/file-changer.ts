@@ -193,7 +193,34 @@ function _applyOperation(original: string, data: Record<string, any>): string {
   }
 
   if (op === 'replace_text') {
-    return original.split(data.search).join(data.replacement);
+    // Windows files are usually CRLF while the model emits `search` /
+    // `replacement` with plain LF, so a byte-for-byte match silently missed and
+    // the operation degenerated into a no-op. Compare on LF-normalised text and
+    // restore the file's original line endings before returning, so the written
+    // file (and the diff payload) keeps its CRLF style.
+    const usedCrlf = /\r\n/.test(original);
+    const haystack = String(original).replace(/\r\n/g, '\n');
+    const needle = String(data.search ?? '').replace(/\r\n/g, '\n');
+
+    if (!needle) {
+      throw new Error("Operation 'replace_text' requires non-empty 'search'");
+    }
+
+    if (!haystack.includes(needle)) {
+      // Never fail quietly: name the file and show what was actually expected.
+      const dirPart = String(data.file_path ?? '');
+      const namePart = String(data.filename ?? '');
+      const sep = dirPart.endsWith('/') || dirPart.endsWith('\\') || !dirPart ? '' : '/';
+      const target = namePart ? `${dirPart}${sep}${namePart}` : dirPart || 'the target file';
+      const excerpt = needle.replace(/\s+/g, ' ').trim().slice(0, 60);
+      throw new Error(
+        `Search text not found in '${target}' (expected excerpt: "${excerpt}")`
+      );
+    }
+
+    const substitution = String(data.replacement ?? '').replace(/\r\n/g, '\n');
+    const replaced = haystack.split(needle).join(substitution);
+    return usedCrlf ? replaced.replace(/\n/g, '\r\n') : replaced;
   }
 
   if (op === 'insert_at_line') {

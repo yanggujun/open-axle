@@ -1,4 +1,5 @@
 export interface Protocol {
+  id: string;
   message: string;
   content: string;
   format: string; // text, hyperlink, path, md, py, java, ...
@@ -39,9 +40,9 @@ class AsyncEvent {
 
 export abstract class Conduit {
   abstract send(protocol: Protocol): void;
-  abstract sendMessage(message: string, format?: string, content?: string): void;
+  abstract sendMessage(id: string, message: string, format?: string, content?: string): void;
   abstract sendAsync(protocol: Protocol): Promise<void>;
-  abstract sendMessageAsync(message: string, format?: string, content?: string): Promise<void>;
+  abstract sendMessageAsync(id: string, message: string, format?: string, content?: string): Promise<void>;
 }
 
 export class QueuedConduit extends Conduit {
@@ -53,9 +54,9 @@ export class QueuedConduit extends Conduit {
 
   // --- Conduit interface ---
 
-  sendMessage(message: string, format: string = '', content: string = ''): void {
+  sendMessage(id: string, message: string, format: string = '', content: string = ''): void {
     const signal = '';
-    const protocol: Protocol = {message, format, content, signal, misc: {}};
+    const protocol: Protocol = {id, message, format, content, signal, misc: {}};
     this.enqueue(protocol);
   }
 
@@ -67,9 +68,9 @@ export class QueuedConduit extends Conduit {
     await this.enqueueAsync(protocol);
   }
 
-  async sendMessageAsync(message: string, format: string = '', content: string = ''): Promise<void> {
+  async sendMessageAsync(id: string, message: string, format: string = '', content: string = ''): Promise<void> {
     const signal = '';
-    const protocol: Protocol = {message, format, content, signal, misc:{}};
+    const protocol: Protocol = {id, message, format, content, signal, misc:{}};
     await this.enqueueAsync(protocol);
   }
 
@@ -142,13 +143,13 @@ export class ConsoleConduit extends Conduit {
     }
   }
 
-  sendMessage(message: string, format: string = '', content: string = ''): void {
+  sendMessage(id: string, message: string, format: string = '', content: string = ''): void {
     if (message) {
       console.log(message);
     }
   }
 
-  async sendMessageAsync(message: string, format: string = '', content: string = ''): Promise<void> {
+  async sendMessageAsync(id: string, message: string, format: string = '', content: string = ''): Promise<void> {
     if (message) {
       console.log(message);
     }

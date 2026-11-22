@@ -16,7 +16,10 @@
  */
 
 import * as monaco from 'monaco-editor';
-import { buildPathBox } from './pathBox';
+// The dialog BOX - overlay, header, title, dirty dot, close button and the
+// searchable path line - is shared with the vim pane (src/surfaceCommon.ts), so
+// toggling VIM VIEW cannot shift the window by a pixel.
+import { buildDialogChrome, createSaveController } from './surfaceCommon';
 import type { PathBoxHandle } from './pathBox';
 
 /** What a save callback must resolve with. */
@@ -176,87 +179,21 @@ export interface FileEditorHandle {
   markSaved: (content: string) => void;
 }
 
-/**
- * Extension (lower-case, leading dot) to Monaco language id. Extensions that
- * carry no dedicated grammar are mapped to plaintext explicitly.
- */
-const LANGUAGE_BY_EXTENSION: Record<string, string> = {
-  '.ts': 'typescript',
-  '.tsx': 'typescript',
-  '.mts': 'typescript',
-  '.cts': 'typescript',
-  '.js': 'javascript',
-  '.jsx': 'javascript',
-  '.mjs': 'javascript',
-  '.cjs': 'javascript',
-  '.json': 'json',
-  '.css': 'css',
-  '.scss': 'scss',
-  '.less': 'less',
-  '.html': 'html',
-  '.htm': 'html',
-  '.md': 'markdown',
-  '.markdown': 'markdown',
-  '.py': 'python',
-  '.java': 'java',
-  '.go': 'go',
-  '.rs': 'rust',
-  '.rb': 'ruby',
-  '.php': 'php',
-  '.cs': 'csharp',
-  '.kt': 'kotlin',
-  '.kts': 'kotlin',
-  '.swift': 'swift',
-  '.scala': 'scala',
-  '.sh': 'shell',
-  '.bash': 'shell',
-  '.zsh': 'shell',
-  '.ps1': 'powershell',
-  '.bat': 'bat',
-  '.cmd': 'bat',
-  '.yml': 'yaml',
-  '.yaml': 'yaml',
-  '.xml': 'xml',
-  '.svg': 'xml',
-  '.dtd': 'xml',
-  '.xsd': 'xml',
-  '.sql': 'sql',
-  '.c': 'c',
-  '.h': 'c',
-  '.cpp': 'cpp',
-  '.cc': 'cpp',
-  '.cxx': 'cpp',
-  '.hpp': 'cpp',
-  '.ini': 'ini',
-  '.toml': 'ini',
-  '.cfg': 'ini',
-  '.conf': 'ini',
-  '.properties': 'ini'
-};
+// The extension -> Monaco language table used to live here. It now has a
+// single home in ./languages, shared with the vim pane (src/vimHighlight.ts),
+// which previously kept a second, drifting copy: one file could be coloured in
+// the Monaco dialog and left plain in vim view. The re-export below keeps this
+// module's public surface - and every existing importer - unchanged.
 
-/**
- * Pure-prose / log / delimiter-separated extensions: shown without a grammar
- * so Monaco does not impose a misleading syntax highlighting.
- */
-const PLAIN_TEXT_EXTENSIONS = new Set<string>([
-  '.txt', '.text', '.log', '.csv', '.tsv', '.env', '.rst', '.nfo',
-  '.list', '.diff', '.patch'
-]);
-
-/** Lower-cased extension of a file name, including the leading dot. */
-function extensionOf(fileName: string): string {
-  const dot = fileName.lastIndexOf('.');
-  if (dot <= 0) return '';
-  return fileName.slice(dot).toLowerCase();
-}
-
-/** Monaco language id inferred from a file name (fallback plaintext). */
-export function monacoLanguageFor(fileName: string): string {
-  const ext = extensionOf(fileName);
-  if (!ext) return 'plaintext';
-  if (PLAIN_TEXT_EXTENSIONS.has(ext)) return 'plaintext';
-  return LANGUAGE_BY_EXTENSION[ext] || 'plaintext';
-}
+// Re-exported so this module's public surface is unchanged: callers still
+// import monacoLanguageFor from './fileEditor' and still get 'plaintext' back
+// for an unknown or deliberately uncoloured file.
+// A re-export does NOT create a local binding, and this module also USES
+// monacoLanguageFor - it is the fallback when the caller passes no language -
+// when it creates the Monaco model. So the name is imported here and then
+// re-exported, which keeps the public surface identical for every caller.
+import { monacoLanguageFor } from './languages';
+export { monacoLanguageFor };
 
 /**
  * Open the modal code editor and return a handle that disposes it.
@@ -276,36 +213,25 @@ export function openFileEditor(options: FileEditorOptions): FileEditorHandle {
   // rest of the UI. Every guard below keys off this single flag.
   const embedded = options.embedded === true;
 
-  const overlay = document.createElement('div');
-  overlay.className = embedded ? 'file-editor-embed' : 'file-editor-overlay';
+  // The box is built by src/surfaceCommon.ts, the SAME builder the vim pane
+  // uses, so the two surfaces cannot drift apart. The aliases below keep the
+  // rest of this function reading exactly as it did - only the construction
+  // moved out.
+  const chrome = buildDialogChrome({
+    fileName: options.fileName,
+    filePath: options.filePath,
+    embedded,
+    // An embedded instance ignores Escape (the host window owns the keyboard),
+    // so the tooltip must not advertise a shortcut that does nothing.
+    closeTitle: embedded ? 'Close' : 'Close (Esc)'
+  });
 
-  const dialog = document.createElement('div');
-  dialog.className = embedded ? 'file-editor file-editor-inline' : 'file-editor';
-  if (!embedded) {
-    dialog.setAttribute('role', 'dialog');
-    dialog.setAttribute('aria-modal', 'true');
-  }
-
-  const header = document.createElement('div');
-  header.className = 'file-editor-header';
-
-  const title = document.createElement('span');
-  title.className = 'file-editor-title';
-  title.textContent = options.fileName;
-  title.title = options.filePath;
-
-  const dirtyDot = document.createElement('span');
-  dirtyDot.className = 'file-editor-dirty hidden';
-  dirtyDot.textContent = '●';
-  dirtyDot.title = 'Unsaved changes';
-
-  const closeBtn = document.createElement('button');
-  closeBtn.className = 'file-editor-close';
-  closeBtn.type = 'button';
-  closeBtn.textContent = '×';
-  // An embedded instance ignores Escape (the host window owns the keyboard),
-  // so the tooltip must not advertise a shortcut that does nothing.
-  closeBtn.title = embedded ? 'Close' : 'Close (Esc)';
+  const overlay = chrome.overlay;
+  const dialog = chrome.dialog;
+  const header = chrome.header;
+  const title = chrome.title;
+  const dirtyDot = chrome.dirtyDot;
+  const closeBtn = chrome.closeButton;
 
   // Maximize / restore toggle, placed left of the close button. The two icons
   // are inline SVG so the states swap without an icon font, and currentColor
@@ -339,23 +265,20 @@ export function openFileEditor(options: FileEditorOptions): FileEditorHandle {
   maxBtn.className = 'file-editor-max';
   maxBtn.type = 'button';
 
-  header.appendChild(title);
-  header.appendChild(dirtyDot);
   // The maximize/restore toggle only makes sense for the floating dialog: an
   // embedded instance is already pinned inside its view-space panel, so the
   // control is not mounted and onToggleMaximize is never wired below.
-  if (!embedded) header.appendChild(maxBtn);
-  header.appendChild(closeBtn);
+  // buildDialogChrome already appended the title, the dirty dot and the close
+  // button in that order, so this single insertBefore keeps the row exactly as
+  // it was: title -> dirtyDot -> maxBtn -> closeBtn.
+  if (!embedded) header.insertBefore(maxBtn, closeBtn);
 
-  // The path line is the SHARED searchable path box (src/pathBox.ts) - the same
-  // control the view-space tab bar and the image preview render - so the file
-  // path looks and behaves identically on every surface. `pathLine` stays an
-  // alias for the box's root element, which keeps every appendChild / geometry
-  // reference below unchanged (the dialog's own flex column is untouched).
-  const pathBox: PathBoxHandle = buildPathBox({
-    path: options.filePath,
-    className: 'path-box-inline'
-  });
+  // The path line arrives WITH the shared chrome (src/surfaceCommon.ts), so it
+  // is the same searchable box the view-space tab bar, the image preview and
+  // the vim pane mount. `pathLine` stays an alias for the box's root element,
+  // which keeps every appendChild / geometry reference below unchanged (the
+  // dialog's own flex column is untouched).
+  const pathBox: PathBoxHandle = chrome.pathBox;
   const pathLine = pathBox.el;
 
   const surface = document.createElement('div');
@@ -445,12 +368,48 @@ export function openFileEditor(options: FileEditorOptions): FileEditorHandle {
     automaticLayout: true,
     fontSize: 13,
     fontFamily: 'Consolas, Courier New, monospace',
+    // ---- Line numbers + scrollbar: ONE SPEC, TWO SURFACES ----------------
+    // The vim view (src/vimTextPane.ts + src/vimTextPane.css) draws its OWN
+    // gutter and its OWN scrollbar instead of Monaco's, so the two surfaces
+    // only look like the same editor if both sides agree on the same numbers.
+    // The block below IS that agreement; src/vimTextPane.css repeats the same
+    // values as CSS custom properties, and each rule points back here.
+    //
+    // 19px rows: Monaco derives this from fontSize * 1.5, and the vim pane
+    // hard-codes LINE_HEIGHT = 19 for exactly the same reason.
+    lineHeight: 19,
     lineNumbers: 'on',
+    // Reserve the same THREE digits the vim gutter reserves by default
+    // (--vim-gutter-ch: 3), so a short file's numbers do not sit further left
+    // in one view than in the other, and a buffer that grows past 999 lines
+    // widens both columns at the same moment.
+    lineNumbersMinChars: 3,
+    // The gap between the numbers and the text. The vim rows carry the same
+    // 8px of left padding (.vim-pane-line), which is what PAD_X in
+    // src/vimTextPane.ts positions the cursor with.
+    lineDecorationsWidth: 8,
+    // Neither column exists in the vim view, so leaving them on would push the
+    // text - and the gutter with it - sideways every time VIM VIEW is toggled.
+    glyphMargin: false,
+    folding: false,
     minimap: { enabled: false },
     scrollBeyondLastLine: false,
     renderWhitespace: 'selection',
     tabSize: 2,
     wordWrap: 'off',
+    // Scrollbar geometry, PINNED so it cannot drift with the platform default
+    // and so it matches the 14px bar src/vimTextPane.css draws. Both sides are
+    // 'auto' (shown only while the buffer overflows) and both drop the drop
+    // shadow. The vs-dark palette supplies the thumb colours that the vim
+    // ::-webkit-scrollbar rule repeats, so the two thumbs are the same grey.
+    scrollbar: {
+      vertical: 'auto',
+      horizontal: 'auto',
+      verticalScrollbarSize: 14,
+      horizontalScrollbarSize: 14,
+      useShadows: false,
+      alwaysConsumeMouseWheel: false
+    },
     fixedOverflowWidgets: true
   });
 
@@ -459,10 +418,10 @@ export function openFileEditor(options: FileEditorOptions): FileEditorHandle {
   // editor was opened with; a caller that hands over a buffer whose edits are
   // not on disk yet (the view space re-hosting a dirty tab) also passes that
   // file's last SAVED text, so the dialog opens dirty and Save stays clickable.
-  let savedText =
-    typeof options.savedContent === 'string' ? options.savedContent : options.content;
-  let dirty = false;
-  let saving = false;
+  // The baseline, the dirty flag and the in-flight save state now live in the
+  // shared createSaveController (src/surfaceCommon.ts), which the vim pane uses
+  // too. What stays here is the dialog's own LIFECYCLE: whether it is closed and
+  // whether it is pinned to the work area.
   let closed = false;
   // True while the dialog is pinned to the work area. Only the header's
   // maximize button touches this; the stylesheet owns the geometry (see
@@ -486,43 +445,9 @@ export function openFileEditor(options: FileEditorOptions): FileEditorHandle {
   let dragOffsetX = 0;
   let dragOffsetY = 0;
 
-  // Last dirty value the host was told about, so the callback fires on a
-  // CHANGE only. An embedded instance has no title bar, which is where the
-  // dot used to live, so the host repaints its own tab marker instead.
-  let lastReportedDirty = false;
-
-  const notifyDirty = (): void => {
-    if (dirty === lastReportedDirty) return;
-    lastReportedDirty = dirty;
-    if (!options.onDirtyChange) return;
-    try {
-      options.onDirtyChange(dirty);
-    } catch (error) {
-      // A host that throws must not break the editor's own bookkeeping.
-      console.error('[fileEditor] onDirtyChange handler failed', error);
-    }
-  };
-
-  const refreshDirty = (): void => {
-    // A view-only buffer cannot be modified, so it is never dirty: keeping the
-    // flag false also means the close paths never ask to discard anything.
-    if (viewOnly) {
-      dirty = false;
-      if (!embedded) dirtyDot.classList.add('hidden');
-      saveBtn.disabled = true;
-      notifyDirty();
-      return;
-    }
-    const value = model.getValue();
-    dirty = value !== savedText;
-    // The dot lives in the title bar, which an embedded instance does not
-    // render; the host is told through onDirtyChange instead. saveBtn is
-    // updated in both modes even though an embedded instance never mounts it
-    // (Ctrl/Cmd+S saves there), which keeps the bookkeeping in one place.
-    if (!embedded) dirtyDot.classList.toggle('hidden', !dirty);
-    saveBtn.disabled = saving || !dirty;
-    notifyDirty();
-  };
+  // The dirty flag, the change notification and the close-while-dirty prompt
+  // are owned by createSaveController (src/surfaceCommon.ts), shared with the
+  // vim pane. The controller is built below, once setStatus exists.
 
   const setStatus = (text: string, isError: boolean): void => {
     status.textContent = text;
@@ -535,10 +460,50 @@ export function openFileEditor(options: FileEditorOptions): FileEditorHandle {
     if (embedded) footer.classList.toggle('hidden', text.length === 0);
   };
 
+  // THE SAVE / DIRTY STATE MACHINE, shared with the vim pane. Everything that
+  // made this dialog different from that pane - the 1.5 s 'Saved' clear and the
+  // three-button disable - is passed IN here, so the logic itself has one home.
+  const saves = createSaveController({
+    fileName: options.fileName,
+    save: options.save,
+    onSaved: options.onSaved,
+    onDirtyChange: options.onDirtyChange,
+    isReadOnly: viewOnly,
+    autoClearStatusMs: 1500,
+    getText: () => model.getValue(),
+    // A view-only buffer cannot legitimately diverge, so it is never rewritten.
+    setText: (text) => {
+      if (!viewOnly && model.getValue() !== text) model.setValue(text);
+    },
+    setStatus: (text, isError) => setStatus(text, isError),
+    // The dirty flag arrives as a PARAMETER, never read back through `saves`:
+    // the controller calls this once from its own constructor, when `saves` is
+    // still unassigned, so reaching into it would throw on the temporal dead
+    // zone the moment the dialog opened.
+    setBusy: (busyState, dirtyState) => {
+      saveBtn.disabled = busyState || !dirtyState;
+      cancelBtn.disabled = busyState;
+      closeBtn.disabled = busyState;
+      // The dot lives in the title bar, which an embedded instance does not
+      // render; the host is told through onDirtyChange instead.
+      if (!embedded) dirtyDot.classList.toggle('hidden', !dirtyState);
+    }
+  });
+
+  // A caller that re-hosts a LIVE buffer also passes the text it was last saved
+  // as, so the dialog opens dirty and Save stays clickable. The controller seeds
+  // its baseline from the buffer (options.content), so the saved text has to be
+  // applied on top - and the initial button/dot state re-derived from it.
+  if (typeof options.savedContent === 'string') saves.setBaseline(options.savedContent);
+  saves.refresh();
+
   const changeSub = model.onDidChangeContent(() => {
     if (closed) return;
-    refreshDirty();
-    if (!saving) setStatus('', false);
+    // refreshDirty() and the in-flight `saving` flag both live in the shared
+    // controller now, so this handler only has to delegate and clear the
+    // transient status a normal edit invalidates.
+    saves.refresh();
+    if (!saves.isSaving()) setStatus('', false);
   });
 
   // ---- Lifecycle ----
@@ -577,10 +542,10 @@ export function openFileEditor(options: FileEditorOptions): FileEditorHandle {
   };
 
   const requestClose = (): void => {
-    if (saving) return;
-    if (dirty && !window.confirm('Discard unsaved changes to ' + options.fileName + '?')) {
-      return;
-    }
+    // The in-flight guard and the discard prompt both live in the shared
+    // controller now: confirmDiscard() answers true for a clean or read-only
+    // buffer, so a view-only dialog never asks about edits it cannot have.
+    if (!saves.confirmDiscard()) return;
     disposeAll();
   };
 
@@ -670,78 +635,11 @@ export function openFileEditor(options: FileEditorOptions): FileEditorHandle {
   }
 
   // ---- Save ----
-  const doSave = async (): Promise<void> => {
-    // View-only dialogs are created without a save callback, so there is
-    // nothing to persist and the function is a no-op for them.
-    const save = options.save;
-    if (!save || viewOnly) return;
-    if (saving || closed) return;
-    const value = model.getValue();
-    if (value === savedText) return;
-
-    saving = true;
-    saveBtn.disabled = true;
-    cancelBtn.disabled = true;
-    closeBtn.disabled = true;
-    setStatus('Saving...', false);
-
-    try {
-      const result = await save(value);
-      if (closed) return;
-      if (result && result.ok) {
-        savedText = value;
-        // The text reached disk, so EVERY other editor showing this file must
-        // adopt it: the view-space tab behind a toggled dialog holds its own
-        // Monaco buffer and would otherwise keep its unsaved marker (and its
-        // discard prompt) for edits that are already saved. Fired before the
-        // status line and contained, so a throwing host cannot break saving.
-        if (options.onSaved) {
-          try {
-            options.onSaved(value);
-          } catch (error) {
-            console.error('[fileEditor] onSaved handler failed', error);
-          }
-        }
-        setStatus('Saved', false);
-        window.setTimeout(() => {
-          if (!closed && status.textContent === 'Saved') setStatus('', false);
-        }, 1500);
-      } else {
-        setStatus((result && result.error) || 'Save failed', true);
-      }
-    } catch (error) {
-      if (closed) return;
-      setStatus(error instanceof Error ? error.message : String(error), true);
-    } finally {
-      saving = false;
-      if (!closed) {
-        cancelBtn.disabled = false;
-        closeBtn.disabled = false;
-        refreshDirty();
-      }
-    }
-  };
-
-  // ---- External save ----
-  // Adopt a text another editor persisted for the same file (see
-  // FileEditorOptions.onSaved). The baseline moves to that text, and a buffer
-  // that somehow diverged from it is replaced - a view-space tab whose content
-  // was persisted from its toggled dialog is clean afterwards, so its unsaved
-  // marker clears through refreshDirty -> notifyDirty and closing it no longer
-  // asks to discard edits that are already on disk.
-  const markSaved = (content: string): void => {
-    if (closed) return;
-    savedText = content;
-    // A view-only buffer cannot legitimately differ, so it is never rewritten.
-    if (!viewOnly && model.getValue() !== content) {
-      // setValue fires onDidChangeContent, which refreshes the dirty state; the
-      // explicit refreshDirty below covers the equal-content case too. The
-      // change is announced as a normal edit, so the status line is cleared by
-      // the same handler - which is what a save just did.
-      model.setValue(content);
-    }
-    refreshDirty();
-  };
+  // Both functions that used to live here - doSave and markSaved - are now
+  // provided by `saves` (createSaveController, src/surfaceCommon.ts): the same
+  // implementation the vim pane runs. What remains specific to this dialog is
+  // how the text is read (a Monaco model), where the status goes, and which
+  // buttons get disabled - all passed into the controller above.
 
   // ---- Wiring ----
   closeBtn.addEventListener('click', requestClose);
@@ -750,7 +648,7 @@ export function openFileEditor(options: FileEditorOptions): FileEditorHandle {
   // below and is closed by its view-space tab through handle.close().
   if (!embedded) {
     cancelBtn.addEventListener('click', requestClose);
-    saveBtn.addEventListener('click', () => { void doSave(); });
+    saveBtn.addEventListener('click', () => { void saves.performSave(); });
   }
 
   // Dialog-only wiring. An embedded instance has no backdrop to click, no grip
@@ -770,17 +668,20 @@ export function openFileEditor(options: FileEditorOptions): FileEditorHandle {
   // Ctrl/Cmd+S saves from inside the editor without leaving the dialog. A
   // view-only dialog has no save path at all, so the shortcut is not bound.
   if (!viewOnly) {
-    editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => { void doSave(); });
+    editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => { void saves.performSave(); });
   }
 
-  refreshDirty();
+  // Seed the dirty state (and the buttons) before the first paint.
+  saves.refresh();
   editor.setPosition({ lineNumber: 1, column: 1 });
   editor.focus();
 
   return {
     el: overlay,
     close: requestClose,
-    isDirty: () => dirty,
+    // The dirty flag and the baseline now live in the shared controller, which
+    // keeps this handle a thin passthrough rather than a second source of truth.
+    isDirty: () => saves.isDirty(),
     // The LIVE buffer, not options.content: a host that re-hosts this text
     // (the view space opening it in a floating dialog) must see every edit
     // made since the editor was opened. Reading a disposed model would throw,
@@ -789,10 +690,12 @@ export function openFileEditor(options: FileEditorOptions): FileEditorHandle {
     // The baseline that buffer is measured against, so a host re-hosting this
     // text can keep its unsaved state: handing both values to the next editor
     // makes it open dirty instead of pretending the edits were saved.
-    getSavedContent: () => (closed ? '' : savedText),
+    getSavedContent: () => (closed ? '' : saves.getBaseline()),
     // The receiving end of FileEditorOptions.onSaved: the host forwards a save
     // performed by ANOTHER editor of the same file here, so this buffer adopts
     // it and stops reporting unsaved changes for text that already reached disk.
-    markSaved
+    // The `closed` guard stays on this side: a stale handle must never touch a
+    // disposed Monaco model.
+    markSaved: (content: string) => { if (!closed) saves.markSaved(content); }
   };
 }

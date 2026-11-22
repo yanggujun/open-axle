@@ -93,15 +93,30 @@ Each skill is a subdirectory of `skills/` containing a `SKILL.md` file:
 skills/
   my-skill/
     SKILL.md
-    skill_code.ts
+    my-skill.ts
 ```
 
-The `SKILL.md` file is used as context for the LLM. Python files with `@AxleExecutor` decorated functions are discoverable as executable skills.
+The `SKILL.md` file is used as context for the LLM. 
 
 ## TODO
 - multi-agents
-
 - open binary files, word, excel, ppt, pdf...
-
 - read svg file 
-
+- skill config UI
+- vim editor, ctrl shortcuts not work in java files. seems not support '/' and '%' commands like search. 
+- save not work in remote
+- files tab, drag and drop
+- view-space file search not work. looks working partially, but cannot search out java files
+- view formated md/html file. 
+- file link on change and create.
+- partial log
+- add new tab clears existing model tab
+- add ext svg on view-space file tab
+- ctrl p short cut should work for file path box
+- getpageinfo of web accessor not work
+- switching dir should close the files in view-space
+- working dir history
+- session
+- browser templates js not copied into dist
+- restrict change in working dir
+- add scheduler

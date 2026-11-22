@@ -2,6 +2,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { getAppHome } from './config';
 import { QueuedConduit } from './conduit';
+import { generateMessageId } from '../common/id';
 
 export class AxleLogger {
   logFilePath: string;
@@ -66,7 +67,7 @@ export class AxleLogger {
     const logEntry = `[axle] ${timestamp}\n${content}\n`;
     // Publish only: the single subscriber (see the constructor) performs the
     // actual file append, so all writes go through the conduit's queue.
-    this.conduit.sendMessage(logEntry);
+    this.conduit.sendMessage(generateMessageId(), logEntry);
   }
 
   private formatTimestamp(date: Date): string {

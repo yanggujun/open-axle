@@ -12,7 +12,7 @@
  *   window.axle.onLogData(cb)   -> live data / error / truncate events
  *
  * Presentation lives in src/styles.css (.log-view, .log-view-header,
- * .log-view-title, .log-view-path, .log-view-body).
+ * .log-view-title, .log-view-path, .log-view-body, .log-whole-btn).
  *
  * The module exports:
  *   - buildLogView(ctx): mounts the tab content and returns a RightTabInstance
@@ -48,11 +48,33 @@ interface AxleWithLogs {
 /** Distance (px) from the bottom edge within which the view counts as pinned. */
 const PIN_THRESHOLD = 4;
 
+/**
+ * How many trailing log lines the view renders by default.
+ *
+ * The log file can be very long, so only its tail is materialised in the DOM:
+ * the whole file is still replayed by the tail bridge, but the leading lines are
+ * trimmed away as content arrives. The 'Show whole log' button opts into the
+ * full content -- for ONE viewing only.
+ */
+const TAIL_LINE_LIMIT = 2000;
+
 // ---- Module state (the view is a single instance inside its dock tab) ----
 let bodyEl: HTMLElement | null = null;
 let pathLabel: HTMLElement | null = null;
 let unsubscribe: (() => void) | null = null;
 let started = false;
+
+/**
+ * Whether 'Show whole log' was requested for the CURRENT viewing of the tab.
+ *
+ * This is deliberately a one-shot flag: it is cleared whenever the view is
+ * hidden/refreshed/disposed, so the next time the logs tab is opened it goes
+ * back to rendering only the last TAIL_LINE_LIMIT lines.
+ */
+let showWholeLog = false;
+
+/** The 'Show whole log' header button (disabled once it has been used). */
+let wholeLogBtn: HTMLButtonElement | null = null;
 
 /** Whether the view is parked at (or very near) the bottom of the log. */
 function isPinnedToBottom(): boolean {
@@ -70,6 +92,66 @@ function setPath(p: string): void {
   if (pathLabel) {
     pathLabel.textContent = p;
     pathLabel.title = p;
+  }
+}
+
+/** Go back to the default 'tail only' mode and re-arm the header button. */
+function resetWholeLog(): void {
+  showWholeLog = false;
+  if (wholeLogBtn) wholeLogBtn.disabled = false;
+}
+
+/**
+ * Drop everything but the last TAIL_LINE_LIMIT lines from the log body.
+ *
+ * The body is filled with text nodes (one per replayed/streamed chunk). We walk
+ * those nodes BACKWARDS counting line breaks, then remove every node that lies
+ * completely before the cut point and delete the leading text of the node the
+ * cut lands in. That keeps the DOM small enough to stay responsive on a huge
+ * log while the newest lines remain intact. No-op while the whole log is shown.
+ */
+function trimToTailLines(): void {
+  if (!bodyEl || showWholeLog) return;
+
+  // Snapshot the children (a plain array, so removal does not disturb the walk).
+  const nodes: ChildNode[] = [];
+  for (let n: ChildNode | null = bodyEl.firstChild; n; n = n.nextSibling) {
+    nodes.push(n);
+  }
+
+  let seen = 0;
+  let cutNode: ChildNode | null = null;
+  let cutOffset = 0;
+
+  for (let i = nodes.length - 1; i >= 0 && !cutNode; i--) {
+    const text = nodes[i].textContent || '';
+    for (let j = text.length - 1; j >= 0; j--) {
+      // 10 === '\n' (compare char codes to avoid a literal newline escape).
+      if (text.charCodeAt(j) === 10) {
+        seen++;
+        if (seen >= TAIL_LINE_LIMIT) {
+          cutNode = nodes[i];
+          cutOffset = j + 1;
+          break;
+        }
+      }
+    }
+  }
+
+  if (!cutNode) return; // Shorter than the limit: nothing to trim.
+
+  // Remove every node completely before the cut point.
+  let node: ChildNode | null = bodyEl.firstChild;
+  while (node && node !== cutNode) {
+    const next: ChildNode | null = node.nextSibling;
+    bodyEl.removeChild(node);
+    node = next;
+  }
+
+  if (cutNode.nodeType === Node.TEXT_NODE) {
+    (cutNode as Text).deleteData(0, cutOffset);
+  } else {
+    bodyEl.removeChild(cutNode);
   }
 }
 
@@ -179,8 +261,11 @@ function showCopyMenu(x: number, y: number): void {
 /**
  * Subscribe to live log data (once) and start the tail. The subscription is
  * installed BEFORE startLogTail so no chunk is missed in between.
+ *
+ * @param pinOnLoad scroll to the newest line once the tail has been replayed.
+ *   Passed as false by 'Show whole log', which must NOT jump to the bottom.
  */
-function ensureStarted(): void {
+function ensureStarted(pinOnLoad: boolean): void {
   const axle = (window as unknown as AxleWithLogs).axle;
   if (!bodyEl) return;
 
@@ -201,7 +286,12 @@ function ensureStarted(): void {
 
       // Capture the pinned state BEFORE mutating content (textContent += resets
       // scrollTop), so we can restore the reading position when scrolled up.
-      const pinned = isPinnedToBottom();
+      // While the whole log is shown we never auto-pin: the body starts empty
+      // (scrollTop 0) right after showWholeLogContent(), and an empty body
+      // reports itself as 'pinned' (scrollHeight - scrollTop - clientHeight is
+      // negative), so without this guard the replayed file and every later live
+      // chunk would yank the view to the bottom again.
+      const pinned = !showWholeLog && isPinnedToBottom();
       const prevScrollTop = bodyEl.scrollTop;
 
       // Append the chunk as its own text node rather than reassigning
@@ -215,6 +305,9 @@ function ensureStarted(): void {
           ? '[log error] ' + payload.data + '\n'
           : payload.data;
       bodyEl.appendChild(document.createTextNode(chunk));
+
+      // Keep only the trailing lines in the DOM unless the whole log is shown.
+      trimToTailLines();
 
       if (pinned) {
         scrollToBottom();
@@ -242,7 +335,8 @@ function ensureStarted(): void {
     .startLogTail()
     .then((p: string) => {
       if (p) setPath(p);
-      scrollToBottom();
+      trimToTailLines();
+      if (pinOnLoad) scrollToBottom();
     })
     .catch((err: Error) => {
       started = false;
@@ -251,6 +345,37 @@ function ensureStarted(): void {
         scrollToBottom();
       }
     });
+}
+
+/**
+ * Tear the current follower down, clear the body and start a fresh tail.
+ *
+ * @param pinOnLoad scroll to the newest line once the tail has been replayed.
+ */
+function reloadTail(pinOnLoad: boolean): void {
+  if (unsubscribe) {
+    unsubscribe();
+    unsubscribe = null;
+  }
+  started = false;
+  if (bodyEl) bodyEl.textContent = '';
+  ensureStarted(pinOnLoad);
+}
+
+/**
+ * 'Show whole log': reload the tail WITHOUT the 2000-line trim and without
+ * jumping to the bottom, so the user can read the log from the top.
+ *
+ * One-shot by design: the button disables itself and the flag is reset by
+ * onHide / refreshLog / stopLogView.
+ */
+function showWholeLogContent(): void {
+  if (showWholeLog) return;
+  showWholeLog = true;
+  if (wholeLogBtn) wholeLogBtn.disabled = true;
+  reloadTail(false);
+  // Stay at the top of the freshly loaded content -- never auto-scroll down.
+  if (bodyEl) bodyEl.scrollTop = 0;
 }
 
 /**
@@ -272,6 +397,32 @@ export function buildLogView(ctx: RightTabContext): RightTabInstance {
   pathLabel.className = 'log-view-path';
   pathLabel.textContent = '';
 
+  // Load the ENTIRE log for this viewing only. Only the tail (last
+  // TAIL_LINE_LIMIT lines) is rendered by default because the log can be very
+  // long; this one-shot action re-reads the log without trimming. It sits to
+  // the LEFT of the refresh button.
+  const wholeBtn = document.createElement('button');
+  wholeBtn.type = 'button';
+  wholeBtn.className = 'log-whole-btn';
+  // Icon-only ('document with lines' = the whole log). The glyph strokes use
+  // currentColor so the hover/disabled colours below still apply. Static
+  // markup, so innerHTML is safe; aria-label + title keep it discoverable now
+  // that it no longer renders a text label.
+  wholeBtn.innerHTML =
+    '<svg class="log-whole-btn-icon" viewBox="0 0 16 16" width="16" height="16" ' +
+    'aria-hidden="true" focusable="false">' +
+    '<path d="M4 1.75h5L12.25 5v9.25H4z" fill="none" stroke="currentColor" ' +
+    'stroke-width="1.2" stroke-linejoin="round"/>' +
+    '<path d="M9 1.75V5h3.25" fill="none" stroke="currentColor" ' +
+    'stroke-width="1.2" stroke-linejoin="round"/>' +
+    '<path d="M6 8h4M6 10h4M6 12h2.5" stroke="currentColor" stroke-width="1.2" ' +
+    'stroke-linecap="round"/>' +
+    '</svg>';
+  wholeBtn.title = 'Show whole log (this viewing only)';
+  wholeBtn.setAttribute('aria-label', 'Show whole log');
+  wholeBtn.addEventListener('click', () => showWholeLogContent());
+  wholeLogBtn = wholeBtn;
+
   // A small action to force a fresh re-read of the whole log.
   const refreshBtn = document.createElement('button');
   // Reuse the Files tab's refresh button styling ('files-refresh') so the two
@@ -284,6 +435,7 @@ export function buildLogView(ctx: RightTabContext): RightTabInstance {
 
   header.appendChild(title);
   header.appendChild(pathLabel);
+  header.appendChild(wholeBtn);
   header.appendChild(refreshBtn);
 
   bodyEl = document.createElement('div');
@@ -304,8 +456,8 @@ export function buildLogView(ctx: RightTabContext): RightTabInstance {
   root.appendChild(bodyEl);
   ctx.container.appendChild(root);
 
-  // Start tailing as soon as the tab is created.
-  ensureStarted();
+  // Start tailing as soon as the tab is created (tail only, pinned to bottom).
+  ensureStarted(true);
 
   return {
     el: root,
@@ -315,9 +467,13 @@ export function buildLogView(ctx: RightTabContext): RightTabInstance {
       // is not running, ensureStarted() re-installs the live-data subscription
       // and replays the whole file via the tail bridge (fresh full content);
       // otherwise just keep the view pinned to the newest line.
+      // Either way the view is back in 'tail only' mode: 'Show whole log' is a
+      // one-time action for a single viewing of the tab.
+      resetWholeLog();
       if (!started) {
-        ensureStarted();
+        ensureStarted(true);
       } else {
+        trimToTailLines();
         scrollToBottom();
       }
     },
@@ -335,6 +491,8 @@ export function buildLogView(ctx: RightTabContext): RightTabInstance {
       }
       hideCopyMenu();
       started = false;
+      // Reset the one-shot whole-log mode so the next open shows the tail again.
+      resetWholeLog();
       if (bodyEl) bodyEl.textContent = '';
       if (pathLabel) {
         pathLabel.textContent = '';
@@ -346,16 +504,11 @@ export function buildLogView(ctx: RightTabContext): RightTabInstance {
   };
 }
 
-/** Restart the tail so the whole log is re-read from the beginning. */
+/** Restart the tail so the log is re-read from the beginning (tail only). */
 export function refreshLog(): void {
-  // Tear down the previous follower first so we do not double-subscribe.
-  if (unsubscribe) {
-    unsubscribe();
-    unsubscribe = null;
-  }
-  started = false;
-  if (bodyEl) bodyEl.textContent = '';
-  ensureStarted();
+  // Refresh always returns to the default tail view, pinned to the bottom.
+  resetWholeLog();
+  reloadTail(true);
 }
 
 /** Stop the tail and release the subscription (called on tab dispose). */
@@ -372,7 +525,9 @@ export function stopLogView(): void {
   hideCopyMenu();
   bodyEl = null;
   pathLabel = null;
+  wholeLogBtn = null;
   started = false;
+  showWholeLog = false;
 }
 
 /** Whether the log tail is currently running for this view. */

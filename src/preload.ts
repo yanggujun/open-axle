@@ -17,6 +17,14 @@ export interface ModelConfig {
  * modelName identifies which tab/agent the message belongs to.
  */
 export interface AxleBroadcast {
+  /**
+   * Conduit Protocol `id`: the uuid of the message that produced this
+   * broadcast. The renderer stamps it onto the message bubble as
+   * `data-message-id`, so a rendered message can be traced back to the turn
+   * that generated it. Empty for non-conversational messages (e.g. the
+   * 'running' / 'idle' stop-state signals).
+   */
+  id?: string;
   message: string;
   format?: string;
   modelName?: string;
@@ -99,14 +107,26 @@ const axleApi = {
 
   /**
    * Send a user message to the agent bound to the given model name, with an
-   * OPTIONAL list of base64 image attachments ([{ format, content }]).
+   * OPTIONAL list of base64 image attachments ([{ format, content }]) and an
+   * OPTIONAL 'previous response id' (Responses API chaining).
    */
   talk: (
     text: string,
     modelName?: string,
-    attachments?: { format: string; content: string }[]
+    attachments?: { format: string; content: string }[],
+    prevRespId?: string,
+    messageId?: string
   ): Promise<void> =>
-    ipcRenderer.invoke('axle:talk', text, modelName, attachments),
+    ipcRenderer.invoke('axle:talk', text, modelName, attachments, prevRespId, messageId),
+
+  /**
+   * Delete the request/response PAIR identified by a message id: the local
+   * conversation turns for a completion-API model, or the stored response on
+   * the server for a responses-API model. Resolves true when something was
+   * removed.
+   */
+  deleteMessage: (messageId: string, modelName?: string): Promise<boolean> =>
+    ipcRenderer.invoke('axle:deleteMessage', messageId, modelName),
 
   /**
    * Save a model-returned image (given as an image data URL) into the agent's
