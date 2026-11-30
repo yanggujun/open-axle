@@ -12,6 +12,7 @@ This skill enables the LLM to execute SQL queries against a SAP HANA database by
 
 Invoke this skill whenever the user's request implies querying a database, running SQL, fetching data, or executing a stored procedure. Look for phrases such as:
 
+- "run sql on database mydb (database name)"
 - "run a query ..."
 - "execute SQL ..."
 - "select from ..."
@@ -42,9 +43,13 @@ When the skill is triggered, the LLM must:
 
 ## Required JSON Output Schema
 
-The LLM's response MUST be a pure JSON string with no code blocks.
+The LLM's response MUST be a pure JSON string with no code fence. 
 
-```json
+Sample input for the response: 
+  * access database mysqllocal and run sql: select * from my_data_table
+  * run sql on database mysqllocal: select * from my_data_table
+
+
 {
   "action": "access_db",
   "thinking": "<ai-thinking-trace>",
@@ -52,13 +57,14 @@ The LLM's response MUST be a pure JSON string with no code blocks.
     "prompt": ""
   },
   "properties": [
-    {"name": "database", "value": "mysqllocall"},
-    { "name": "sql",                "value": "SELECT * FROM TABLE" },
+    {"name": "database", "value": "mysqllocal"},
+    { "name": "sql",                "value": "SELECT * FROM MY_DATA_TABLE" },
     { "name": "timeout",            "value": "30" },
     { "name": "allowModification",  "value": "false" }
   ]
 }
-```
+
+- As long as the database name is issued in the action json according to user input, the action executor will automatically resolve the database connection configuration in the skill configuration.
 
 ### Field Rules
 
@@ -71,7 +77,7 @@ The LLM's response MUST be a pure JSON string with no code blocks.
 | `allowModification`| string  | No       | `"true"` or `"false"`. Default `"false"`.                           |
 | `max_rows`          | string  | No       | default to 100|
 | `description`      | string  | No       | Human-readable purpose of the query.                                  |
-| `database`      | string  | Yes       | Database name in the local configuration.                                  |
+| `database`      | string  | Yes       | Database name mentioned in the user input.                                  |
 | `sequential`       | object  | No       | If the result should feed a follow-up AI task.                        |
 | `prompt`           | string  | No       | Follow-up prompt when `sequential` is present.                         |
 
@@ -80,47 +86,6 @@ The LLM's response MUST be a pure JSON string with no code blocks.
 - The JSON output **must be valid JSON** (parseable by `json.loads`).
 - All string values must properly escape special characters (`"`, `\`, newline as `\n`, tab as `\t`).
 - Do **NOT** emit multiple `access_db` payloads in a single response.
-
-
-### Database Connection Configuration
-The database configuration should always be in .axle in the working directory
-Sample configuration:
-```JSON
-{
-  {
-    "skill_configs": [
-        {
-            "skill": "access_db",
-            "config_items": [
-                {
-                    "name": "database name",
-                    "value": {
-                        "db_name": "database name",
-                        "port": "50000",
-                        "host": "db address",
-                        "user_name": "user",
-                        "pass": "password",
-                        "type": "mysql",
-                        "driver": "db_driver"
-                      }
-                },
-                {
-                    "name": "database name2",
-                    "value": {
-                        "port": "40000",
-                        "address": "db address",
-                        "user_name": "user",
-                        "pass": "password",
-                        "type": "mysql",
-                        "driver": "db_driver"
-                      }
-                }
-            ]
-        }
-    ]
-  }
-}
-```
 
 ## Response Pattern for the LLM
 
@@ -158,7 +123,6 @@ User Prompt
 **User:** "Run `SELECT * FROM USERS` on the HANA database."
 
 **LLM emits:**
-```json
 {
   "action": "access_db",
   "thinking": "User wants to select all users from the database.",
@@ -171,13 +135,11 @@ User Prompt
     { "name": "max_rows", "value": "100" }
   ]
 }
-```
 
 ### Example 2: Query with explicit allowModification
 **User:** "Insert a record into the LOG table. It's safe to modify."
 
 **LLM emits:**
-```json
 {
   "action": "access_db",
   "thinking": "User explicitly allows modification, so allowModification is true.",
@@ -189,7 +151,6 @@ User Prompt
     { "name": "allowModification", "value": "true" }
   ]
 }
-```
 
 ## Safety Guidelines
 

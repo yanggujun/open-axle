@@ -1,11 +1,12 @@
-export interface Protocol {
-  id: string;
-  message: string;
-  content: string;
-  format: string; // text, hyperlink, path, md, py, java, ...
-  signal: string;
-  misc: Record<string, string>;
-}
+// `Protocol` lives in a shared leaf module so this file and session.ts do not
+// import each other: the conduit records into session turns, and a turn's
+// `messages` are Protocols. It is re-exported here so the many
+// `import { Protocol } from './conduit'` call sites keep working unchanged.
+// Both imports are type-only, i.e. erased at runtime.
+import type { Protocol } from '../common/protocol';
+import type { AxleSession } from './session';
+
+export type { Protocol };
 
 /** Simple event object mimicking asyncio.Event */
 class AsyncEvent {
@@ -39,10 +40,23 @@ class AsyncEvent {
 }
 
 export abstract class Conduit {
-  abstract send(protocol: Protocol): void;
-  abstract sendMessage(id: string, message: string, format?: string, content?: string): void;
-  abstract sendAsync(protocol: Protocol): Promise<void>;
-  abstract sendMessageAsync(id: string, message: string, format?: string, content?: string): Promise<void>;
+  /**
+   * Every send method takes the session OBJECT the protocol belongs to. When it
+   * is supplied the outgoing Protocol is appended to the active turn of that
+   * session inside the very same call, so what the UI receives and what the
+   * session records can never drift apart: the session owns the append, the
+   * conduit keeps no state and the session travels with the call, so a message
+   * can never be recorded into a session other than the one it was sent for.
+   *
+   * The stored copy includes a copy of `misc`, so the history is independent of
+   * the object handed to the transport. Callers that hold no session (the log
+   * and tail conduits) omit the argument and nothing is recorded, which is the
+   * same behavior as a session without an active turn.
+   */
+  abstract send(protocol: Protocol, session?: AxleSession | null): void;
+  abstract sendMessage(id: string, message: string, format?: string, content?: string, session?: AxleSession | null): void;
+  abstract sendAsync(protocol: Protocol, session?: AxleSession | null): Promise<void>;
+  abstract sendMessageAsync(id: string, message: string, format?: string, content?: string, session?: AxleSession | null): Promise<void>;
 }
 
 export class QueuedConduit extends Conduit {
@@ -54,23 +68,35 @@ export class QueuedConduit extends Conduit {
 
   // --- Conduit interface ---
 
-  sendMessage(id: string, message: string, format: string = '', content: string = ''): void {
+  sendMessage(id: string, message: string, format: string = '', content: string = '', session: AxleSession | null = null): void {
     const signal = '';
     const protocol: Protocol = {id, message, format, content, signal, misc: {}};
+    if (session != null) {
+      session.appendMessage({ ...protocol, misc: { ...protocol.misc } });
+    }
     this.enqueue(protocol);
   }
 
-  send(protocol: Protocol): void {
+  send(protocol: Protocol, session: AxleSession | null = null): void {
+    if (session != null) {
+      session.appendMessage({ ...protocol, misc: { ...protocol.misc } });
+    }
     this.enqueue(protocol);
   }
 
-  async sendAsync(protocol: Protocol): Promise<void> {
+  async sendAsync(protocol: Protocol, session: AxleSession | null = null): Promise<void> {
+    if (session != null) {
+      session.appendMessage({ ...protocol, misc: { ...protocol.misc } });
+    }
     await this.enqueueAsync(protocol);
   }
 
-  async sendMessageAsync(id: string, message: string, format: string = '', content: string = ''): Promise<void> {
+  async sendMessageAsync(id: string, message: string, format: string = '', content: string = '', session: AxleSession | null = null): Promise<void> {
     const signal = '';
     const protocol: Protocol = {id, message, format, content, signal, misc:{}};
+    if (session != null) {
+      session.appendMessage({ ...protocol, misc: { ...protocol.misc } });
+    }
     await this.enqueueAsync(protocol);
   }
 
@@ -131,25 +157,41 @@ export class QueuedConduit extends Conduit {
 }
 
 export class ConsoleConduit extends Conduit {
-  send(protocol: Protocol): void {
+  send(protocol: Protocol, session: AxleSession | null = null): void {
+    if (session != null) {
+      session.appendMessage({ ...protocol, misc: { ...protocol.misc } });
+    }
     if (protocol.message) {
       console.log(protocol.message);
     }
   }
 
-  async sendAsync(protocol: Protocol): Promise<void> {
+  async sendAsync(protocol: Protocol, session: AxleSession | null = null): Promise<void> {
+    if (session != null) {
+      session.appendMessage({ ...protocol, misc: { ...protocol.misc } });
+    }
     if (protocol.message) {
       console.log(protocol.message);
     }
   }
 
-  sendMessage(id: string, message: string, format: string = '', content: string = ''): void {
+  sendMessage(id: string, message: string, format: string = '', content: string = '', session: AxleSession | null = null): void {
+    const signal = '';
+    const protocol: Protocol = {id, message, format, content, signal, misc: {}};
+    if (session != null) {
+      session.appendMessage({ ...protocol, misc: { ...protocol.misc } });
+    }
     if (message) {
       console.log(message);
     }
   }
 
-  async sendMessageAsync(id: string, message: string, format: string = '', content: string = ''): Promise<void> {
+  async sendMessageAsync(id: string, message: string, format: string = '', content: string = '', session: AxleSession | null = null): Promise<void> {
+    const signal = '';
+    const protocol: Protocol = {id, message, format, content, signal, misc: {}};
+    if (session != null) {
+      session.appendMessage({ ...protocol, misc: { ...protocol.misc } });
+    }
     if (message) {
       console.log(message);
     }

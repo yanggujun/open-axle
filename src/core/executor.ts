@@ -61,7 +61,20 @@ export async function discoverExecutors(
 ): Promise<ExecutorMap> {
   const registry: ExecutorMap = {};
   let skillsPath = skillsDir;
-  if (!path.isAbsolute(skillsPath)) {
+  // AXLE_SKILLS_DIR wins over every heuristic below. There are three delivery
+  // shapes and each resolves the payload differently:
+  //   - forge-packaged app: extraResource puts it at resources/skills, i.e.
+  //     process.resourcesPath/skills next to app.asar;
+  //   - npm-installed package: dist/skills under the package root, which is
+  //     what app.getAppPath() returns, so the non-packaged branch already
+  //     works -- but process.resourcesPath there points at Electron's own
+  //     resources, so the packaged branch must not be taken;
+  //   - verification runs (the tarball smoke test): an explicit path.
+  // The override makes all three selectable without rebuilding.
+  const envSkillsDir = process.env.AXLE_SKILLS_DIR;
+  if (envSkillsDir && envSkillsDir.trim() !== '') {
+    skillsPath = path.resolve(envSkillsDir.trim());
+  } else if (!path.isAbsolute(skillsPath)) {
     if (app.isPackaged) {
       skillsPath = path.join(process.resourcesPath, skillsDir);
     } else {

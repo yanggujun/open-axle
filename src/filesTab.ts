@@ -203,6 +203,18 @@ interface FilesBridge {
     targetPath: string,
     modelName?: string
   ): Promise<{ ok: boolean; error?: string; }>;
+  /**
+   * MOVE an entry INTO a destination DIRECTORY (drag-and-drop). The entry keeps
+   * its own name; dropping it back where it came from is a successful no-op.
+   * Both paths must live in the same world (local -> local, or remote -> remote
+   * on the same server) and an existing destination name is refused. Main renames
+   * with fs locally and over the cached SSH/SFTP connection for ssh:// paths.
+   */
+  moveEntry?(
+    srcPath: string,
+    destDirPath: string,
+    modelName?: string
+  ): Promise<{ ok: boolean; error?: string; path?: string; }>;
 }
 
 interface AxleWithFiles {
@@ -446,20 +458,40 @@ export interface FilesSaveTarget {
 }
 
 /**
- * The FOLDER currently highlighted in the listing, for the image and chat-log
- * 'Save' buttons; null when a file (or nothing) is highlighted, which keeps
- * those buttons writing into the working directory exactly as before.
+ * The FOLDER a Save button should write into, derived from the highlight in the
+ * listing; null when nothing is highlighted, which keeps the image and chat-log
+ * 'Save' buttons writing into the working directory exactly as before.
+ *
+ * A highlighted FOLDER means 'save into it'. A highlighted FILE means the same
+ * thing about its neighbourhood: the file is already in the folder the user is
+ * pointing at, so saving there is what they asked for - requiring a folder row
+ * to be selected separately made the button quietly ignore a highlighted file
+ * and fall back to the working directory instead.
  *
  * The highlight is resolved when a Save button is CLICKED, so no subscription or
  * change notification is needed between this view and its callers.
  */
 export function getFilesHighlightedFolder(): FilesSaveTarget | null {
   const entry = selectedEntry;
-  if (!entry || entry.type !== 'folder') return null;
+  if (!entry) return null;
+
+  if (entry.type === 'folder') {
+    return {
+      path: entry.remote
+        ? joinRemotePath(entry.dir, entry.name)
+        : joinPath(entry.dir, entry.name),
+      remote: entry.remote,
+      server: entry.remote ? entry.server || remoteServerName : undefined
+    };
+  }
+
+  // A FILE: its containing directory is `entry.dir`, already in the form the
+  // folder branch produces (an absolute local path, or a remote path without
+  // the ssh:// prefix). Nothing to join - the file's own name is what must NOT
+  // become the destination.
+  if (!entry.dir) return null;
   return {
-    path: entry.remote
-      ? joinRemotePath(entry.dir, entry.name)
-      : joinPath(entry.dir, entry.name),
+    path: entry.dir,
     remote: entry.remote,
     server: entry.remote ? entry.server || remoteServerName : undefined
   };
@@ -1151,9 +1183,12 @@ async function startEditFile(
 
     const save = async (text: string) => {
       const written = await axle.writeFileRaw!(filePath, text, modelName);
-      // Remote directories have no filesystem watcher, so re-list them
-      // explicitly after a successful save; local ones refresh on their own.
-      if (written && written.ok && isRemote) refreshFiles();
+      // A save deliberately does NOT refresh the Files tab: overwriting an
+      // existing file changes neither its name nor its position in the tree,
+      // so a rebuild would only make the card blink for no visible benefit.
+      // Remote directories have no filesystem watcher, but they do not need
+      // one here - pollExpandedDirs() re-lists expanded folders on a timer and
+      // repaints a folder only when its listing signature actually changed.
       return written;
     };
 
@@ -1693,6 +1728,227 @@ function relativeToRoot(dir: string, name: string): string {
   return name;
 }
 
+// ---- Drag-and-drop MOVE ----
+//
+// A row can be DRAGGED onto a folder row - or onto a listing's own empty area,
+// which means 'move it into this directory' - to relocate it. The move itself is
+// performed by the MAIN process (axle:moveEntry), so ONE drag works for LOCAL
+// and REMOTE entries alike: this module only carries the entry's path and asks
+// for the move, and renames never have a second implementation in the renderer.
+
+/**
+ * Custom MIME marking a drag that started in this listing.
+ *
+ * A file dragged in from Explorer/Finder carries 'Files' and text, never this
+ * type, so a foreign drag can never be mistaken for a move of one of our rows
+ * (which would send an arbitrary path to the rename handler).
+ */
+const DRAG_MIME = 'application/x-axle-files-entry';
+
+/** True when this drag carries one of OUR entries. */
+function isEntryDrag(ev: DragEvent): boolean {
+  const dt = ev.dataTransfer;
+  if (!dt) return false;
+  // getData() is BLOCKED during dragover (protected mode), so the type list is
+  // the only thing a drop target may inspect before the drop actually happens.
+  const types = dt.types ? Array.from(dt.types) : [];
+  return types.indexOf(DRAG_MIME) >= 0;
+}
+
+/** Read the dragged entry's path from a completed drop. */
+function draggedEntryPath(ev: DragEvent): string {
+  const dt = ev.dataTransfer;
+  if (!dt) return '';
+  try {
+    return dt.getData(DRAG_MIME) || '';
+  } catch {
+    return '';
+  }
+}
+
+/** Show a move failure as a hint at the top of the listing, then fade it. */
+function showMoveError(message: string): void {
+  if (!bodyEl) return;
+  const hint = document.createElement('div');
+  hint.className = 'files-hint files-move-error';
+  hint.textContent = message;
+  bodyEl.insertBefore(hint, bodyEl.firstChild);
+  // Self-expiring: the poll loop repaints directories underneath it, and a
+  // failure from an earlier drag must not outlive the next one.
+  window.setTimeout(() => hint.remove(), 6000);
+}
+
+/**
+ * Move `srcPath` into `destDirPath` and repaint the listing.
+ *
+ * The destination is a DIRECTORY - the entry keeps its own name - so a drop can
+ * never rename anything by accident. Main refuses cross-world moves, an existing
+ * destination name and a folder dropped inside itself, and reports each as an
+ * error this surfaces verbatim.
+ */
+async function moveInto(srcPath: string, destDirPath: string): Promise<void> {
+  const axle = getAxle();
+  if (!axle || typeof axle.moveEntry !== 'function') {
+    showMoveError('Moving entries is unavailable: the application bridge is not ready.');
+    return;
+  }
+  let result: { ok: boolean; error?: string; path?: string };
+  try {
+    result = await axle.moveEntry(srcPath, destDirPath, currentModelName ?? undefined);
+  } catch (e) {
+    result = { ok: false, error: e instanceof Error ? e.message : String(e) };
+  }
+  if (!result.ok) {
+    showMoveError(result.error || 'The move failed.');
+    return;
+  }
+
+  // Reveal the DESTINATION before repainting, so the entry is visible where it
+  // arrived rather than only at its old location (where it no longer is).
+  // ensureExpanded() records the folder so the restore pass in renderDir /
+  // renderRemoteDir opens it - the same trick Paste uses after a copy.
+  if (destDirPath.indexOf('ssh://') === 0) {
+    const withoutScheme = destDirPath.slice('ssh://'.length);
+    const cut = withoutScheme.indexOf('/');
+    const server = cut === -1 ? withoutScheme : withoutScheme.slice(0, cut);
+    const dir = cut === -1 ? '/' : withoutScheme.slice(cut);
+    ensureExpanded({ dir, remote: true, server });
+  } else {
+    ensureExpanded({ dir: destDirPath, remote: false, server: '' });
+  }
+
+  // Repaint WITHOUT resetting the tracked directories.
+  //
+  // This used to call refreshFiles(), which goes through loadRoot() and clears
+  // the tracking on purpose (it is meant for a NEW working directory). Clearing
+  // it COLLAPSES every expanded sub-folder, so moving a file into an expanded
+  // folder - or into the root while any sub-folder was open - made it vanish: the
+  // file was moved correctly, but the listing that would have shown it had been
+  // folded away. refreshListingInPlace() re-lists the same root and re-opens the
+  // folders still recorded in expandedDirs, so the entry is on screen where it
+  // landed.
+  void refreshListingInPlace();
+}
+
+/** Make `row` a drag SOURCE carrying `path` (the entry's full path). */
+function makeDraggable(row: HTMLElement, path: string): void {
+  row.draggable = true;
+  row.addEventListener('dragstart', (ev) => {
+    const dt = ev.dataTransfer;
+    if (!dt || !path) {
+      ev.preventDefault();
+      return;
+    }
+    dt.effectAllowed = 'move';
+    dt.setData(DRAG_MIME, path);
+    row.classList.add('dragging');
+  });
+  row.addEventListener('dragend', () => row.classList.remove('dragging'));
+}
+
+/**
+ * Elements already wired as drop targets.
+ *
+ * Rows are recreated by every render, but a listing CONTAINER is reused: the
+ * poll loop repaints it by clearing its innerHTML. Wiring the container again on
+ * each pass would stack a second (third, fourth...) set of dragover/drop
+ * listeners on the same element, so each element is wired exactly once.
+ */
+const dropTargetsWired = new WeakSet<HTMLElement>();
+
+/**
+ * The CURRENT destination directory of each wired drop target.
+ *
+ * The destination cannot live in the listener closure: a listing CONTAINER is
+ * reused for every working directory this tab shows, and it is wired only once
+ * (see dropTargetsWired). A closure would therefore keep the directory from the
+ * moment of first wiring, so after the working directory had changed, dropping
+ * an entry into the visible root would move it into the OLD directory - the file
+ * simply vanished from the listing. Recording the path on each call and reading
+ * it at DROP time keeps the destination in step with what is on screen.
+ */
+const dropTargetPaths = new WeakMap<HTMLElement, string>();
+
+/**
+ * The element currently painted as a drop destination, if any.
+ *
+ * The highlight is module state rather than per-element state because a drop
+ * target NESTS: the listing container wraps every folder row, so crossing the
+ * container's background painted it too. When the drop then landed on a row,
+ * that row's handler called stopPropagation - so the container's own drop
+ * handler never ran, never removed the class, and because the container element
+ * SURVIVES every repaint (only its innerHTML is cleared) the blue mask stayed
+ * painted over the whole Files tab. Tracking the one highlighted element here
+ * means taking the highlight away from the previous target no matter which
+ * element the pointer moved to, and clearing it from a single place when the
+ * gesture ends.
+ */
+let activeDropEl: HTMLElement | null = null;
+
+/** Paint `el` as the drop destination, un-painting whatever carried it before. */
+function setActiveDropTarget(el: HTMLElement): void {
+  if (activeDropEl === el) return;
+  clearActiveDropTarget();
+  activeDropEl = el;
+  el.classList.add('drop-target');
+}
+
+/** Un-paint the current drop destination (idempotent). */
+function clearActiveDropTarget(): void {
+  if (!activeDropEl) return;
+  activeDropEl.classList.remove('drop-target');
+  activeDropEl = null;
+}
+
+// A drag ends with a drop OR with dragend on the SOURCE (dropped outside, or
+// cancelled with Escape). Listening at the document covers both, and covers a
+// drop that any handler - including one that stopped propagation - received, so
+// no drop can leave the mask behind. Registered once for the module's lifetime.
+if (typeof document !== 'undefined') {
+  document.addEventListener('drop', () => clearActiveDropTarget(), true);
+  document.addEventListener('dragend', () => clearActiveDropTarget(), true);
+}
+
+/** Let `el` accept entries dragged onto it, moving them into `dirPath`. */
+function makeDropTarget(el: HTMLElement, dirPath: string): void {
+  // Recorded BEFORE the idempotence check on purpose: a reused container (the
+  // root listing survives every working-directory change) must report the
+  // directory it shows NOW, and it is only ever wired once below.
+  dropTargetPaths.set(el, dirPath);
+  if (dropTargetsWired.has(el)) return;
+  dropTargetsWired.add(el);
+  el.addEventListener('dragover', (ev) => {
+    if (!isEntryDrag(ev)) return;
+    // preventDefault is what marks this element as a valid drop target.
+    ev.preventDefault();
+    ev.stopPropagation();
+    if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'move';
+    setActiveDropTarget(el);
+  });
+  el.addEventListener('dragleave', (ev) => {
+    // Moving onto a CHILD fires dragleave on the parent as well; ignoring those
+    // is what keeps the highlight from flickering as the pointer crosses a row.
+    const to = ev.relatedTarget as Node | null;
+    if (to && el.contains(to)) return;
+    // Only step down if this element is the one currently painted: a child row
+    // may have taken the highlight over, and leaving it must not clear that.
+    if (activeDropEl === el) clearActiveDropTarget();
+  });
+  el.addEventListener('drop', (ev) => {
+    if (!isEntryDrag(ev)) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    clearActiveDropTarget();
+    const src = draggedEntryPath(ev);
+    // Read the destination NOW rather than closing over the value passed at
+    // wiring time: a listing container outlives every working-directory change
+    // and is wired only once, so the captured path could point at a directory
+    // this tab no longer shows.
+    const dest = dropTargetPaths.get(el) || dirPath;
+    if (src) void moveInto(src, dest);
+  });
+}
+
 /** Read the bridge (may be undefined during early startup). */
 function getAxle(): Partial<FilesBridge> | undefined {
   return (window as unknown as AxleWithFiles).axle;
@@ -1763,6 +2019,11 @@ async function renderDir(container: HTMLElement, dir: string): Promise<void> {
   // Rebuild from scratch so a re-render (from a change event) never duplicates
   // rows while preserving the expanded sub-directories restored below.
   container.innerHTML = '';
+
+  // Dropping onto the listing's own area means 'move it INTO this directory',
+  // which is the only drop a listing offers when it holds no sub-folders.
+  // makeDropTarget() is idempotent, so re-rendering this container is safe.
+  makeDropTarget(container, dir);
 
   if (entries.length === 0) {
     hintInto(container, '(empty)');
@@ -1839,6 +2100,13 @@ async function renderDir(container: HTMLElement, dir: string): Promise<void> {
         if (insertToChatHandler) insertToChatHandler(relativeToRoot(dir, entry.name));
       });
 
+      // Drag-and-drop MOVE. This folder is both a SOURCE (drag it onto another
+      // folder to relocate the whole tree) and a DESTINATION (drop a file or
+      // folder here to move it inside). Both are one call to axle:moveEntry, so
+      // the same gesture works for local and remote rows.
+      makeDraggable(row, childPath);
+      makeDropTarget(row, childPath);
+
       row.addEventListener('click', () => {
         // Selecting the folder first makes the Delete action apply to it; the
         // expand/collapse behaviour below is unchanged.
@@ -1899,6 +2167,11 @@ async function renderDir(container: HTMLElement, dir: string): Promise<void> {
           path: joinPath(dir, entry.name)
         })
       );
+
+      // Drag this file onto a folder row (or onto the listing's own area) to
+      // MOVE it there. The move itself is main's job, so the same gesture works
+      // for local and remote rows (axle:moveEntry).
+      makeDraggable(row, joinPath(dir, entry.name));
 
       // DOUBLE-CLICKING a file copies its path RELATIVE TO THE CURRENT WORKING
       // DIRECTORY into the active chat box (via the renderer-supplied handler),
@@ -2095,6 +2368,12 @@ async function renderRemoteDir(
   // still-expanded sub-directories are restored at the end of this function.
   container.innerHTML = '';
 
+  // Dropping onto the remote listing's own area moves the entry INTO this remote
+  // directory. The ssh:// form is what main needs to pick SFTP rename over the
+  // cached session, and makeDropTarget() is idempotent so a poll repaint of this
+  // reused container does not stack listeners.
+  makeDropTarget(container, 'ssh://' + server + basePath);
+
   if (folderNames.length === 0 && fileNames.length === 0) {
     hintInto(container, '(empty)');
     return basePath;
@@ -2177,6 +2456,13 @@ async function renderRemoteDir(
       if (insertToChatHandler) insertToChatHandler(name);
     });
 
+    // Drag-and-drop MOVE, exactly as for a LOCAL folder: this row is a SOURCE
+    // (drag the whole remote tree onto another folder) and a DESTINATION (drop a
+    // remote file or folder here). Both ends are ssh:// paths on the SAME server,
+    // which is the only remote move main allows.
+    makeDraggable(row, 'ssh://' + server + childPath);
+    makeDropTarget(row, 'ssh://' + server + childPath);
+
     row.addEventListener('click', () => {
       // Selecting the folder first makes the Delete action apply to it; the
       // expand/collapse behaviour below is unchanged.
@@ -2252,6 +2538,10 @@ async function renderRemoteDir(
         path: 'ssh://' + server + joinRemotePath(basePath, name)
       })
     );
+
+    // Drag this remote file onto a remote folder row to MOVE it there. The
+    // destination must be on the SAME server, which main enforces.
+    makeDraggable(row, 'ssh://' + server + joinRemotePath(basePath, name));
 
     // DOUBLE-CLICKING a remote file still copies its name into the active chat
     // box (same behaviour as LOCAL file rows). A double-click also fires the

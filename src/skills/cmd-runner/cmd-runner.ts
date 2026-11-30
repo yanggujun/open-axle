@@ -261,8 +261,6 @@ async function runCommandFromPayload(payload: string | Record<string, any>, runt
  *
  * @param payload    The raw JSON payload (same schema as the local runner).
  * @param serverName The configured server name / host alias.
- * @param remoteCwd  Absolute path on the remote host to run the command in.
- * @param server     Optional already-resolved server config object.
  */
 async function runCommandFromPayloadRemote(
   payload: string | Record<string, any>,
@@ -270,7 +268,6 @@ async function runCommandFromPayloadRemote(
 ): Promise<ExecutionResponse | string> {
   const baseDir = runtime?.workingDir;
   const serverName = baseDir?.kind === 'remote' ? baseDir.serverName : '';
-  const remoteCwd = baseDir?.path;
   const server = baseDir?.kind === 'remote' ? baseDir.server : {};
   let data: Record<string, any>;
   try {
@@ -279,6 +276,16 @@ async function runCommandFromPayloadRemote(
   } catch (e: any) {
     return `Invalid payload: ${e.message}`;
   }
+
+  // Resolve the target directory ON THE REMOTE HOST: the action's `cwd`
+  // takes precedence over the runtime working dir, resolved with POSIX
+  // semantics because the remote host is Linux-like.
+  const remoteBase = baseDir?.path || '';
+  const remoteCwd = !remoteBase
+    ? (data.cwd === './' ? '' : data.cwd)
+    : path.posix.isAbsolute(data.cwd)
+      ? data.cwd
+      : path.posix.resolve(remoteBase, data.cwd);
 
   if (!serverName) {
     return 'Missing remote server name for SSH execution.';

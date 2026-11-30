@@ -119,6 +119,18 @@ export interface MotionResult {
   kind: 'charwise' | 'linewise';
   inclusive: boolean;
   jumped: boolean;
+  /**
+   * Explicit region START, set by text objects only.
+   *
+   * A text object does not necessarily start where the cursor is: `diw` with
+   * the cursor in the middle of a word deletes from the START of that word, and
+   * `di(` deletes everything between the parentheses that ENCLOSE the cursor.
+   * A plain motion can only say where it ends, so an object that begins to the
+   * left needs these two fields; every ordinary motion leaves them undefined
+   * and applyOperator() falls back to the cursor position it started from.
+   */
+  startLine?: number;
+  startCol?: number;
 }
 
 // ==========================================================================
@@ -664,6 +676,22 @@ export class VimView {
   private pendingOperator: string | null = null;
   private pendingPrefix: 'g' | null = null;
   private pendingCharSearch: 'f' | 'F' | 't' | 'T' | null = null;
+  /**
+   * Armed by `m`, '`' and "'": the NEXT key names the mark and is consumed by
+   * it, so `ma` sets mark a instead of running the `a` append command.
+   */
+  private pendingMark: 'set' | 'jump' | 'jump-line' | null = null;
+  /**
+   * Armed by `i` / `a` after an operator (or in Visual mode): the NEXT key names
+   * the text object and is consumed by it, so `di(` deletes the inner '(' ')'
+   * block instead of dropping the operator and then running `(` as a motion.
+   *
+   * This is the state that was missing altogether: without it `d` sat in
+   * pendingOperator, `i` failed every branch of handleOperatorPendingKey(), the
+   * operator was cancelled and the object key leaked out as a plain command
+   * (`di(` moved a sentence backwards instead of deleting anything).
+   */
+  private pendingTextObject: 'i' | 'a' | null = null;
 
   // ---- Command line ----
   private cmdline = '';
@@ -714,6 +742,12 @@ export class VimView {
   private lastMessage = '';
   /** Marks set with `m{a-z}`, used by the range grammar (|:'x|). */
   private marks = new Map<string, number>();
+  /**
+   * Column of every mark, parallel to {@link marks} (which keeps the LINE for
+   * the range grammar). `m{a-z}` records both so `` `a `` can return to the
+   * exact position while `'a` only needs the line.
+   */
+  private markCols = new Map<string, number>();
   /**
    * State of a `:s///c` run that is waiting for answers.
    *
@@ -858,7 +892,9 @@ export class VimView {
   public hasPendingInput(): boolean {
     return this.awaitingRegister || this.pendingRegister !== null
       || this.pendingOperator !== null || this.pendingPrefix !== null
-      || this.pendingCharSearch !== null || this.mode === 'cmdline';
+      || this.pendingCharSearch !== null || this.pendingMark !== null
+      || this.pendingTextObject !== null
+      || this.mode === 'cmdline';
   }
 
   /** Feed a sequence of raw keys into the engine.  Supports <Esc>/<CR>/<C-x>/etc. */
@@ -1482,6 +1518,507 @@ export class VimView {
   }
 
   // ======================================================================
+  // Text objects (|text-objects|)
+  //
+  // An object answers "which region does `iw` / `i(` / `at` cover?" and the
+  // operator consumes the answer exactly as it would a motion. That is why a
+  // text object is returned as a MotionResult with an EXPLICIT start: unlike a
+  // motion it usually begins somewhere other than the cursor (`diw` with the
+  // cursor mid-word starts at the beginning of the word, and `di(` starts just
+  // after an opening parenthesis that may be several lines above).
+  //
+  // Every resolver returns null when the object does not exist - `di(` on a
+  // line with no parentheses, an empty inner block `()`, a blank line for `il`.
+  // Vim beeps in those cases; the caller cancels the pending operator instead,
+  // which is the same refusal without the bell.
+  // ======================================================================
+
+  /** Next character position, crossing line boundaries. */
+  private nextPos(line: number, col: number): { line: number; col: number } | null {
+    if (col + 1 < this.lineLen(line)) return { line, col: col + 1 };
+    if (line >= this.lastLine()) return null;
+    return { line: line + 1, col: 0 };
+  }
+
+  /** Previous character position, crossing line boundaries. */
+  private prevPos(line: number, col: number): { line: number; col: number } | null {
+    if (col > 0) return { line, col: col - 1 };
+    if (line <= 0) return null;
+    return { line: line - 1, col: Math.max(0, this.lineLen(line - 1) - 1) };
+  }
+
+  /** Character at a position; an empty string beyond the end of a line. */
+  private charAtPos(line: number, col: number): string {
+    const s = this.lines[line];
+    if (s === undefined || col < 0 || col >= s.length) return '';
+    return s.charAt(col);
+  }
+
+  /** MotionResult covering [start, end], both ends inclusive. */
+  private makeRegion(
+    startLine: number, startCol: number, endLine: number, endCol: number
+  ): MotionResult {
+    return {
+      line: endLine,
+      col: endCol,
+      kind: 'charwise',
+      inclusive: true,
+      jumped: true,
+      startLine,
+      startCol,
+    };
+  }
+
+  /** MotionResult covering whole lines [startLine, endLine], linewise. */
+  private makeLineRegion(startLine: number, endLine: number): MotionResult {
+    return {
+      line: endLine,
+      col: Math.max(0, this.lineLen(endLine) - 1),
+      kind: 'linewise',
+      inclusive: true,
+      jumped: true,
+      startLine,
+      startCol: 0,
+    };
+  }
+
+  /**
+   * Resolve a text object.
+   *
+   * `inner` is the `i` form (the contents, or just the white space); otherwise
+   * the `a` form is wanted, which adds the surrounding white space or brackets
+   * (|v_i| |v_a|). `ch` is the key that named the object.
+   */
+  private textObjectMotion(inner: boolean, ch: string, count: number): MotionResult | null {
+    switch (ch) {
+      case 'w': return this.wordObject(inner, false, count);
+      case 'W': return this.wordObject(inner, true, count);
+      case 's': return this.sentenceObject(inner, count);
+      case 'p': return this.paragraphObject(inner, count);
+      case 'l': return this.lineObject(inner);
+      case 't': return this.tagObject(inner, count);
+      case '(': case ')': case 'b': return this.blockObject(inner, '(', ')', count);
+      case '[': case ']': return this.blockObject(inner, '[', ']', count);
+      case '{': case '}': case 'B': return this.blockObject(inner, '{', '}', count);
+      case '<': case '>': return this.blockObject(inner, '<', '>', count);
+      case '"': case "'": case '`': return this.quoteObject(inner, ch);
+      default: return null;
+    }
+  }
+
+  /**
+   * `iw` / `aw` / `iW` / `aW` (|iw| |aw| |iW| |aW|).
+   *
+   * A word is a run of keyword characters or a run of punctuation (|word|), a
+   * WORD is a run of non-blanks (|WORD|). On white space the inner form is the
+   * blank run itself and the `a` form takes the following word.
+   */
+  private wordObject(inner: boolean, big: boolean, count: number): MotionResult | null {
+    const n = Math.max(1, count);
+    const line = this.cursor.line;
+    const s = this.lines[line] ?? '';
+    if (s.length === 0) return null;
+    const clsAt = (c: number): 0 | 1 | 2 => this.classOf(s.charAt(c), big);
+
+    let start = Math.min(this.cursor.col, s.length - 1);
+    let end = start;
+    const cls = clsAt(start);
+
+    if (cls === 0) {
+      while (start > 0 && clsAt(start - 1) === 0) start -= 1;
+      while (end + 1 < s.length && clsAt(end + 1) === 0) end += 1;
+      if (inner) return this.makeRegion(line, start, line, end);
+      if (end + 1 < s.length) {
+        end += 1;
+        const wcls = clsAt(end);
+        while (end + 1 < s.length && clsAt(end + 1) === wcls) end += 1;
+      }
+      return this.makeRegion(line, start, line, end);
+    }
+
+    while (start > 0 && clsAt(start - 1) === cls) start -= 1;
+    while (end + 1 < s.length && clsAt(end + 1) === cls) end += 1;
+
+    if (inner) {
+      // [count] words: the blanks between them are counted too.
+      for (let k = 1; k < n; k++) {
+        let e = end;
+        while (e + 1 < s.length && clsAt(e + 1) === 0) e += 1;
+        if (e + 1 >= s.length) break;
+        e += 1;
+        const wcls = clsAt(e);
+        while (e + 1 < s.length && clsAt(e + 1) === wcls) e += 1;
+        end = e;
+      }
+      return this.makeRegion(line, start, line, end);
+    }
+
+    // `a word` takes the white space AFTER the word, or the white space BEFORE
+    // it when there is none (|aw|).
+    for (let k = 0; k < n; k++) {
+      let e = end;
+      while (e + 1 < s.length && clsAt(e + 1) === 0) e += 1;
+      if (e > end) {
+        end = e;
+      } else {
+        while (start > 0 && clsAt(start - 1) === 0) start -= 1;
+        break;
+      }
+      let w = end;
+      while (w + 1 < s.length && clsAt(w + 1) === 0) w += 1;
+      if (w + 1 >= s.length) break;
+      w += 1;
+      const wcls = clsAt(w);
+      while (w + 1 < s.length && clsAt(w + 1) === wcls) w += 1;
+      end = w;
+    }
+    return this.makeRegion(line, start, line, end);
+  }
+
+  /** Does a sentence end at (line, col)? (|sentence|) */
+  private isSentenceEnd(line: number, col: number): boolean {
+    const s = this.lines[line] ?? '';
+    const ch = s.charAt(col);
+    if (ch !== '.' && ch !== '!' && ch !== '?') return false;
+    let k = col + 1;
+    while (k < s.length && ')]}\'"`'.indexOf(s.charAt(k)) >= 0) k += 1;
+    if (k >= s.length) return true;
+    return s.charAt(k) === ' ' || s.charAt(k) === '\t';
+  }
+
+  /** Position of the first sentence end at or after (line, col), or null. */
+  private scanSentenceEnd(line: number, col: number): { line: number; col: number } | null {
+    let l = line;
+    let c = col;
+    let guard = 0;
+    let pad = false;
+    while (l <= this.lastLine()) {
+      if (++guard > 100000) return null;
+      const s = this.lines[l] ?? '';
+      if (s.length === 0) {
+        // A blank line is a boundary in its own right.
+        if (!pad) return { line: l, col: 0 };
+        return { line: Math.max(0, l - 1), col: Math.max(0, this.lineLen(Math.max(0, l - 1)) - 1) };
+      }
+      while (c < s.length) {
+        if (this.isSentenceEnd(l, c)) return { line: l, col: c };
+        c += 1;
+      }
+      pad = true;
+      l += 1;
+      c = 0;
+    }
+    return { line: this.lastLine(), col: Math.max(0, this.lineLen(this.lastLine()) - 1) };
+  }
+
+  /** `is` / `as` (|is| |as|). */
+  private sentenceObject(inner: boolean, count: number): MotionResult | null {
+    const n = Math.max(1, count);
+    let startL = this.cursor.line;
+    let startC = this.cursor.col;
+
+    // ---- back to the start of the sentence -----------------------------
+    let l = startL;
+    let c = startC;
+    let guard = 0;
+    while (true) {
+      if (++guard > 100000) break;
+      const p = this.prevPos(l, c);
+      if (!p) { l = 0; c = 0; break; }
+      if (this.lineLen(p.line) === 0) { l = p.line; c = 0; break; }
+      if (this.isSentenceEnd(p.line, p.col)) {
+        let nl = p.line;
+        let nc = p.col + 1;
+        const s = this.lines[nl] ?? '';
+        while (nc < s.length && (s.charAt(nc) === ' ' || s.charAt(nc) === '\t')) nc += 1;
+        if (nc >= s.length && nl < this.lastLine()) {
+          nl += 1;
+          nc = 0;
+          const t = this.lines[nl] ?? '';
+          while (nc < t.length && (t.charAt(nc) === ' ' || t.charAt(nc) === '\t')) nc += 1;
+        }
+        l = nl;
+        c = nc;
+        break;
+      }
+      l = p.line;
+      c = p.col;
+    }
+    startL = l;
+    startC = Math.min(c, Math.max(0, this.lineLen(l) - 1));
+
+    // ---- forward to the end of the [count]th sentence ------------------
+    let endL = startL;
+    let endC = startC;
+    for (let k = 0; k < n; k++) {
+      const found = this.scanSentenceEnd(endL, endC);
+      if (!found) break;
+      endL = found.line;
+      endC = found.col;
+      if (k + 1 < n) {
+        const p = this.nextPos(endL, endC);
+        if (!p) break;
+        endL = p.line;
+        endC = p.col;
+      }
+    }
+
+    if (inner) return this.makeRegion(startL, startC, endL, endC);
+
+    // `as` takes the trailing white space as well.
+    let e = this.nextPos(endL, endC);
+    while (e && e.line === endL
+      && (this.charAtPos(e.line, e.col) === ' ' || this.charAtPos(e.line, e.col) === '\t')) {
+      endC = e.col;
+      e = this.nextPos(endL, endC);
+    }
+    return this.makeRegion(startL, startC, endL, endC);
+  }
+
+  /** `ip` / `ap` (|ip| |ap|), always linewise. */
+  private paragraphObject(inner: boolean, count: number): MotionResult | null {
+    const n = Math.max(1, count);
+    const blank = (l: number): boolean => /^[ \t]*$/.test(this.lines[l] ?? '');
+    const at = this.cursor.line;
+
+    // On a blank line the inner form is the blank run itself.
+    if (blank(at)) {
+      if (!inner) return null;
+      let a = at;
+      let b = at;
+      while (a > 0 && blank(a - 1)) a -= 1;
+      while (b < this.lastLine() && blank(b + 1)) b += 1;
+      return this.makeLineRegion(a, b);
+    }
+
+    let a = at;
+    while (a > 0 && !blank(a - 1)) a -= 1;
+    let b = at;
+    while (b < this.lastLine() && !blank(b + 1)) b += 1;
+
+    // [count] paragraphs: keep going while another one follows.
+    for (let k = 1; k < n; k++) {
+      let j = b + 1;
+      while (j <= this.lastLine() && blank(j)) j += 1;
+      if (j > this.lastLine()) break;
+      let e = j;
+      while (e < this.lastLine() && !blank(e + 1)) e += 1;
+      b = e;
+    }
+
+    if (inner) return this.makeLineRegion(a, b);
+
+    // `ap` also takes the blank lines that follow the paragraph.
+    let e = b + 1;
+    if (e <= this.lastLine() && blank(e)) {
+      while (e < this.lastLine() && blank(e + 1)) e += 1;
+      b = e;
+    }
+    return this.makeLineRegion(a, b);
+  }
+
+  /** `il` / `al` (|il| |al|). */
+  private lineObject(inner: boolean): MotionResult | null {
+    const line = this.cursor.line;
+    if (!inner) return this.makeLineRegion(0, this.lastLine());
+    const s = this.lines[line] ?? '';
+    if (/^[ \t]*$/.test(s)) return null;
+    let start = 0;
+    while (start < s.length && (s.charAt(start) === ' ' || s.charAt(start) === '\t')) start += 1;
+    let end = s.length - 1;
+    while (end > start && (s.charAt(end) === ' ' || s.charAt(end) === '\t')) end -= 1;
+    return this.makeRegion(line, start, line, end);
+  }
+
+  /**
+   * Matching bracket for the one at (line, col), or null.
+   *
+   * `open` is the character that opens in the scan direction, so a BACKWARD
+   * scan from a closing bracket passes the pair the other way round. A
+   * backslash-escaped bracket is ignored, the way |cpo-M| describes.
+   */
+  private matchBracketIndex(
+    line: number, col: number, open: string, close: string, forward: boolean
+  ): { line: number; col: number } | null {
+    let depth = 0;
+    let l = line;
+    let c = col;
+    let guard = 0;
+    while (true) {
+      if (++guard > 200000) return null;
+      const ch = this.charAtPos(l, c);
+      const escaped = c > 0 && (this.lines[l] ?? '').charAt(c - 1) === '\\';
+      if (ch !== '' && !escaped) {
+        if (ch === open) {
+          depth += 1;
+        } else if (ch === close) {
+          depth -= 1;
+          if (depth === 0 && (l !== line || c !== col)) return { line: l, col: c };
+        }
+      }
+      const p = forward ? this.nextPos(l, c) : this.prevPos(l, c);
+      if (!p) return null;
+      l = p.line;
+      c = p.col;
+    }
+  }
+
+  /**
+   * `i(` / `a(` and the other block objects (|v_i(| |v_a(| |v_iB| |v_ib| ...).
+   *
+   * The region is found the way Vim finds it: backwards to the [count]'th
+   * unmatched opener, then forwards to its match. This is the object that `di(`
+   * needs; the plain `%` motion (matchBracket) only works when the cursor is
+   * already sitting on a bracket, which is why it cannot answer this question.
+   */
+  private blockObject(
+    inner: boolean, openCh: string, closeCh: string, count: number
+  ): MotionResult | null {
+    const n = Math.max(1, count);
+    let l = this.cursor.line;
+    let c = this.cursor.col;
+    let depth = 0;
+    let found = 0;
+    let openPos: { line: number; col: number } | null = null;
+    let guard = 0;
+    while (true) {
+      if (++guard > 200000) return null;
+      const ch = this.charAtPos(l, c);
+      const escaped = c > 0 && (this.lines[l] ?? '').charAt(c - 1) === '\\';
+      if (ch !== '' && !escaped) {
+        if (ch === closeCh) {
+          depth += 1;
+        } else if (ch === openCh) {
+          if (depth === 0) {
+            found += 1;
+            if (found === n) { openPos = { line: l, col: c }; break; }
+          } else {
+            depth -= 1;
+          }
+        }
+      }
+      const p = this.prevPos(l, c);
+      if (!p) break;
+      l = p.line;
+      c = p.col;
+    }
+    if (!openPos) return null;
+
+    const closePos = this.matchBracketIndex(openPos.line, openPos.col, openCh, closeCh, true);
+    if (!closePos) return null;
+
+    if (!inner) {
+      return this.makeRegion(openPos.line, openPos.col, closePos.line, closePos.col);
+    }
+
+    // Inner form: the brackets themselves are excluded. An empty block ("()")
+    // has no inner text, which Vim treats as an error.
+    const first = this.nextPos(openPos.line, openPos.col);
+    if (!first) return null;
+    if (first.line === closePos.line && first.col >= closePos.col) return null;
+    const last = this.prevPos(closePos.line, closePos.col);
+    if (!last) return null;
+    return this.makeRegion(first.line, first.col, last.line, last.col);
+  }
+
+  /** `i"` / `a"` and the other quoted strings (|v_iquote| |v_aquote|). */
+  private quoteObject(inner: boolean, quote: string): MotionResult | null {
+    const line = this.cursor.line;
+    const s = this.lines[line] ?? '';
+    const escapedAt = (i: number): boolean => {
+      let backslashes = 0;
+      let k = i - 1;
+      while (k >= 0 && s.charAt(k) === '\\') { backslashes += 1; k -= 1; }
+      return backslashes % 2 === 1;
+    };
+
+    let open = -1;
+    let close = -1;
+    let k = 0;
+    while (k < s.length) {
+      if (s.charAt(k) !== quote || escapedAt(k)) { k += 1; continue; }
+      let m = k + 1;
+      while (m < s.length && (s.charAt(m) !== quote || escapedAt(m))) m += 1;
+      if (m >= s.length) break;
+      if (this.cursor.col >= k && this.cursor.col <= m) { open = k; close = m; break; }
+      k = m + 1;
+    }
+    if (open < 0) return null;
+    if (!inner) return this.makeRegion(line, open, line, close);
+    if (close - open <= 1) return null;
+    return this.makeRegion(line, open + 1, line, close - 1);
+  }
+
+  /** `it` / `at` (|v_it| |v_at|), the HTML/XML tag block. */
+  private tagObject(inner: boolean, count: number): MotionResult | null {
+    const n = Math.max(1, count);
+    const text = this.lines.join('\n');
+    const offsetOf = (line: number, col: number): number => {
+      let off = 0;
+      for (let i = 0; i < line; i++) off += (this.lines[i] ?? '').length + 1;
+      return off + col;
+    };
+    const posOf = (off: number): { line: number; col: number } => {
+      let rest = off;
+      for (let i = 0; i < this.lines.length; i++) {
+        const len = (this.lines[i] ?? '').length;
+        if (rest <= len) return { line: i, col: rest };
+        rest -= len + 1;
+      }
+      return { line: this.lastLine(), col: Math.max(0, this.lineLen(this.lastLine()) - 1) };
+    };
+
+    const at = offsetOf(this.cursor.line, this.cursor.col);
+    const openRe = /<([A-Za-z][A-Za-z0-9_.:-]*)(?:\s[^<>]*)?>/g;
+    const opens: { index: number; name: string }[] = [];
+    let m: RegExpExecArray | null;
+    while ((m = openRe.exec(text)) !== null) {
+      if (m[0].endsWith('/>')) continue;
+      opens.push({ index: m.index, name: m[1].toLowerCase() });
+    }
+
+    let chosen: { index: number; name: string } | null = null;
+    let seen = 0;
+    for (let i = opens.length - 1; i >= 0; i--) {
+      if (opens[i].index > at) continue;
+      seen += 1;
+      if (seen === n) { chosen = opens[i]; break; }
+    }
+    if (!chosen) return null;
+
+    const nameEsc = chosen.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const tagRe = new RegExp('<(\\/?)' + nameEsc + '\\b[^<>]*?(\\/?)>', 'gi');
+    tagRe.lastIndex = chosen.index;
+    let depth = 0;
+    let closeIndex = -1;
+    let tm: RegExpExecArray | null;
+    while ((tm = tagRe.exec(text)) !== null) {
+      if (tm[2] === '/') continue;
+      if (tm[1] !== '/') {
+        depth += 1;
+      } else {
+        depth -= 1;
+        if (depth === 0) { closeIndex = tm.index; break; }
+      }
+    }
+    if (closeIndex < 0) return null;
+
+    const openEnd = chosen.index + text.slice(chosen.index).indexOf('>');
+    const closeEnd = closeIndex + text.slice(closeIndex).indexOf('>');
+    if (openEnd < 0 || closeEnd < 0) return null;
+
+    if (!inner) {
+      const a = posOf(chosen.index);
+      const b = posOf(closeEnd);
+      return this.makeRegion(a.line, a.col, b.line, b.col);
+    }
+    if (closeEnd - 1 < openEnd + 1) return null;
+    const a = posOf(openEnd + 1);
+    const b = posOf(closeEnd - 1);
+    return this.makeRegion(a.line, a.col, b.line, b.col);
+  }
+
+  // ======================================================================
   // Motion dispatch
   // ======================================================================
 
@@ -1815,6 +2352,8 @@ export class VimView {
     this.pendingOperator = null;
     this.pendingPrefix = null;
     this.pendingCharSearch = null;
+    this.pendingMark = null;
+    this.pendingTextObject = null;
     this.awaitingRegister = false;
     this.pendingRegister = null;
     this.forceKind = null;
@@ -1893,7 +2432,14 @@ export class VimView {
 
   private applyOperator(op: string, motion: MotionResult): void {
     this.pushUndo();
-    const startPos: Cursor = { ...this.cursor };
+    // A text object reports where its region STARTS, because it rarely starts
+    // at the cursor: `diw` with the cursor in the middle of a word begins at
+    // the beginning of that word, and `di(` begins just inside a parenthesis
+    // that may be lines above. An ordinary motion leaves these undefined, so
+    // the region still starts where the cursor was when the operator was typed.
+    const startPos: Cursor = motion.startLine !== undefined
+      ? { line: motion.startLine, col: motion.startCol ?? 0 }
+      : { ...this.cursor };
     const endPos: Cursor = { line: motion.line, col: motion.col };
     const forward = endPos.line > startPos.line
       || (endPos.line === startPos.line && endPos.col >= startPos.col);
@@ -2373,10 +2919,113 @@ export class VimView {
       return;
     }
 
+    // A mark prefix (`m`, '`' or "'") consumes the next key as the register
+    // letter, so the letter never reaches handleNormalCommand(): that is what
+    // keeps `ma` from running the `a` append command. ESC (or any non-letter)
+    // abandons the prefix, exactly as Vim does.
+    if (this.pendingMark) {
+      const kind = this.pendingMark;
+      this.pendingMark = null;
+      if (ch === '\x1b' || !/^[A-Za-z]$/.test(ch)) { this.cancelPending(); return; }
+
+      if (kind === 'set') {
+        this.marks.set(ch, this.cursor.line);
+        this.markCols.set(ch, this.cursor.col);
+        this.lastMessage = 'Mark ' + ch + ' set';
+        this.changed();
+        this.finalizeCommand();
+        return;
+      }
+
+      const motion = this.markMotion(ch, kind);
+      if (!motion) {
+        this.lastMessage = 'E20: Mark not set';
+        this.cancelPending();
+        return;
+      }
+
+      // Remember where the jump started so a later mark can come back here.
+      this.previousJumpLine = this.cursor.line;
+
+      // An operator waiting for a motion (y'a, d`a, c'a) consumes the mark
+      // exactly as it would consume w or G: this is what keeps the operator
+      // from being cancelled and the letter from running as a command.
+      if (this.pendingOperator) { this.afterMotion(motion); return; }
+
+      this.cursor = { line: motion.line, col: motion.col };
+      this.changed();
+      return;
+    }
+
+    // A pending TEXT OBJECT owns the next key: `i` or `a` armed it in
+    // handleOperatorPendingKey() and the key that follows names the object
+    // (`di(`, `ciw`, `ya{`).
+    //
+    // This must come BEFORE the pendingOperator check, because the operator is
+    // still armed - that ordering is the whole `di(` fix. Sending the object key
+    // into handleOperatorPendingKey() instead is the bug that was reported: it
+    // fell through to executeMotion(), which has no case for 'i' or 'a', so the
+    // operator was cancelled and the '(' then ran as a standalone sentence
+    // motion (the cursor jumped backwards and nothing was deleted).
+    if (this.pendingTextObject) {
+      const inner = this.pendingTextObject === 'i';
+
+      // A digit between `i`/`a` and the object key counts the object itself, so
+      // `d2i(` and `2di(` both mean "the enclosing block, twice" (|iw| shows the
+      // count in the middle of the object).
+      if (ch >= '0' && ch <= '9') {
+        this.count = this.count * 10 + (ch.charCodeAt(0) - 48);
+        return;
+      }
+
+      this.pendingTextObject = null;
+      if (ch === '\x1b') { this.cancelPending(); return; }
+
+      // The operator's count and the object's count MULTIPLY, exactly as `2d3w`
+      // deletes six words (|motion-count-multiplied|).
+      const total = Math.max(1, this.opCount) * Math.max(1, this.count);
+      const res = this.textObjectMotion(inner, ch, total);
+      if (res) this.afterMotion(res);
+      else this.cancelPending();
+      return;
+    }
+
     if (this.pendingPrefix === 'g') { this.handleGPrefix(ch); return; }
     if (this.pendingOperator) { this.handleOperatorPendingKey(ch); return; }
 
     this.handleNormalCommand(ch);
+  }
+
+  /**
+   * Express a MARK as a motion so an operator can consume it: y'a, d`a, c'a
+   * and friends. Returns null when the mark was never set, which is what lets
+   * the caller report E20 instead of silently cancelling the operator and
+   * letting the mark letter run as a command (the old `y'a` -> insert bug).
+   *
+   * The quote form ('a) is LINEWISE in Vim; the backtick form (`a) is a
+   * character-wise motion to the exact position, exclusive so `d`a` deletes up
+   * to but not including the marked character.
+   */
+  private markMotion(letter: string, kind: 'jump' | 'jump-line'): MotionResult | null {
+    const stored = this.marks.get(letter);
+    if (stored == null) return null;
+    const line = Math.max(0, Math.min(stored, this.lastLine()));
+
+    if (kind === 'jump-line') {
+      return {
+        line,
+        col: this.firstNonBlank(line),
+        kind: 'linewise',
+        inclusive: true,
+        jumped: true,
+      };
+    }
+
+    // Backtick: the exact column, clamped to the line (a line may have been
+    // shortened since the mark was set).
+    const want = this.markCols.get(letter) ?? 0;
+    const col = Math.max(0, Math.min(want, Math.max(0, this.lineLen(line) - 1)));
+    return { line, col, kind: 'charwise', inclusive: false, jumped: true };
   }
 
   private handleOperatorPendingKey(ch: string): void {
@@ -2410,6 +3059,27 @@ export class VimView {
     if (ch === 'g') { this.pendingPrefix = 'g'; return; }
     if (ch === 'v') { this.forceKind = 'charwise'; return; }
     if (ch === 'V') { this.forceKind = 'linewise'; return; }
+    // Marks as MOTIONS. The operator stays armed and the mark letter is
+    // consumed by the pendingMark branch of handleNormalKey, which turns the
+    // mark into a MotionResult. Without this the operator was cancelled here
+    // and the letter then ran as its own command, which is exactly why the
+    // operator plus quote plus a sequence ended up in insert mode.
+    if (ch === '\u0060') { this.pendingMark = 'jump'; return; }
+    if (ch === "'") { this.pendingMark = 'jump-line'; return; }
+    // A bare m is not an operator motion: Vim cancels the operator instead.
+    if (ch === 'm') { this.cancelPending(); return; }
+
+    // `i` and `a` introduce a TEXT OBJECT (|text-objects|), so `di(` deletes the
+    // inner '(' ')' block and `ciw` changes the word under the cursor. The
+    // operator stays armed and the object key is consumed by the pendingTextObject
+    // branch of handleNormalKey(), which turns it into a region.
+    //
+    // This branch is what `di(` was missing: before it, `i` reached neither the
+    // motion switch (no 'i' case) nor any other test, so executeMotion() returned
+    // null, cancelPending() dropped the 'd', and the '(' then ran as a sentence
+    // motion of its own - "delete inner block" silently moved the cursor.
+    if (ch === 'i' || ch === 'a') { this.pendingTextObject = ch; return; }
+
     if (ch === 'f' || ch === 'F' || ch === 't' || ch === 'T') { this.pendingCharSearch = ch; return; }
 
     let res = this.executeMotion(ch, this.count);
@@ -2483,6 +3153,14 @@ export class VimView {
       case 'r':
         this.awaitingReplace = this.takeCount();
         return;
+
+      // Marks. These arm a one-shot prefix that swallows the NEXT key as the
+      // mark letter (see the pendingMark branch in handleNormalKey). Without
+      // them a bare `m` fell through to the default case and was discarded,
+      // so the following `a` ran the append command and entered insert mode.
+      case 'm': this.pendingMark = 'set'; return;
+      case '\u0060': this.pendingMark = 'jump'; return;
+      case "'": this.pendingMark = 'jump-line'; return;
 
       case 'i': this.startInsert('i', this.takeCount()); return;
       case 'I': this.startInsert('I', this.takeCount()); return;
@@ -3170,11 +3848,81 @@ export class VimView {
       if (res) { this.clampCursor(res.line, res.col); this.changed(); }
       return;
     }
+
+    // A mark prefix in visual mode: the letter extends the selection to the
+    // mark (`v'a`, `` v`a ``) or records one, exactly as in normal mode. The
+    // letter is consumed here so it can never run as a visual command.
+    if (this.pendingMark) {
+      const kind = this.pendingMark;
+      this.pendingMark = null;
+      if (ch === '\x1b' || !/^[A-Za-z]$/.test(ch)) { this.cancelPending(); return; }
+
+      if (kind === 'set') {
+        this.marks.set(ch, this.cursor.line);
+        this.markCols.set(ch, this.cursor.col);
+        this.lastMessage = 'Mark ' + ch + ' set';
+        this.changed();
+        this.finalizeCommand();
+        return;
+      }
+
+      const motion = this.markMotion(ch, kind);
+      if (!motion) {
+        this.lastMessage = 'E20: Mark not set';
+        this.cancelPending();
+        return;
+      }
+      this.clampCursor(motion.line, motion.col);
+      this.changed();
+      return;
+    }
+
     if (this.visualAwaitingReplace) {
       this.visualAwaitingReplace = false;
       this.applyVisualReplace(ch);
       return;
     }
+    // A pending TEXT OBJECT owns the next key, exactly as in Normal mode: `i`
+    // or `a` armed it in the switch below and the key that follows names the
+    // object (`vi(`, `vaw`, `vi{`, `vit`). The resolved object replaces the
+    // selection instead of being swallowed by the default arm, which is what
+    // used to happen: `vi(` leaked the '(' into moveSentenceBackward() and
+    // stretched the selection a sentence backwards, so `vi(d` deleted the wrong
+    // text rather than the contents of the parentheses.
+    if (this.pendingTextObject) {
+      const inner = this.pendingTextObject === 'i';
+
+      // A digit between `i`/`a` and the object key counts the object.
+      if (ch >= '0' && ch <= '9') {
+        this.count = this.count * 10 + (ch.charCodeAt(0) - 48);
+        return;
+      }
+
+      this.pendingTextObject = null;
+      if (ch === '\x1b') { this.cancelPending(); return; }
+
+      const res = this.textObjectMotion(inner, ch, Math.max(1, this.count));
+      this.count = 0;
+      if (!res) { this.changed(); return; }
+
+      const startLine = res.startLine ?? this.cursor.line;
+      const startCol = res.startCol ?? this.cursor.col;
+
+      // An object makes the selection CHARWISE even from Visual-line mode
+      // (|v_iw|), and when the selection has not been moved yet the object in
+      // its entirety becomes the selection.
+      const untouched = this.visualStart !== null
+        && this.visualStart.line === this.cursor.line
+        && this.visualStart.col === this.cursor.col;
+      if (untouched) {
+        this.mode = 'visual';
+        this.visualStart = { line: startLine, col: startCol };
+      }
+      this.clampCursor(res.line, res.col);
+      this.changed();
+      return;
+    }
+
     if (this.pendingPrefix === 'g') {
       this.pendingPrefix = null;
       this.handleVisualGPrefix(ch);
@@ -3209,6 +3957,12 @@ export class VimView {
         this.count = 0;
         this.changed();
         return;
+      // `i` and `a` introduce a text object here too (|v_i| |v_a|), so `vi(`
+      // selects the contents of the parentheses and `vaw` a whole word. The
+      // object key that follows is consumed by the pendingTextObject branch
+      // above, never by the default arm.
+      case 'i': this.pendingTextObject = 'i'; this.count = 0; return;
+      case 'a': this.pendingTextObject = 'a'; this.count = 0; return;
       case 'o': {
         if (this.visualStart) {
           const t: Cursor = { ...this.cursor };
@@ -3219,6 +3973,13 @@ export class VimView {
         this.changed();
         return;
       }
+      // Marks work in visual mode too: the prefix swallows the next letter
+      // (see the pendingMark branch above), so `v'a` extends the selection to
+      // the mark and `ma` records one without leaving visual mode.
+      case 'm': this.pendingMark = 'set'; return;
+      case '\u0060': this.pendingMark = 'jump'; return;
+      case "'": this.pendingMark = 'jump-line'; return;
+
       case 'd': case 'x': case 'X': case 'D':
         this.applyVisualOperator('d');
         return;
@@ -3313,6 +4074,8 @@ export class VimView {
     this.pendingOperator = null;
     this.pendingPrefix = null;
     this.pendingCharSearch = null;
+    this.pendingMark = null;
+    this.pendingTextObject = null;
     this.awaitingRegister = false;
     this.pendingRegister = null;
     this.forceKind = null;

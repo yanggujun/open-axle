@@ -49,9 +49,8 @@ When the skill is triggered, the LLM must:
 
 ## Required JSON Output Schema
 
-The LLM's response MUST be a pure JSON string with no code blocks (no leading ```` ``` ````).
+The LLM's response MUST be a pure JSON string with no code fence.
 
-``` JSON
 {
   "action": "grep_file",
   "thinking": "<ai-thinking-trace>",
@@ -70,7 +69,6 @@ The LLM's response MUST be a pure JSON string with no code blocks (no leading ``
     { "name": "showLines",     "value": "true" },
   ]
 }
-```
 
 ### Field Rules
 
@@ -199,7 +197,6 @@ User Prompt
 **User:** "Just list the files that contain the word `password`, don't show lines."
 
 **LLM emits:**(no code fence)
-```JSON
 {
   "action": "grep_file",
   "thinking": "User only wants file paths, not the matched lines.",
@@ -216,7 +213,6 @@ User Prompt
     { "name": "description", "value": "List files containing 'password'" }
   ]
 }
-```
 
 ## Safety Guidelines
 

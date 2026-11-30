@@ -22,7 +22,7 @@ export interface AxleBroadcast {
    * broadcast. The renderer stamps it onto the message bubble as
    * `data-message-id`, so a rendered message can be traced back to the turn
    * that generated it. Empty for non-conversational messages (e.g. the
-   * 'running' / 'idle' stop-state signals).
+   * 'running' / 'idle' state signals).
    */
   id?: string;
   message: string;
@@ -59,6 +59,66 @@ export interface RemoteServer {
   port?: string;
   userName?: string;
   authType?: string;
+}
+
+/**
+ * Raw protocol message kept with a stored turn.
+ *
+ * Mirrors the conduit Protocol, narrowed to the fields the 'Sessions' tab can
+ * render; every field is optional because only what the turn actually recorded
+ * is carried. Declared here (not imported) so the renderer bundle stays free of
+ * the main-process modules.
+ */
+export interface StoredProtocol {
+  id?: string;
+  format?: string;
+  content?: string;
+  message?: string;
+  signal?: string;
+  misc?: Record<string, string>;
+}
+
+/** Request half of a stored turn (mirrors TurnRequest in src/core/session.ts). */
+export interface StoredTurnRequest {
+  content: string;
+  from?: string;
+}
+
+/** Binary sidecar of a stored response (image/file result). */
+export interface StoredBinaryResponse {
+  type: string;
+  content: string;
+}
+
+/** Response half of a stored turn (mirrors TurnResponse in src/core/session.ts). */
+export interface StoredTurnResponse {
+  respId: string | null;
+  content: string;
+  binary: StoredBinaryResponse | null;
+}
+
+/** One request/response exchange of a stored conversation. */
+export interface StoredTurn {
+  msgId: string;
+  request: StoredTurnRequest;
+  response: StoredTurnResponse;
+  messages: StoredProtocol[];
+}
+
+/** A stored conversation groups the turns that share one user message id. */
+export interface StoredConversation {
+  cvsId: string;
+  turns: StoredTurn[];
+}
+
+/**
+ * A stored session as returned by readSession: the session JSON scheme written
+ * by AxleSession.flush, mirrored from Session in src/core/session.ts.
+ */
+export interface StoredSession {
+  sessionId: string;
+  timestamp: string;
+  conversations: StoredConversation[];
 }
 
 /**
@@ -172,6 +232,58 @@ const axleApi = {
 
   /** Clear the conversation history. */
   clear: (modelName: string): Promise<void> => ipcRenderer.invoke('axle:clear', modelName),
+
+  /**
+   * List the stored session summaries (newest first) of a model.
+   *
+   * `currentFile` selects which store of the model's chain to read: omitted
+   * reads the live store, the live store's name reads its newest archive, and
+   * an archive's name reads the next older archive. Each summary reports the
+   * file it came from (`fromFile`) and whether older stores remain (`hasMore`).
+   */
+  getAllSessions: (
+    modelName?: string,
+    currentFile?: string
+  ): Promise<
+    { sessionId: string; timestamp: string; description: string; fromFile: string; hasMore: boolean }[]
+  > => ipcRenderer.invoke('axle:getAllSessions', modelName, currentFile),
+
+  /**
+   * Read ONE stored session of a model by its id, for the 'Sessions' tab.
+   *
+   * The read is pure: the main process locates the record, decodes its payload
+   * and returns the session object, without switching the live session or
+   * writing to the store. `fromFile` names the store a listing reported
+   * (`SessionSummary.fromFile`), so a session listed from an archive stays
+   * readable; omitted reads the live store.
+   *
+   * Resolves { ok: true, session } or { ok: false, error } - a missing record
+   * and a broken payload both surface as a message instead of a rejection.
+   */
+  readSession: (
+    modelName: string | undefined,
+    sessionId: string,
+    fromFile?: string
+  ): Promise<{ ok: boolean; session?: StoredSession; error?: string }> =>
+    ipcRenderer.invoke('axle:readSession', modelName, sessionId, fromFile),
+
+  /**
+   * Switch a model's agent to ONE stored session, for the 'Sessions' tab.
+   *
+   * Unlike {@link readSession} this DOES change the live conversation: the main
+   * process flushes the current session, replaces it with the stored one under
+   * a new id, and replays the stored turns - their requests and responses only,
+   * not their protocol messages - into the model's history, so the next message
+   * continues that conversation.
+   *
+   * Resolves { ok: true } or { ok: false, error }; a missing record surfaces as
+   * a message instead of a rejection.
+   */
+  loadSession: (
+    modelName: string | undefined,
+    sessionId: string
+  ): Promise<{ ok: boolean; error?: string }> =>
+    ipcRenderer.invoke('axle:loadSession', modelName, sessionId),
 
   /** Change the working directory used by the agent. */
   cd: (dir: string, modelName: string): Promise<boolean> => ipcRenderer.invoke('axle:cd', dir, modelName),
@@ -492,6 +604,26 @@ const axleApi = {
     modelName?: string
   ): Promise<{ ok: boolean; error?: string }> =>
     ipcRenderer.invoke('axle:deleteEntry', targetPath, modelName),
+
+  /**
+   * MOVE a file or a folder INTO a destination DIRECTORY, for the 'Files' tab's
+   * drag-and-drop. The entry keeps its OWN name, so a drop onto a folder never
+   * renames anything; dropping an entry back where it came from is a successful
+   * no-op.
+   *
+   * Both paths must live in the same world (local -> local, or remote -> remote
+   * on the same server); LOCAL moves use fs.rename and ssh:// moves rename over
+   * the CACHED SFTP session. An existing destination name is refused, never
+   * overwritten, and the resulting path is reported back in `path` (ssh://
+   * prefixed when remote).
+   * Resolves { ok: true, path } or { ok: false, error }.
+   */
+  moveEntry: (
+    srcPath: string,
+    destDirPath: string,
+    modelName?: string
+  ): Promise<{ ok: boolean; error?: string; path?: string }> =>
+    ipcRenderer.invoke('axle:moveEntry', srcPath, destDirPath, modelName),
 };
 
 export type AxleApi = typeof axleApi;

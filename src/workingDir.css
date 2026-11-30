@@ -511,6 +511,31 @@
   font-weight: bold;
 }
 
+/* Drag-and-drop MOVE (src/filesTab.ts). A row being dragged is dimmed so the
+   row under the pointer - the destination - reads as the active one. */
+.files-item.dragging {
+  opacity: 0.45;
+}
+
+/* A valid drop destination: the hovered folder row, or a listing's own empty
+   area meaning 'move it into this directory'. Drawn as a solid accent outline
+   rather than the selection tint above, because selection and destination are
+   different things and must not look alike - the dragged row is often selected. */
+.drop-target {
+  outline: 1px dashed #4fc3f7;
+  outline-offset: -1px;
+  background-color: rgba(79, 195, 247, 0.12);
+  border-radius: 4px;
+}
+
+/* A refused move (cross-world, name clash, folder dropped inside itself). The
+   hint is inserted at the top of the listing and removes itself after a few
+   seconds, so it never outlives the next drag. */
+.files-hint.files-move-error {
+  color: #ff8a80;
+}
+
+
 /* Disclosure caret (folders only). */
 .files-caret {
   flex: 0 0 auto;
@@ -776,6 +801,20 @@
   overflow: hidden;
   background-color: #1e1e1e;
 }
+
+/* NO DIVIDER IN THE PLAIN VIEW - ON PURPOSE.
+
+   The vim pane draws a separator beside its gutter (see .vim-pane-gutter::after
+   in src/vimTextPane.css), but this surface does NOT: asked to keep the line in
+   the vim view only, so Monaco's own gutter is left exactly as shipped.
+
+   A rule used to live here, painting a 1px var(--panel-border) band on
+   .monaco-editor .margin as a background-image. If it is ever wanted back, note
+   that it was PAINTED rather than a border - Monaco computes the margin's width
+   from lineNumbersMinChars + lineDecorationsWidth and derives caret positions
+   from those boxes, so a border would move the text and put the caret out of
+   step with it - and that its offset has to be re-derived from the code side to
+   match whatever the vim rule does at the time. */
 
 .file-editor-footer {
   flex: 0 0 auto;

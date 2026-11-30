@@ -6,6 +6,13 @@ import { Client, ConnectConfig } from 'ssh2';
 import * as fs from 'fs';
 import * as path from 'node:path';
 
+export interface Attachment {
+  /** Image format, e.g. 'jpeg', 'png', 'webp'. */
+  format: string;
+  /** Base63-encoded image content (without the `data:` prefix). */
+  content: string;
+}
+
 // ---------------------------------------------------------------------------
 export class ExecutionResponse {
   // Discriminating tag: allows realm-independent structural identification.
@@ -447,26 +454,21 @@ export function buildTextContentResult(ext: string, text: string): FileReadResul
   const language = CODE_EXTENSION_LANGUAGE_MAP[ext] || '';
 
   let content: string;
-  let format: string;
   if (ext === '.csv' || ext === '.tsv') {
     const delim = ext === '.tsv' ? '\t' : ',';
     content = delimitedToMarkdownTable(text, delim);
-    format = 'markdown';
   } else if (ext === '.svg') {
     content = text;
-    format = 'svg';
   } else if (ext === '.md') {
     content = text;
-    format = '';
   } else {
     content = '```' + language + '\n' + text + '\n```';
-    format = language;
   }
 
   const mimeType = TEXT_EXTENSION_MIME_MAP[ext] || PURE_TEXT_EXTENSION_MIME_MAP[ext] || 'text/plain';
   return {
     content,
-    format,
+    format: 'md',
     mimeType
   };
 }

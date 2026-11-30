@@ -99,7 +99,6 @@ When the skill is triggered, the LLM must:
 
 ## Required JSON Output Schema
 
-```json
 {
   "action": "access_web",
   "thinking": "<ai-thinking-trace>",
@@ -120,7 +119,6 @@ When the skill is triggered, the LLM must:
     { "name": "description", "value": "Establish a CDP session" }
   ]
 }
-```
 
 ### Field Rules
 
@@ -211,7 +209,6 @@ User Prompt
 **User:** "Open https://example.com in a browser and tell me what it says."
 
 **LLM emits:**
-```json
 {
   "action": "access_web",
   "thinking": "First run: nothing is listening yet, so launch the browser, then navigate and read the page.",
@@ -224,13 +221,11 @@ User Prompt
     { "name": "description", "value": "Launch the browser and open example.com" }
   ]
 }
-```
 
 ### Example 2: Attach to an already-running browser
 **User:** "Use the browser that's already open and show me the current page."
 
 **LLM emits:**
-```json
 {
   "action": "access_web",
   "thinking": "A debuggable browser is already running, so attach instead of launching a new one.",
@@ -240,7 +235,6 @@ User Prompt
     { "name": "description", "value": "Attach to the running browser" }
   ]
 }
-```
 
 To pick a specific tab rather than the default one, pass `targetUrl` (first page whose URL contains the value) or `targetId` (from the `targets` operation) instead of any connection setting.
 
@@ -248,7 +242,6 @@ To pick a specific tab rather than the default one, pass `targetUrl` (first page
 **User:** "Which tabs can you control?"
 
 **LLM emits:**
-```json
 {
   "action": "access_web",
   "thinking": "List the browser page targets before attaching.",
@@ -258,13 +251,11 @@ To pick a specific tab rather than the default one, pass `targetUrl` (first page
     { "name": "description", "value": "List controllable pages" }
   ]
 }
-```
 
 ### Example 4: Read the semantic page representation
 **User:** "Summarize the page you just opened."
 
 **LLM emits:**
-```json
 {
   "action": "access_web",
   "thinking": "getPageInfo returns URL, title, the indexed interactive elements and the page text.",
@@ -273,13 +264,11 @@ To pick a specific tab rather than the default one, pass `targetUrl` (first page
     { "name": "description", "value": "Read the semantic page representation" }
   ]
 }
-```
 
 ### Example 5: Click the Nth interactive element, then type into it
 **User:** "Search for 'open axle' using the site's search box."
 
 **LLM emits (two sequential payloads; the first is shown here):**
-```json
 {
   "action": "access_web",
   "thinking": "From getPageInfo the search input is interactive element [3]; click it to focus, then type.",
@@ -292,13 +281,11 @@ To pick a specific tab rather than the default one, pass `targetUrl` (first page
     { "name": "description", "value": "Click the search input" }
   ]
 }
-```
 
 ### Example 6: Type text with special keys
 **User:** "Type my query and press Enter."
 
 **LLM emits:**
-```json
 {
   "action": "access_web",
   "thinking": "The type operation supports the {Enter} special key.",
@@ -308,13 +295,11 @@ To pick a specific tab rather than the default one, pass `targetUrl` (first page
     { "name": "description", "value": "Type the query and submit" }
   ]
 }
-```
 
 ### Example 7: Click by coordinates
 **User:** "Click at 320, 480 on the page."
 
 **LLM emits:**
-```json
 {
   "action": "access_web",
   "thinking": "Coordinate click in CSS pixels.",
@@ -325,13 +310,11 @@ To pick a specific tab rather than the default one, pass `targetUrl` (first page
     { "name": "description", "value": "Click at viewport coordinates" }
   ]
 }
-```
 
 ### Example 8: Extract an element's text
 **User:** "What is the text of the h1 on the page?"
 
 **LLM emits:**
-```json
 {
   "action": "access_web",
   "thinking": "Read textContent of the h1 via CSS selector.",
@@ -341,13 +324,11 @@ To pick a specific tab rather than the default one, pass `targetUrl` (first page
     { "name": "description", "value": "Read the h1 heading text" }
   ]
 }
-```
 
 ### Example 9: Evaluate JavaScript in the page
 **User:** "How many links are on this page?"
 
 **LLM emits:**
-```json
 {
   "action": "access_web",
   "thinking": "Count anchors with document.querySelectorAll in the page context.",
@@ -357,13 +338,11 @@ To pick a specific tab rather than the default one, pass `targetUrl` (first page
     { "name": "description", "value": "Count anchors on the page" }
   ]
 }
-```
 
 ### Example 10: Go back, then close the session
 **User:** "Go back to the previous page and shut the browser down."
 
 **LLM emits (first payload shown):**
-```json
 {
   "action": "access_web",
   "thinking": "history.back() first; then close with killChromeOnClose=true so the launched Chrome exits.",
@@ -375,7 +354,6 @@ To pick a specific tab rather than the default one, pass `targetUrl` (first page
     { "name": "description", "value": "Navigate back in history" }
   ]
 }
-```
 
 ## Session Behaviour
 

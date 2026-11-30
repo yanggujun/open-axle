@@ -50,9 +50,8 @@ When the skill is triggered, the LLM must:
 
 ## Required JSON Output Schema
 
-The LLM's response MUST be a pure JSON string with no code blocks.
+The LLM's response MUST be a pure JSON string with no code fence.
 
-```
 {
   "action": "find_entry",
   "thinking": "<ai-thinking-trace>",
@@ -72,7 +71,6 @@ The LLM's response MUST be a pure JSON string with no code blocks.
     { "name": "showPaths",     "value": "true" }
   ]
 }
-```
 
 ### Field Rules
 
@@ -140,7 +138,6 @@ User Prompt
 **User:** "Find all entries named `config` here."
 
 **LLM emits:**
-```
 {
   "action": "find_entry",
   "thinking": "User wants to find all files and folders named config in the current directory recursively.",
@@ -158,13 +155,11 @@ User Prompt
     { "name": "description", "value": "Find all config-named entries (files and folders)" }
   ]
 }
-```
 
 ### Example 2: Only folders via entryType (regex search)
 **User:** "In `src/`, find folders matching the regex `^test_.*`."
 
 **LLM emits:**
-```
 {
   "action": "find_entry",
   "thinking": "Regex folder-name search in src/ restricted to directories via entryType=folder.",
@@ -182,13 +177,11 @@ User Prompt
     { "name": "description", "value": "Find test folders in src/" }
   ]
 }
-```
 
 ### Example 3: Only files via entryType (case-sensitive exact name, non-recursive)
 **User:** "Find the file exactly named `config.json` in the project root."
 
 **LLM emits:**
-```
 {
   "action": "find_entry",
   "thinking": "Case-sensitive exact filename search for config.json restricted to files via entryType=file, non-recursive.",
@@ -206,13 +199,11 @@ User Prompt
     { "name": "description", "value": "Locate config.json files" }
   ]
 }
-```
 
 ### Example 4: Regex file search with include globs
 **User:** "In `src/`, find files matching the regex `test_.*\.py$`."
 
 **LLM emits:**
-```
 {
   "action": "find_entry",
   "thinking": "Regex filename search in src/ for test files restricted to files via entryType=file.",
@@ -230,7 +221,6 @@ User Prompt
     { "name": "description", "value": "Find test files in src/" }
   ]
 }
-```
 
 ## Safety Guidelines
 

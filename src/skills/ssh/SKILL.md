@@ -49,9 +49,8 @@ When the skill is triggered, the LLM must:
 
 ## Required JSON Output Schema
 
-The LLM's response MUST be a pure JSON string with no code blocks.
+The LLM's response MUST be a pure JSON string with no code fence.
 
-```json
 {
   "action": "ssh",
   "thinking": "<ai-thinking-trace>",
@@ -68,7 +67,6 @@ The LLM's response MUST be a pure JSON string with no code blocks.
     { "name": "description",      "value": "" }
   ]
 }
-```
 
 ### Field Rules
 
@@ -167,7 +165,6 @@ User Prompt
 **User:** "Run `df -h` on the production server to check disk space."
 
 **LLM emits:**
-```json
 {
   "action": "ssh",
   "thinking": "User wants to check disk usage on the production server.",
@@ -181,13 +178,11 @@ User Prompt
     { "name": "description", "value": "Check disk space on production server" }
   ]
 }
-```
 
 ### Example 2: Command with explicit destructive permission
 **User:** "Remove the temp folder on the staging server. It's safe to delete."
 
 **LLM emits:**
-```json
 {
   "action": "ssh",
   "thinking": "User explicitly allows destructive operation, so allowDestructive is true.",
@@ -201,13 +196,11 @@ User Prompt
     { "name": "description", "value": "Remove temp build cache on staging" }
   ]
 }
-```
 
 ### Example 3: Upload a file
 **User:** "Upload the local `deploy.sh` script to the remote server at `/home/admin/deploy.sh`."
 
 **LLM emits:**
-```json
 {
   "action": "ssh",
   "thinking": "User wants to upload a deployment script to the remote server.",
@@ -221,13 +214,11 @@ User Prompt
     { "name": "description", "value": "Upload deploy script to remote server" }
   ]
 }
-```
 
 ### Example 4: Download a file
 **User:** "Download `/var/log/app.log` from the production server to `./logs/app.log`."
 
 **LLM emits:**
-```json
 {
   "action": "ssh",
   "thinking": "User wants to download a log file from the production server.",
@@ -241,13 +232,11 @@ User Prompt
     { "name": "description", "value": "Download application log from production" }
   ]
 }
-```
 
 ### Example 5: Long-running command with custom timeout
 **User:** "Run a system update on the dev server. It might take up to 2 minutes."
 
 **LLM emits:**
-```json
 {
   "action": "ssh",
   "thinking": "User expects a long-running operation, extending timeout to 120s.",
@@ -261,7 +250,6 @@ User Prompt
     { "name": "description", "value": "Run system update on dev server" }
   ]
 }
-```
 
 ## Safety Guidelines
 

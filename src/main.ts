@@ -50,12 +50,21 @@ declare const MAIN_WINDOW_PRELOAD_WEBPACK_ENTRY: string;
 // `packagerConfig.icon`).
 //
 // This helper resolves the PNG that the running app uses for the WINDOW icon
-// and, on macOS, the Dock icon. Two layouts must be covered:
+// and, on macOS, the Dock icon. Three layouts must be covered:
 //   - dev (`npm start`): __dirname is .webpack/main, so the PNG is two levels
 //     up in the project's resources/ folder;
 //   - packaged: extraResource in forge.config.ts copies resources/app-icon.png
-//     next to app.asar, i.e. process.resourcesPath/app-icon.png.
+//     next to app.asar, i.e. process.resourcesPath/app-icon.png;
+//   - npm-installed package (bin/open-axle.js): the package root is also two
+//     levels above .webpack/main, so the dev branch happens to resolve. It is
+//     kept as the fallback, but AXLE_ICON_PATH takes precedence so a
+//     verification run (or a relocated payload) can point at the PNG directly
+//     instead of relying on that depth assumption.
 function getAppIconPath(): string {
+  const envIconPath = process.env.AXLE_ICON_PATH;
+  if (envIconPath && envIconPath.trim() !== '') {
+    return path.resolve(envIconPath.trim());
+  }
   return app.isPackaged
     ? path.join(process.resourcesPath, 'app-icon.png')
     : path.join(__dirname, '..', '..', 'resources', 'app-icon.png');
@@ -550,6 +559,16 @@ function registerIpc(): void {
           }
         }
       } else {
+        // Closing a model tab DROPS its agent, and with it every in-memory
+        // turn that has not reached the store yet. clear() flushes the live
+        // session first (writing its turns out as their own record) and then
+        // resets the model, so closing a tab persists the conversation instead
+        // of discarding it. It must run BEFORE the agent leaves the map, since
+        // afterwards there is nothing left to flush.
+        const closing = agents.get(modelName);
+        if (closing) {
+          closing.clear();
+        }
         agents.delete(modelName);
       }
       return ok;
@@ -1672,6 +1691,103 @@ function registerIpc(): void {
     }
   });
 
+  /** Promise wrapper for the SFTP rename used by axle:moveEntry. */
+  const sftpRename = (sftp: any, from: string, to: string): Promise<void> =>
+    new Promise<void>((resolve, reject) => {
+      sftp.rename(from, to, (err: unknown) => (err ? reject(err) : resolve()));
+    });
+
+  /**
+   * MOVE a file or a folder INTO a destination directory, for drag-and-drop in
+   * the 'Files' tab.
+   *
+   * The destination is a DIRECTORY, not a full path: dropping onto a folder (or
+   * onto the listing itself) moves the entry there under its OWN name, so the
+   * renderer never owns a rename policy and the name cannot be silently changed
+   * by a drop. A move within one directory is a no-op that reports success
+   * rather than an error, because the user's drag simply ended where it started.
+   *
+   * Stays inside one world, exactly like axle:copyFile: local -> local, or
+   * remote -> remote on the SAME server. A cross-world drag is refused instead of
+   * quietly becoming a transfer over a connection the user did not ask for.
+   * Rename (not copy+delete) is what keeps a large file a single metadata
+   * operation on both filesystems.
+   */
+  ipcMain.handle('axle:moveEntry', async (_e, srcPath: string, destDirPath: string, modelName?: string) => {
+    let remoteKey = '';
+    try {
+      if (!srcPath || !destDirPath) {
+        return { ok: false, error: 'No source or destination given' };
+      }
+      const src = parsePath(srcPath);
+      const dest = parsePath(destDirPath);
+
+      if (src.kind !== dest.kind) {
+        return {
+          ok: false,
+          error: 'Moving between a local folder and a remote server is not supported.'
+        };
+      }
+      if (src.kind === 'remote' && src.serverName !== dest.serverName) {
+        return { ok: false, error: 'Moving between two remote servers is not supported.' };
+      }
+
+      // The entry keeps its own name; only its directory changes.
+      const name = src.kind === 'remote'
+        ? path.posix.basename(src.path)
+        : path.basename(src.path);
+      if (!name || name === '.' || name === '..') {
+        return { ok: false, error: 'That entry cannot be moved.' };
+      }
+
+      const sep = src.kind === 'remote' ? '/' : path.sep;
+      const destDir = dest.path.replace(/[\\/]+$/, '');
+      const finalPath = destDir + sep + name;
+
+      // A folder can never be moved inside itself or inside its own subtree.
+      const flat = (p: string) => p.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+      if (flat(finalPath) === flat(src.path)) {
+        // Dropped back where it came from: nothing to do, and nothing to undo.
+        return { ok: true, path: srcPath };
+      }
+      if (flat(finalPath).startsWith(flat(src.path) + '/')) {
+        return { ok: false, error: 'A folder cannot be moved inside itself.' };
+      }
+
+      if (src.kind === 'remote') {
+        const t = resolveEntryTarget(src, modelName);
+        if (t.error || !t.target || !t.key) {
+          return { ok: false, error: t.error || 'Unknown remote server' };
+        }
+        remoteKey = t.key;
+        const sftp = await getRemoteSftp(t.target, t.key);
+
+        if (!(await sftpTryStat(sftp, src.path))) {
+          return { ok: false, error: 'The item to move no longer exists.' };
+        }
+        if (await sftpTryStat(sftp, finalPath)) {
+          return { ok: false, error: 'A file or folder with that name already exists there.' };
+        }
+        await sftpRename(sftp, src.path, finalPath);
+        return { ok: true, path: 'ssh://' + (src.serverName || '') + finalPath };
+      }
+
+      if (!fs.existsSync(src.path)) {
+        return { ok: false, error: 'The item to move no longer exists.' };
+      }
+      if (fs.existsSync(finalPath)) {
+        return { ok: false, error: 'A file or folder with that name already exists there.' };
+      }
+      fs.renameSync(src.path, finalPath);
+      return { ok: true, path: finalPath };
+    } catch (error) {
+      if (remoteKey) dropRemoteSftp(remoteKey);
+      const msg = error instanceof Error ? error.message : String(error);
+      console.error('[axle] Failed to move entry:', msg);
+      return { ok: false, error: msg };
+    }
+  });
+
   /** Delete a file, or a folder together with everything inside it. */
   ipcMain.handle('axle:deleteEntry', async (_e, targetPath: string, modelName?: string) => {
     let remoteKey = '';
@@ -2674,6 +2790,61 @@ function registerIpc(): void {
       return false;
     }
   });
+
+  // List the stored session summaries of a model for the right-dock 'Sessions'
+  // tab. Reading only needs the model name, so no agent is created when none
+  // exists yet: an empty list is returned instead.
+  ipcMain.handle('axle:getAllSessions', (_e, modelName?: string, currentFile?: string) => {
+    const agent = resolveAgent(modelName);
+    return agent ? agent.getAllSessions(currentFile) : [];
+  });
+
+  // Read ONE stored session of a model by its id, for the 'Sessions' tab's
+  // expand button. The read is pure: it neither switches the live session nor
+  // writes to the store. `fromFile` names the store a listing reported, so a
+  // session listed from an archive stays readable. The outcome is wrapped in
+  // { ok, session } / { ok: false, error } so a broken record surfaces as a
+  // message in the row instead of an unhandled rejection in the renderer.
+  ipcMain.handle('axle:readSession', (_e, modelName: string | undefined, sessionId: string, fromFile?: string) => {
+    const agent = resolveAgent(modelName);
+    if (!agent) {
+      return { ok: false, error: 'No agent is available for this model.' };
+    }
+    try {
+      const session = agent.readSession(sessionId, fromFile);
+      if (!session) {
+        return { ok: false, error: 'The session was not found in the store.' };
+      }
+      return { ok: true, session: session };
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      return { ok: false, error: reason };
+    }
+  });
+
+  // Switch a model's agent to ONE stored session and seed the model's history
+  // from it, for the 'Sessions' tab's load button. Unlike the read above this
+  // DOES change the live conversation: the session is flushed first, then
+  // replaced by the stored one under a new id, and its turns are replayed into
+  // the model's history (requests and responses only).
+  ipcMain.handle('axle:loadSession', (_e, modelName: string | undefined, sessionId: string) => {
+    const agent = resolveAgent(modelName);
+    if (!agent) {
+      return { ok: false, error: 'No agent is available for this model.' };
+    }
+    if (typeof sessionId !== 'string' || !sessionId.trim()) {
+      return { ok: false, error: 'No session id was provided.' };
+    }
+    try {
+      if (!agent.loadSession(sessionId.trim())) {
+        return { ok: false, error: 'The session was not found in the store.' };
+      }
+      return { ok: true };
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      return { ok: false, error: reason };
+    }
+  });
 }
 
 /**
@@ -2744,6 +2915,59 @@ app.on('window-all-closed', () => {
 
 // Ensure every directory watcher opened by the 'Files' tab is released when the
 // application quits (also covers macOS, where window-all-closed does not quit).
-app.on('before-quit', () => {
+// Set once every agent session has been flushed to disk. Guards all of the
+// exit paths below (Electron quit, signals, process exit) so the cleanup runs
+// exactly once and can never be re-entered.
+let isCleaningUp = false;
+
+/**
+ * Flush every agent's session to disk before the process terminates.
+ *
+ * AxleAgent.clear() is synchronous: it flushes the agent's session and resets
+ * its conversation history. Each call is isolated in try/catch so one failing
+ * agent can never block the others or the exit itself.
+ */
+function flushAgents(): void {
+	if (isCleaningUp) {
+		return;
+	}
+	isCleaningUp = true;
+	for (const agent of agents.values()) {
+		try {
+			agent.clear();
+		} catch (error) {
+			console.error('[axle] Failed to flush the agent session on exit:', error);
+		}
+	}
+}
+
+// Flush the agent sessions when the process is terminated from a terminal
+// (Ctrl+C / SIGINT, kill / SIGTERM). The signal is re-raised through the
+// conventional exit code so callers still observe a signal-terminated run.
+process.on('SIGINT', () => {
+	flushAgents();
+	process.exit(130);
+});
+
+process.on('SIGTERM', () => {
+	flushAgents();
+	process.exit(143);
+});
+
+// Last-resort fallback for any other termination. 'exit' handlers cannot await
+// anything, but clear() is synchronous so the sessions still reach the disk.
+process.on('exit', () => {
+	flushAgents();
+});
+
+app.on('before-quit', (event) => {
+	// Cancel the first quit, flush the sessions, then quit again: the second
+	// pass sees isCleaningUp set and is allowed to proceed.
+	if (!isCleaningUp) {
+		event.preventDefault();
+		flushAgents();
+		app.quit();
+	}
+
   stopAllDirWatchers();
 });

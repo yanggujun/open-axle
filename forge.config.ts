@@ -33,14 +33,12 @@ const config: ForgeConfig = {
     // at process.resourcesPath/skills in packaged builds. This MUST point at the
     // build output (dist/skills, produced by `npm run build:skills`) rather than
     // the source tree (src/skills): the runtime (discoverExecutors) loads only
-    // .js modules from process.resourcesPath/skills, and build:skills also copies
-    // the @sap/hana-client `prebuilt` natives into dist/skills/prebuilt. Pointing
-    // extraResource at src/skills shipped only .ts/.md sources (no .js, no
-    // prebuilt), so the packaged app had no loadable skills. The folder basename
-    // stays `skills`, so it still lands at resources/skills. Data/resource files
-    // under resources/ are unaffected by the OnlyLoadAppFromAsar /
-    // EnableEmbeddedAsarIntegrityValidation fuses, which only govern loading
-    // application CODE from the asar.
+    // .js modules from process.resourcesPath/skills. Pointing extraResource at
+    // src/skills shipped only .ts/.md sources (no .js), so the packaged app had
+    // no loadable skills. The folder basename stays `skills`, so it still lands
+    // at resources/skills. Data/resource files under resources/ are unaffected
+    // by the OnlyLoadAppFromAsar / EnableEmbeddedAsarIntegrityValidation fuses,
+    // which only govern loading application CODE from the asar.
     // Ship the runtime image assets OUTSIDE app.asar as well: the window and
     // macOS Dock icon are loaded from process.resourcesPath/app-icon.png at
     // runtime. app-icon.png is rendered from resources/app-icon.svg by
@@ -68,31 +66,158 @@ const config: ForgeConfig = {
       return packageJson;
     },
     // Guard: fail packaging loudly if the skills build output is missing.
-    // `npm run build:skills` (esbuild + copyHanaClientNatives) produces
-    // dist/skills/*.js and dist/skills/prebuilt. extraResource ships
-    // dist/skills to resources/skills, and the runtime only loads .js from
-    // there. Without this check a packaging run that skipped the build (or
-    // whose hana-client copy failed) would silently ship a zip with no
-    // loadable skills / no prebuilt natives.
+    // `npm run build:skills` (esbuild over src/skills) produces
+    // dist/skills/*.js. extraResource ships dist/skills to resources/skills,
+    // and the runtime only loads .js from there. Without this check a packaging
+    // run that skipped the build would silently ship a zip with no loadable
+    // skills.
+    //
+    // The SAP HANA natives need the opposite treatment depending on the
+    // bundling mode, so this hook reads dist/skills/build-manifest.json -- the
+    // mode scripts/build.ts recorded -- and asserts the matching payload:
+    //
+    //   bundled (npm run play, npm run make*, npm run build)
+    //     esbuild inlines @sap/hana-client into db-accessor.js, and the driver
+    //     locates its binding with `path.join(modpath, 'prebuilt', pb_subdir)`.
+    //     Evaluated from the inlined bundle, `modpath` derives from the bundle
+    //     __dirname -- dist/skills/db-accessor -- so it looks for
+    //     dist/skills/prebuilt, NOT the copy in node_modules. The natives are
+    //     therefore REQUIRED there; without them every SAP HANA connection
+    //     fails with "No prebuilt node driver found for platform: ...".
+    //     `--hana-target` limits the copy to the host platform or to the
+    //     target passed by the individual make:* script, so an installer
+    //     carries only the natives it can actually run.
+    //
+    //   external (npm run package, used by prepack for the npm tarball)
+    //     the drivers stay external and are required from node_modules, where
+    //     each resolves its own prebuilt/ tree. dist/skills/prebuilt is then
+    //     REQUIRED TO BE ABSENT: @sap/hana-client already ships those natives,
+    //     so a copy here would add ~92 MB of dead weight to the tarball.
+    //
+    // A missing manifest means a build from before these modes existed, which
+    // was always bundled, so the guard falls back to requiring the copy rather
+    // than defaulting to the permissive branch. Completeness across all
+    // platforms for a release is checked separately by scripts/verify-package.js,
+    // which warns when platform folders are missing from a bundled payload.
     prePackage: async () => {
       // eslint-disable-next-line @typescript-eslint/no-var-requires
       const fs = require('fs') as typeof import('fs');
       // eslint-disable-next-line @typescript-eslint/no-var-requires
       const path = require('path') as typeof import('path');
       const skillsDir = path.resolve(__dirname, 'dist', 'skills');
-      const prebuiltDir = path.join(skillsDir, 'prebuilt');
       if (!fs.existsSync(skillsDir) || !fs.statSync(skillsDir).isDirectory()) {
         throw new Error(
           `[forge] Skills build output not found at ${skillsDir}. ` +
             'Run `npm run build:skills` (or use the npm package/make scripts, which run the build) before packaging.'
         );
       }
-      if (!fs.existsSync(prebuiltDir) || !fs.statSync(prebuiltDir).isDirectory()) {
-        throw new Error(
-          `[forge] Skills prebuilt natives not found at ${prebuiltDir}. ` +
-            'The @sap/hana-client prebuilt copy in scripts/build.ts did not produce output; refusing to package a zip missing it.'
+
+      const prebuiltDir = path.join(skillsDir, 'prebuilt');
+
+      // The two bundling modes need OPPOSITE payloads, so the manifest written
+      // by scripts/build.ts is the only source of truth about which one
+      // produced this tree. Without it this guard would reject a correct
+      // external-driver build (npm run package) or silently accept a bundled
+      // build whose natives went missing.
+      let externalDrivers = false;
+      const manifestPath = path.join(skillsDir, 'build-manifest.json');
+      if (fs.existsSync(manifestPath)) {
+        try {
+          const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as {
+            externalDrivers?: boolean;
+          };
+          externalDrivers = manifest.externalDrivers === true;
+        } catch (err) {
+          console.warn(
+            '[forge] could not parse ' +
+              manifestPath +
+              ': ' +
+              (err as Error).message +
+              '; assuming the bundled payload.'
+          );
+        }
+      } else {
+        // No manifest means a build from before the modes existed, which was
+        // always bundled, so fall back to the original requirement rather than
+        // defaulting to the permissive branch.
+        console.warn(
+          '[forge] no ' +
+            manifestPath +
+            '; assuming the bundled payload. Run npm run build:skills so the mode is recorded.'
         );
       }
+
+      if (externalDrivers) {
+        // External mode (npm run package): the drivers are required from
+        // node_modules and each resolves its own prebuilt/ tree, so a copy here
+        // would only put the duplicated natives back into the published payload.
+        if (fs.existsSync(prebuiltDir)) {
+          throw new Error(
+            `[forge] ${prebuiltDir} must not exist in an external-driver build: ` +
+              '@sap/hana-client already ships those natives, so keeping this copy would ' +
+              'duplicate them in the published payload. Re-run npm run package so scripts/build.ts removes it.'
+          );
+        }
+        console.log(
+          '[forge] External-driver build: no SAP HANA natives in the payload; db-accessor resolves them from node_modules.'
+        );
+      } else if (!fs.existsSync(prebuiltDir) || !fs.statSync(prebuiltDir).isDirectory()) {
+        // Bundled mode (npm run play / npm run make*): the driver JavaScript is
+        // inlined into db-accessor.js, so its loader computes
+        // path.join(modpath, 'prebuilt', pb_subdir) from the bundle __dirname
+        // and needs this copy. Shipping without it breaks every HANA connection.
+        throw new Error(
+          `[forge] SAP HANA prebuilt natives not found at ${prebuiltDir}. ` +
+            'scripts/build.ts copyHanaClientNatives() did not produce output, so the ' +
+            'packaged app would fail every HANA connection; refusing to package without it.'
+        );
+      }
+    },
+    // Strip source maps from the app payload. `.webpack/` is produced by the
+    // WebpackPlugin DURING packaging -- after the npm-script `strip:maps` step
+    // has already run -- and webpack emits a .map next to every main/renderer
+    // bundle and monaco worker (around 95 files). Those maps are pure debugging
+    // metadata and must not ship inside app.asar or the installers, so they are
+    // deleted here, on the already-copied build tree. Deleting recursively is
+    // safe regardless of hook ordering: the plugin's own packageAfterCopy only
+    // relocates `.webpack/<arch>` to `.webpack`, it never regenerates maps.
+    // `dist/` maps are handled earlier by scripts/strip-maps.js; this hook is
+    // the safety net that also covers stray maps from any future plugin.
+    packageAfterCopy: async (_forgeConfig, buildPath) => {
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      const fs = require('fs') as typeof import('fs');
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      const path = require('path') as typeof import('path');
+
+      const removed: string[] = [];
+      const stripMapsIn = (dir: string): void => {
+        let entries: import('fs').Dirent[];
+        try {
+          entries = fs.readdirSync(dir, { withFileTypes: true });
+        } catch {
+          // Missing or unreadable folder: nothing to strip.
+          return;
+        }
+        for (const entry of entries) {
+          const full = path.join(dir, entry.name);
+          if (entry.isDirectory()) {
+            stripMapsIn(full);
+            continue;
+          }
+          if (!entry.name.endsWith('.map')) {
+            continue;
+          }
+          try {
+            fs.unlinkSync(full);
+            removed.push(path.relative(buildPath, full).split(path.sep).join('/'));
+          } catch (err) {
+            console.warn('[forge] failed to strip ' + full + ': ' + (err as Error).message);
+          }
+        }
+      };
+
+      stripMapsIn(buildPath);
+      console.log('[forge] stripped ' + removed.length + ' source map(s) from the packaged app.');
     },
   },
   rebuildConfig: {},

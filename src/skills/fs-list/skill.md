@@ -47,9 +47,8 @@ When the skill is triggered, the LLM must:
 
 ## Required JSON Output Schema
 
-The LLM's response MUST be a pure JSON string with no code blocks (no leading ```).
+The LLM's response MUST be a pure JSON string with no code fence.
 
-```json
 {
   "action": "list_fs",
   "thinking": "<ai-thinking-trace>",
@@ -95,7 +94,6 @@ The LLM's response MUST be a pure JSON string with no code blocks (no leading ``
     }
   ]
 }
-```
 
 ### Field Rules
 
@@ -159,7 +157,6 @@ User Prompt
 **User:** "List everything in the current directory."
 
 **LLM emits:**
-```json
 {
   "action": "list_fs",
   "thinking": "User wants a simple flat listing of files and folders in the current directory.",
@@ -175,13 +172,11 @@ User Prompt
     { "name": "description", "value": "List files and folders in ./" }
   ]
 }
-```
 
 ### Example 2: Only folders, recursive, with glob filter
 **User:** "Show me all folders named `src*` under the project recursively."
 
 **LLM emits:**
-```json
 {
   "action": "list_fs",
   "thinking": "User wants only folders matching src* recursively.",
@@ -197,13 +192,11 @@ User Prompt
     { "name": "description", "value": "List src* folders recursively" }
   ]
 }
-```
 
 ### Example 3: Only Python files, recursive, with details
 **User:** "Show me all Python files under `src/` with their sizes."
 
 **LLM emits:**
-```json
 {
   "action": "list_fs",
   "thinking": "User wants only .py files with details under src/.",
@@ -219,7 +212,6 @@ User Prompt
     { "name": "description", "value": "List Python files with details" }
   ]
 }
-```
 
 ## Safety Guidelines
 

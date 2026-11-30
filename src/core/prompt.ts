@@ -420,6 +420,7 @@ export class AxlePrompt {
 
   reloadSkills(): void {
     logger.log('\nReloading skills...');
+    this.selectedSkills = [];
     this._loadSkills();
     logger.log('Skills reloaded successfully.');
   }

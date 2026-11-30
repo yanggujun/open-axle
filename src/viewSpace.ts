@@ -386,6 +386,17 @@ interface ViewTab {
     getContent?: () => string;
     getSavedContent?: () => string;
     markSaved?: (content: string) => void;
+    /**
+     * Put the keyboard back inside this viewer.
+     *
+     * Optional for the same reason getContent and friends are: a markdown
+     * document and an image have nothing to type into, so their handles do not
+     * implement it. Both TEXT surfaces do (VimTextPaneHandle.focus and
+     * FileEditorHandle.focus), which is what lets the view space hand the
+     * keyboard BACK to the buffer after the tab strip or the header took it -
+     * see the Escape listener in ensureDom().
+     */
+    focus?: () => void;
   } | null;
 }
 
@@ -628,6 +639,42 @@ function ensureDom(): boolean {
     }
   }, true);
 
+  // ---- Escape on the CHROME: hand the keyboard back to the buffer ----
+  //
+  // Clicking a tab focuses the tab BUTTON, so the next keydown's target is the
+  // tab and its event bubbles through the strip to document - it never passes
+  // through the editor surface. A vim pane (src/vimTextPane.ts) reacts to keys
+  // on ITS OWN surface and re-asserts the focus there, so it never saw the key
+  // at all: the caret stopped being drawn, the tab kept the focus ring, and
+  // <Esc> could not put the cursor back. That is the reported symptom.
+  //
+  // The fix is to treat Escape on the CHROME as 'give the keyboard back'. The
+  // listener is on the area's root, so it only sees keys pressed while the view
+  // space (not a floating dialog on document.body) is being used, and it stays
+  // out of the way whenever the key already landed inside the active panel -
+  // there the viewer's own handling is authoritative (the vim pane stops the
+  // event itself, and Monaco has its own Escape bindings).
+  //
+  // Not preventDefault()ed for anything else, and not for a tab with no focus
+  // to give: a markdown document and an image viewer have nothing to type into,
+  // so their handles simply do not implement focus().
+  root.addEventListener('keydown', (ev: KeyboardEvent) => {
+    if (ev.key !== 'Escape') return;
+    if (!rootEl || rootEl.classList.contains('hidden')) return;
+    const target = ev.target as Node | null;
+    if (!target || !root.contains(target)) return;
+
+    // Already inside the editor: the viewer owns this key.
+    const active = activeKey ? tabs.find((tab) => tab.key === activeKey) : undefined;
+    if (active && active.panelEl.contains(target)) return;
+    if (!active || !active.handle) return;
+    if (typeof active.handle.focus !== 'function') return;
+
+    ev.preventDefault();
+    ev.stopPropagation();
+    active.handle.focus();
+  });
+
   // VIM VIEW TOGGLE: inserted immediately LEFT of the modal button, so the
   // header reads [tabs ...] [path box] [vim] [modal] [close]. Built here rather
   // than in src/index.html for the same reason the modal glyph is: the icon is
@@ -822,9 +869,36 @@ function createTabShell(entry: ViewSpaceEntry, readOnly: boolean): ViewTab {
     handle: null
   };
 
+  // A PRESS ON A TAB MUST NOT MOVE THE KEYBOARD OFF THE BUFFER.
+  //
+  // Clicking a <button> focuses it, so the tab became the keydown target for
+  // everything typed afterwards. The vim pane (src/vimTextPane.ts) handles keys
+  // on its own SURFACE, so `h`, `j`, `:` and the rest never reached the engine:
+  // the tab showed the focus ring and the caret sat still. Cancelling the
+  // default of the PRESS is what stops that - the button never gains the focus
+  // in the first place, so the editor keeps it and no key is rerouted.
+  //
+  // A press on the close marker is excluded: its own click handler is what
+  // closes the tab, and swallowing the press there would make the X feel dead
+  // on some platforms.
+  tabEl.addEventListener('mousedown', (ev) => {
+    if (ev.target === tabClose) return;
+    ev.preventDefault();
+  });
+
   tabEl.addEventListener('click', (ev) => {
     if (ev.target === tabClose) return;
     activate(key);
+    // Even with the press cancelled above, hand the keyboard to the viewer that
+    // just became visible. This covers the paths where the focus was ALREADY on
+    // the tab strip (a keyboard or programmatic activation) and makes the click
+    // itself the moment the caret comes back: no extra gesture, no Esc needed.
+    // Only this CLICK path does it - activate() has several programmatic
+    // callers (opening a file, restoring the area, remounting a surface) that
+    // must not pull the keyboard out of the chat input.
+    if (tab.handle && typeof tab.handle.focus === 'function') {
+      tab.handle.focus();
+    }
   });
   // A tab's X goes through the viewer so a dirty editable buffer still asks
   // before its edits are dropped.
@@ -1082,8 +1156,33 @@ export function setViewSpaceModelName(modelName: string | null): void {
   destroyViewSpace();
 }
 
-/** Dispose every tab and hide the area. */
-function closeViewSpace(): void {
+/**
+ * Dispose every tab and hide the area.
+ *
+ * Called by src/renderer.ts when the ACTIVE MODEL'S WORKING DIRECTORY changes
+ * (changeActiveDir / applyTypedDir), on top of whatever internal callers the
+ * area already has.
+ *
+ * WHY A WORKING-DIRECTORY CHANGE CLOSES THE AREA. Everything this view space
+ * holds is resolved against the working directory: the tabs were opened from a
+ * file tree rooted there, and the searchable path box derives its SEARCH BASE
+ * from the active model's working directory (resolveBaseDir in src/pathBox.ts,
+ * which turns a remote working directory into an ssh:// base). Neither is
+ * re-derived afterwards, so a tab that survived a cd went on searching the OLD
+ * tree - which is exactly why a file search stopped working after the working
+ * directory changed, and failed outright for a remote directory that was no
+ * longer current.
+ *
+ * Patching each stale reference would only move the problem: the files on
+ * screen belong to a tree that is no longer current. Closing the area instead
+ * means the next reveal mounts FRESH and resolves the new directory from
+ * scratch. Nothing is cached across the teardown.
+ *
+ * Closing the whole area is ONE deliberate act, so the tabs are disposed
+ * directly here instead of walking requestClose and its discard prompt once per
+ * dirty buffer. Safe with nothing open: every step is a no-op on an empty area.
+ */
+export function closeViewSpace(): void {
   // Closing the whole area is ONE deliberate act, so the tabs are disposed
   // directly instead of walking requestClose and its discard prompt once per
   // dirty buffer. Every viewer is closed, so no Monaco model or listener leaks.

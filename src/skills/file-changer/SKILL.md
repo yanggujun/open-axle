@@ -61,9 +61,8 @@ When the skill is triggered, the LLM must:
 
 ## Required JSON Output Schema
 
-The LLM's response MUST be a pure JSON string with no code blocks (no leading ```` ``` ````).
+The LLM's response MUST be a pure JSON string with no code fence.
 
-```
 {
   "action": "change_file",
   "thinking": "<ai-thinking-trace>",
@@ -82,7 +81,6 @@ The LLM's response MUST be a pure JSON string with no code blocks (no leading ``
     { "name": "endLine",         "value": "" }
   ]
 }
-```
 
 Properties that are not relevant to the chosen `operation` may be omitted or left with an empty string value.
 

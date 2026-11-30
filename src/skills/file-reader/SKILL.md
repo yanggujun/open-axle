@@ -47,9 +47,8 @@ When the skill is triggered, the LLM must:
 
 ## Required JSON Output Schema
 
-The LLM's response MUST contain exactly pure JSON format string with no code blocks starting with "```".
+The LLM's response MUST contain exactly pure JSON format string with no code fence.
 
-````JSON
 {
   "action": "read_file",
   "thinking": "<ai-thinking-trace>",
@@ -83,7 +82,6 @@ The LLM's response MUST contain exactly pure JSON format string with no code blo
     }
   ]
 }
-````
 
 ### Field Rules
 
@@ -144,7 +142,6 @@ User Prompt
 **User:** "Read the file `config/app.json`." and analyze the content
 
 **LLM emits:**
-``` JSON
 {
   "action": "read_file",
   "thinking": "User explicitly asked to read config/app.json.",
@@ -161,13 +158,11 @@ User Prompt
     { "name": "description", "value": "Read application configuration" }
   ]
 }
-```
 
 ### Example 2: Implicit read to accomplish a task
 **User:** "Summarize what's in `notes.txt`."
 
 **LLM emits:**
-``` JSON
 {
   "action": "read_file",
   "thinking": "To summarize notes.txt I first need its content; emit a read_file payload.",
@@ -184,13 +179,11 @@ User Prompt
     { "name": "description", "value": "Load notes.txt for summarization" }
   ]
 }
-```
 
 ### Example 3: Partial read (line range)
 **User:** "Show me lines 10 to 40 of `main.py`."
 
 **LLM emits:**
-``` JSON
 {
   "action": "read_file",
   "thinking": "User wants a specific line range from main.py.",
@@ -204,4 +197,3 @@ User Prompt
     { "name": "description", "value": "Show lines 10-40 of main.py" }
   ]
 }
-```

@@ -7,8 +7,6 @@
  * Format: MAJOR.MINOR.BUILD_NUMBER-REVISION
  *   - MAJOR / MINOR : copied from the existing "version" in package.json
  *   - BUILD_NUMBER  : whole days elapsed from 2026-07-17 to today
- *   - REVISION      : last 4 digits of Date.now(); regenerated until the
- *                     first digit is not '0'
  *
  * This module is PURE by default: computeVersion() only RETURNS the string and
  * does NOT touch package.json. Running this file directly prints the version;

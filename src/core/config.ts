@@ -1,7 +1,7 @@
 import * as os from 'os';
-import { logger } from './logger';
 import * as fs from 'fs';
 import * as path from 'node:path';
+import { logger } from './logger';
 import { FullSkillConfig, SSH_SCHEME, WorkingDir } from '../common/common';
 
 
@@ -61,7 +61,11 @@ export class LlmConfig {
 
       this.config = parsed;
       if (this.config?.models) {
-        for (const model of this.config?.models) {
+        // The guard above already narrowed config.models to a present array, so
+        // the optional chain here was redundant. It was also unsafe: for...of
+        // over undefined throws a TypeError, so dropping the chain keeps the
+        // dependency on the guard explicit instead of hiding it behind "?.".
+        for (const model of this.config.models) {
           if (model.workingDir) {
             const workingDir = parsePath(model.workingDir);
             if (workingDir.kind === 'local' && !isDirectory(workingDir.path)) {

@@ -187,8 +187,22 @@ interface VimSelection {
 const LINE_HEIGHT = 19;
 /** Rows drawn above and below the viewport so scrolling does not flash. */
 const OVERSCAN = 40;
-/** Left padding inside the buffer, in pixels (mirrors .vim-pane-line). */
-const PAD_X = 8;
+/**
+ * Left padding inside the buffer, in pixels (mirrors .vim-pane-line).
+ *
+ * This is the gap between the line numbers and the text, and it is ONE of three
+ * places that must all carry the same number:
+ *
+ *   - .vim-pane-line's left padding in src/vimTextPane.css
+ *   - lineDecorationsWidth in the Monaco options (src/fileEditor.ts), so
+ *     toggling VIM VIEW does not shift the text sideways
+ *   - here, because the caret is positioned with PAD_X too - a smaller value
+ *     draws it left of the character it is supposed to sit on
+ *
+ * The gutter's box-shadow mask in the stylesheet repeats the same width, which
+ * is what keeps the gap while the buffer is panned horizontally.
+ */
+const PAD_X = 12;
 
 /** Status-line label per engine mode. */
 const MODE_LABEL: Record<VimMode, string> = {
@@ -469,6 +483,28 @@ export function openVimTextPane(options: VimTextPaneOptions): VimTextPaneHandle 
    * -1 forces the first paint to position the view.
    */
   let lastPaintedCursorLine = -1;
+  // The COLUMN is tracked too: `h` and `l` move only sideways, so a gate that
+  // watched the line alone never ran the scroll follow and the pane could not
+  // pan horizontally to reveal text past the right edge.
+  let lastPaintedCursorCol = -1;
+  /**
+   * True while renderLines() runs because the SCROLLER moved, not the cursor.
+   *
+   * The horizontal follow has to run even when the cursor did NOT move - `h` at
+   * column 0, <Home>, `0` and `^` all leave cursor.col where it was, and without
+   * that the view could stay parked away from its own caret with no key able to
+   * bring it back. But the scroller's own scroll event ALSO lands in
+   * renderLines(), so an ungated follow undid every drag of the horizontal
+   * scrollbar: the user moved it, the event repainted, the follow saw the caret
+   * outside the visible band and snapped scrollLeft straight back - the bar
+   * looked frozen.
+   *
+   * This flag separates the two: a repaint caused by a scroll the USER performed
+   * never re-pans, while every keystroke still brings the caret into view. The
+   * vertical follow never needed it because it is gated on the cursor LINE
+   * changing, which a scroll does not do.
+   */
+  let paintedFromScroll = false;
   let resizeObserver: ResizeObserver | null = null;
 
   // ---- DOM skeleton -------------------------------------------------------
@@ -722,6 +758,36 @@ export function openVimTextPane(options: VimTextPaneOptions): VimTextPaneHandle 
     }
   };
 
+  // ---- Highlight-availability retry -----------------------------------
+  // monaco.editor.tokenize() answers with plaintext rows while a language's
+  // grammar is still registering, so the FIRST paint of a pane opened inside
+  // that window comes back colourless. src/vimHighlight.ts no longer caches a
+  // colourless run, so the next repaint picks the colours up - but an idle tab
+  // never repaints on its own: the user opens a file, scrolls nothing, types
+  // nothing, and the file simply stays plain (the reported "sometimes a code
+  // file is not highlighted in vim mode").
+  //
+  // This schedule makes the pane retry itself, at most a few frames of work,
+  // and only while it is still colourless. The bound matters: an unregistered
+  // language is colourless FOREVER, and an unbounded retry would then repaint
+  // the buffer every frame for as long as the tab stays open.
+  const HIGHLIGHT_RETRY_LIMIT = 3;
+  let highlightRetries = 0;
+  let highlightRetryFrame: number | null = null;
+
+  const scheduleHighlightRetry = (): void => {
+    if (disposed || !highlightOn) return;
+    if (highlightRetries >= HIGHLIGHT_RETRY_LIMIT) return;
+    if (highlightRetryFrame !== null) return;
+    highlightRetries++;
+    highlightRetryFrame = window.requestAnimationFrame(() => {
+      highlightRetryFrame = null;
+      // A frame scheduled before dispose() must not touch a disposed engine.
+      if (disposed) return;
+      renderLines();
+    });
+  };
+
   /** Repaint the visible rows, the cursor, the status line and the cmdline. */
   const renderLines = (): void => {
     const lines = view.getLines();
@@ -739,6 +805,28 @@ export function openVimTextPane(options: VimTextPaneOptions): VimTextPaneHandle 
     // Read the cursor BEFORE the loop: the gutter marks the current line, so
     // the row painter needs to know where it is.
     const cursor = view.getCursor();
+
+    // ---- Horizontal extent ----------------------------------------------
+    // The sizer is as wide as the WIDEST rendered line, not the window, so a
+    // long line really does extend past the right edge and the horizontal
+    // scrollbar has something to scroll. Without this the stylesheet's
+    // width:100% capped the content at the pane's own width and `l` could walk
+    // the cursor over text that was simply never reachable on screen.
+    //
+    // minWidth (not width) keeps 100% as a FLOOR, so a buffer of short lines
+    // still fills the pane instead of shrinking to the text. caretCells()
+    // converts buffer columns to screen cells, so tabs and wide characters are
+    // measured the same way the cursor is positioned, and PAD_X is counted on
+    // both sides to match .vim-pane-line's padding.
+    let widestCell = 0;
+    for (let i = first; i < last; i++) {
+      const cells = caretCells(lines[i] ?? '', (lines[i] ?? '').length);
+      if (cells > widestCell) widestCell = cells;
+    }
+    widestCell = Math.max(widestCell, caretCells(lines[cursor.line] ?? '', cursor.col) + 1);
+    sizer.style.minWidth =
+      'calc(var(--vim-gutter-w, 0px) + ' + (PAD_X * 2) + 'px + '
+      + widestCell + 'ch + 2ch)';
 
     // ---- Gutter ---------------------------------------------------------
     // Numbers follow the engine's own option, so ':set nonumber' hides them
@@ -801,6 +889,32 @@ export function openVimTextPane(options: VimTextPaneOptions): VimTextPaneHandle 
       viewport.appendChild(row);
     }
 
+    // NOTHING ON SCREEN CAME OUT COLOURED although highlighting is ON.
+    //
+    // That is the signature of tokenizing before the file's grammar finished
+    // registering (see src/vimHighlight.ts, which no longer caches such a run).
+    // Every visible row is checked, not just the first: a window of blank or
+    // comment-free lines can legitimately paint nothing but default foreground
+    // while the rest of the buffer is coloured.
+    //
+    // The retry is SCHEDULED rather than looped for the same reason: an
+    // unregistered language stays colourless forever, and scheduleHighlightRetry
+    // caps itself at a few frames so such a pane cannot repaint every frame.
+    if (highlightOn && highlighted) {
+      let paintedColour = false;
+      for (let i = first; i < last && !paintedColour; i++) {
+        const row = highlighted[i];
+        if (!row) continue;
+        for (const token of row.tokens) {
+          if (token.className.length > 0) {
+            paintedColour = true;
+            break;
+          }
+        }
+      }
+      if (!paintedColour) scheduleHighlightRetry();
+    }
+
     const mode = view.getMode();
     const lineText = lines[cursor.line] ?? '';
     const ch = cursor.col < lineText.length ? lineText.charAt(cursor.col) : '';
@@ -828,24 +942,97 @@ export function openVimTextPane(options: VimTextPaneOptions): VimTextPaneHandle 
       + caretCells(lineText, cursor.col) + 'ch)';
     cursorEl.style.top = cursor.line * LINE_HEIGHT + 'px';
 
-    // Keep the cursor on screen, the way Vim scrolls to it - but ONLY when the
-    // cursor actually moved.
+    // Keep the cursor on screen, the way Vim scrolls to it.
     //
-    // Without that condition this block undid every mouse-wheel scroll: the
-    // wheel scrolled .vim-pane-scroll, the scroll event called renderLines(),
-    // and this arithmetic yanked the view straight back to the cursor line. The
-    // wheel appeared to do nothing on any buffer longer than the pane, while
-    // `j` / `k` still scrolled correctly because they CHANGE the cursor line.
+    // The VERTICAL half runs ONLY when the cursor LINE changed. Without that
+    // condition it undid every mouse-wheel scroll: the wheel scrolled
+    // .vim-pane-scroll, the scroll event called renderLines(), and the
+    // arithmetic yanked the view straight back to the cursor line. The wheel
+    // appeared to do nothing on any buffer longer than the pane, while `j` / `k`
+    // still scrolled correctly because they CHANGE the cursor line.
     //
     // lastPaintedCursorLine starts at -1, so the first paint still positions the
     // view around the initial cursor.
-    if (cursor.line !== lastPaintedCursorLine) {
+    if (cursor.line !== lastPaintedCursorLine || cursor.col !== lastPaintedCursorCol) {
       lastPaintedCursorLine = cursor.line;
+      lastPaintedCursorCol = cursor.col;
       const top = cursor.line * LINE_HEIGHT;
       if (top < scroller.scrollTop) {
         scroller.scrollTop = top;
       } else if (top + LINE_HEIGHT > scroller.scrollTop + viewHeight) {
         scroller.scrollTop = top + LINE_HEIGHT - viewHeight;
+      }
+    }
+
+    // Horizontal follow, the way Vim sidescrolls - deliberately OUTSIDE the
+    // gate above, and that is the whole fix for a pane that could not be
+    // brought back.
+    //
+    // `h` at column 0, <Left> and <Home> at column 0 in insert mode, `0`, `^`
+    // and `b` on the first word all leave cursor.col UNCHANGED, so a gate that
+    // only watched 'did the cursor move' skipped the pan entirely. And once the
+    // cursor is at column 0 there is no key left that could move it further
+    // left, so nothing could re-trigger the pan: the view stayed scrolled away
+    // from its own caret with no way back, which is exactly the reported state.
+    //
+    // It runs on every KEY-driven paint, and is SKIPPED while the scroller is
+    // being scrolled (see paintedFromScroll): a drag of the horizontal
+    // scrollbar fires the scroll event, which repaints, and a follow that ran
+    // then would snap the view straight back to the caret - the bar looked
+    // frozen and could not be moved at all. A scroll the USER performed is a
+    // deliberate position, so it is never undone; a scroll the CARET asks for
+    // still happens on the very next key.
+    //
+    // The target is ABSOLUTE, not a relative scrollLeft += delta. The caret is
+    // measured where it is, the band is the scroller's CLIENT box - the border
+    // and the vertical scrollbar are NOT part of the visible area, so the caret
+    // can no longer be parked underneath the scrollbar - and the result is
+    // clamped to the real scrollable range instead of drifting by a fraction of
+    // a cell per keystroke and overshooting into a value the browser silently
+    // shortens.
+    if (!paintedFromScroll) {
+      const cursorRect = cursorEl.getBoundingClientRect();
+      const scrollerRect = scroller.getBoundingClientRect();
+      const portLeft = scrollerRect.left + scroller.clientLeft;
+      const bandRight = portLeft + scroller.clientWidth;
+      // The gutter is STICKY at the left edge of the scrollport and paints an
+      // OPAQUE background over the text (see .vim-pane-gutter), so the columns
+      // behind the numbers are not visible screen. Counting them as part of the
+      // band parked the caret UNDERNEATH its own line number and the pane then
+      // considered it on screen, which stopped the pan a gutter-width early.
+      //
+      // The mask does not stop at the column's edge: its box-shadow extends
+      // PAD_X further right, which is what keeps the 8px gap Monaco shows
+      // between the numbers and the text once the buffer is panned. That strip
+      // is opaque screen too, so the band has to grow by it - otherwise the
+      // caret is 'visible' while it is actually hidden under the shadow.
+      // Keeping the two in step in ONE place is why PAD_X appears here rather
+      // than a second literal.
+      //
+      // Once ':set nonumber' collapses the column it measures 0, leaving only
+      // PAD_X - which is still exactly the text's own left padding - so neither
+      // state needs a special case.
+      const bandLeft = portLeft + gutter.getBoundingClientRect().width + PAD_X;
+      // One character of context on the side being panned to, the way `h` / `l`
+      // keep a column visible in Vim. The CHARACTER advance is used rather than
+      // cursorRect.width: a bar cursor is a couple of pixels wide, which would
+      // leave the caret flush against the edge.
+      const margin = Math.max(1, Math.round(measureCharWidth()));
+      const maxScroll = Math.max(0, scroller.scrollWidth - scroller.clientWidth);
+      let target = scroller.scrollLeft;
+      if (cursorRect.right > bandRight) {
+        target = scroller.scrollLeft + (cursorRect.right - bandRight) + margin;
+      } else if (cursorRect.left < bandLeft) {
+        // At column 0 the line start AND the gutter come back into view, so
+        // nothing of the buffer stays hidden on the left; anywhere else the pane
+        // keeps one column of context instead of pinning the caret to the edge.
+        target = cursor.col === 0
+          ? 0
+          : scroller.scrollLeft - (bandLeft - cursorRect.left) - margin;
+      }
+      target = Math.max(0, Math.min(target, maxScroll));
+      if (target !== scroller.scrollLeft) {
+        scroller.scrollLeft = target;
       }
     }
 
@@ -1484,6 +1671,21 @@ export function openVimTextPane(options: VimTextPaneOptions): VimTextPaneHandle 
     }
 
     ev.preventDefault();
+    // AND STOP THE EVENT HERE.
+    //
+    // preventDefault() only cancels the BROWSER default (the caret jumping to
+    // some scroll position, a character being typed into a focused control);
+    // the event itself still bubbles to every keydown listener on an ancestor,
+    // document or window, and those are what react to a bare <Esc> by moving
+    // the keyboard off the buffer - the file-name tab then takes the focus ring
+    // and the caret stops being drawn, the 'pressing Esc sometimes highlights
+    // the tab' report. A key this pane has taken is the BUFFER's key, so no
+    // outer listener is entitled to see it.
+    //
+    // The deliberate pass-throughs above are unaffected: Ctrl/Cmd+V and the
+    // w / q / n / t browser chords RETURN before this line, so those still reach
+    // the browser and the app's own shortcuts exactly as before.
+    ev.stopPropagation();
 
     const wasCmdline = modeBefore === 'cmdline';
     const cmdText = wasCmdline ? view.getCmdline().trim() : '';
@@ -1526,6 +1728,25 @@ export function openVimTextPane(options: VimTextPaneOptions): VimTextPaneHandle 
       return;
     }
     refresh();
+    // KEEP THE CARET IN THE BUFFER.
+    //
+    // A key the pane handled is the BUFFER's key, but nothing above guarantees
+    // the keyboard stays here: a keydown listener on document/window - capture
+    // phase in particular, which runs BEFORE this handler and therefore cannot
+    // be stopped by the stopPropagation() above - may react to a bare <Esc> by
+    // moving the keyboard somewhere else (the file-name tab ends up with the
+    // focus ring and the caret is no longer drawn, which is exactly the
+    // reported 'pressing Esc in normal mode sometimes highlights the tab').
+    //
+    // Re-asserting the focus AFTER the key has been interpreted puts the
+    // keyboard back where the cursor is, so <Esc> can only ever affect the
+    // engine's own pending-input state - never the caret's position on screen.
+    // It cannot fight a deliberate move either: every other focusable control
+    // in this pane (the path box, the close button) is reached by a CLICK, and
+    // a click never runs through this handler.
+    if (document.activeElement !== surface) {
+      surface.focus();
+    }
   };
 
   /**
@@ -1560,7 +1781,26 @@ export function openVimTextPane(options: VimTextPaneOptions): VimTextPaneHandle 
   surface.addEventListener('keydown', onKeyDown);
   surface.addEventListener('paste', onPaste);
   surface.addEventListener('mousedown', () => surface.focus());
-  scroller.addEventListener('scroll', () => renderLines());
+  // A SCROLL THE USER PERFORMED IS NEVER UNDONE.
+  //
+  // This listener is the repaint for every scrollbar drag and every wheel
+  // notch, and the 'keep the cursor visible' step inside renderLines() moves
+  // scrollLeft to follow the caret. Running that on a scroll the user just
+  // performed put the view straight back where it came from, so the horizontal
+  // scrollbar could not be moved at all (the vertical half was already gated on
+  // the cursor LINE changing, which is why the wheel worked).
+  //
+  // paintedFromScroll marks exactly this call, and the horizontal follow skips
+  // itself while the mark is set. try/finally keeps the mark from leaking into
+  // the next paint if a repaint ever throws.
+  scroller.addEventListener('scroll', () => {
+    paintedFromScroll = true;
+    try {
+      renderLines();
+    } finally {
+      paintedFromScroll = false;
+    }
+  });
   // The CLICK listener lives on the scroller, not on the sizer: the sizer is
   // only as tall as the buffer, so a click in the empty space below a short file
   // would otherwise land on nothing. Registered here and detached in dispose().
@@ -1574,9 +1814,41 @@ export function openVimTextPane(options: VimTextPaneOptions): VimTextPaneHandle 
   if (typeof ResizeObserver === 'function') {
     // A resized pane is a different window height, so the engine's 'lines'
     // must be re-measured before the next CTRL-D / CTRL-U is interpreted.
-    resizeObserver = new ResizeObserver(() => {
-      syncWindowHeight();
-      renderLines();
+    //
+    // The re-measure is NOT run inside the notification callback. Both
+    // syncWindowHeight() and renderLines() write to the sizer DOM, so doing
+    // that during the batch can queue another notification for the same frame,
+    // which the browser reports as 'ResizeObserver loop completed with
+    // undelivered notifications' (webpack-dev-server then paints it as an error
+    // overlay - visible when closing a view-space tab resizes the scroller).
+    // Two guards make that impossible, mirroring src/imageViewer.ts:
+    //
+    //   1. the callback only RECORDS the size and defers the work to the next
+    //      animation frame, which also coalesces the burst of notifications a
+    //      pane drag or a tab close produces;
+    //   2. an unchanged content box is ignored outright, so a pass that changes
+    //      nothing cannot re-arm the observer.
+    let observedW = -1;
+    let observedH = -1;
+    let resizeFrame: number | null = null;
+    resizeObserver = new ResizeObserver((entries) => {
+      if (disposed) return;
+      // Read the size from the reported entry instead of measuring the DOM, so
+      // the callback stays free of forced synchronous layout work.
+      const rect = entries.length > 0 ? entries[entries.length - 1].contentRect : null;
+      const width = rect ? Math.round(rect.width) : -1;
+      const height = rect ? Math.round(rect.height) : -1;
+      if (width === observedW && height === observedH) return;
+      observedW = width;
+      observedH = height;
+      if (resizeFrame !== null) return;
+      resizeFrame = window.requestAnimationFrame(() => {
+        resizeFrame = null;
+        // A frame scheduled before dispose() must not touch a disposed engine.
+        if (disposed) return;
+        syncWindowHeight();
+        renderLines();
+      });
     });
     resizeObserver.observe(scroller);
   }

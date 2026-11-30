@@ -48,9 +48,8 @@ When the skill is triggered, the LLM must:
 
 ## Required JSON Output Schema
 
-The LLM's response MUST be a pure JSON string with no code blocks.
+The LLM's response MUST be a pure JSON string with no code fence.
 
-```json
 {
   "action": "scp",
   "thinking": "<ai-thinking-trace>",
@@ -68,7 +67,6 @@ The LLM's response MUST be a pure JSON string with no code blocks.
     { "name": "description", "value": "Upload file to remote server" }
   ]
 }
-```
 
 ### Field Rules
 
@@ -169,7 +167,6 @@ User Prompt
 **User:** "Copy `./deploy.sh` to the production server at `/home/deploy/deploy.sh`."
 
 **LLM emits:**
-```json
 {
   "action": "scp",
   "thinking": "User wants to upload a local file to the remote server.",
@@ -184,14 +181,12 @@ User Prompt
     { "name": "description", "value": "Upload deploy script" }
   ]
 }
-```
 
 ### Example 2: Download a file
 
 **User:** "Download `/var/log/app.log` from the production server to `./logs/app.log`."
 
 **LLM emits:**
-```json
 {
   "action": "scp",
   "thinking": "User wants to download a remote file to the local machine.",
@@ -206,14 +201,12 @@ User Prompt
     { "name": "description", "value": "Download application log" }
   ]
 }
-```
 
 ### Example 3: Long transfer with custom timeout
 
 **User:** "Transfer a large backup file to the backup server. It may take up to 2 minutes."
 
 **LLM emits:**
-```json
 {
   "action": "scp",
   "thinking": "User expects a long transfer, extending timeout to 120s.",
@@ -228,7 +221,6 @@ User Prompt
     { "name": "description", "value": "Upload large backup" }
   ]
 }
-```
 
 ## Safety Guidelines
 

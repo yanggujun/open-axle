@@ -161,10 +161,10 @@
      --vim-gutter-w   the resulting width in pixels, computed the way Monaco
                       computes its own gutter (see the GUTTER AGREEMENT note
                       below): max(3, digits) characters of room for the
-                      numbers, and nothing else. The 8px this column does NOT
+                      numbers, and nothing else. The 12px this column does NOT
                       add is the gap before the text, which .vim-pane-line
-                      supplies as its left padding - the same 8px Monaco
-                      reserves through lineDecorationsWidth in
+                      supplies as its left padding - the same 12px Monaco
+                      reserves through lineDecorationsWidth: 12 in
                       src/fileEditor.ts. */
 .vim-pane-sizer {
   position: relative;
@@ -191,27 +191,109 @@
    length crosses a power of ten stop shifting sideways.
 
    GUTTER AGREEMENT (the plain view is Monaco, see src/fileEditor.ts):
-     - NO separator border. Monaco's vs-dark gutter is told apart from the text
-       by COLOUR alone, so the 1px --panel-border rule this column used to
-       carry made the vim view the only surface drawing a line down the file.
-       The width now ends exactly where the digits end for the same reason: the
-       8px of air before the text is .vim-pane-line's left padding, which is the
-       same 8px Monaco reserves through lineDecorationsWidth.
+     - A SEPARATOR, VIM-VIEW ONLY, FLUSH AGAINST THE CODE. This column paints a
+       1px --panel-border line 11px to the right of its edge (the ::after rule
+       below), so the line's own 1px ends exactly where the code begins. The
+       plain Monaco view deliberately draws NO such line (see the note in
+       src/workingDir.css), so this is a vim affordance rather than shared
+       chrome - do not add it to the other surface to 'match'. It is a
+       PSEUDO-ELEMENT rather than a border because a border would resize this
+       column and push the text - and the 12px mask - out of step.
+       The width still ends exactly where the digits end: the 12px of air
+       before the text is .vim-pane-line's left padding, which is the same 12px
+       Monaco reserves through lineDecorationsWidth: 12 in src/fileEditor.ts.
+       With no gap on the code side, the whole separation reads as one block of
+       space after the numbers: digits, 11px of clear space, the 1px line, code.
+       The digits-to-code distance is unchanged at 12px.
      - The colours are Monaco's vs-dark values, not the palette defaults this
        rule shipped with (#6e7681 / #c8c8c8 painted a colder, brighter column
        than the editor beside it). The variables are kept so a host theme can
        still override both surfaces coherently. */
 .vim-pane-gutter {
-  position: absolute;
+  /* STICKY, not absolute. The sizer is now as wide as the longest line so the
+     pane can pan horizontally (see the horizontal extent in
+     src/vimTextPane.ts); an absolutely positioned column would slide out of
+     view with the text. Sticky left:0 pins the numbers to the left edge of the
+     scrollport, the way Vim and Monaco's frozen gutter behave.
+
+     The background must be OPAQUE: the text now scrolls UNDER this column, and
+     a transparent gutter let the characters show through the numbers. The
+     colour is the pane surface's own background, so the column still reads as
+     part of the surface instead of a painted box. */
+  position: sticky;
   top: 0;
   left: 0;
   width: var(--vim-gutter-w);
-  bottom: 0;
-  overflow: hidden;
+  height: 100%;
+  /* VISIBLE, not hidden: the divider (see the ::after rule below) is painted a
+     few pixels PAST this column's right edge, and overflow: hidden would clip
+     it away. Nothing else can escape the column - the only children are the
+     line-number rows, which are exactly as wide as the column by
+     construction. */
+  overflow: visible;
   user-select: none;
   pointer-events: none;
   color: var(--editor-gutter-fg, #858585);
-  background: var(--editor-gutter-bg, transparent);
+  background: var(--editor-bg, var(--panel-body-bg, #1e1e1e));
+  /* THE GAP AFTER THE NUMBERS, KEPT WHILE THE TEXT SCROLLS UNDER THEM.
+
+     At scrollLeft 0 the gap already exists: .vim-pane-viewport starts at
+     --vim-gutter-w and .vim-pane-line adds 12px of left padding, the same 12px
+     Monaco reserves through lineDecorationsWidth: 12 (src/fileEditor.ts).
+     Panning right slides that padding out of view together with the
+     characters, and the text is then hidden by this column's OPAQUE
+     background - which ends exactly at the last digit, so a half-scrolled
+     character reappeared flush against the number. That is the 'text touches
+     the ruler' report.
+
+     A box-shadow is used rather than extra padding because it paints OUTSIDE
+     the element - and, since this column's overflow is visible (see above),
+     nothing clips it - and because it shifts no layout: the column keeps its
+     width, the numbers stay where they are, and the pane gains a constant
+     12px band of background that hides whatever slides beneath it. The colour
+     is this column's own background variable, so the band is invisible as a
+     shape and reads as the gap the plain editor shows. (The divider that sits
+     INSIDE that band is a separate ::after rule; this shadow is only the
+     mask behind it.)
+
+     PAD_X in src/vimTextPane.ts - which also widens the caret's visible band
+     so it can never be parked under this mask - must stay equal to this
+     12px. */
+  box-shadow: 12px 0 0 0 var(--editor-bg, var(--panel-body-bg, #1e1e1e));
+  z-index: 1;
+}
+
+/* THE DIVIDER ITSELF, VIM-VIEW ONLY AND FLUSH AGAINST THE CODE.
+
+   It is measured from the CODE side: the digits end 12px before the code
+   (lineDecorationsWidth / PAD_X), and the line occupies the last 1px of that
+   band, so its right edge lands exactly where the code begins and the 11px
+   before it read as one block of space after the numbers.
+
+   Only this surface draws it. The plain Monaco view deliberately has none (see
+   the note in src/workingDir.css), so this is an affordance of the vim pane - a
+   reader who notices the asymmetry should leave it that way.
+
+   A PSEUDO-ELEMENT, not an inset shadow (which can only paint INSIDE the
+   column, i.e. on top of the numbers) and not a border (which would resize the
+   column and push the text and the mask out of step with Monaco's). `left:
+   100%` starts it at the column's right edge and the margin carries it into the
+   12px band, where it paints ABOVE the opaque mask shadow and above the text
+   that scrolls beneath. That is also why the column's overflow had to become
+   visible: this element lives outside its box on purpose.
+
+   The margin is PAD_X - 1px, written out: the column's edge plus 11px starts
+   the line, and its own 1px carries it flush to the code boundary - no gap on
+   the code side, so the whole 12px reads as space after the numbers. */
+.vim-pane-gutter::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 100%;
+  margin-left: 11px;
+  width: 1px;
+  background: var(--panel-border, #333);
 }
 
 .vim-pane-lineno {
@@ -219,10 +301,10 @@
   left: 0;
   right: 0;
   height: 19px;
-  /* Flush against the column's right edge, i.e. flush against the 8px text
+  /* Flush against the column's right edge, i.e. flush against the 12px text
      inset supplied by .vim-pane-line - the same place Monaco stops drawing a
-     number. Nothing is added on the right, and the column is already sized to
-     the digits it must show. */
+     number (lineDecorationsWidth: 12 in src/fileEditor.ts). Nothing is added on
+     the right, and the column is already sized to the digits it must show. */
   padding: 0;
   line-height: 19px;
   text-align: right;
@@ -248,14 +330,16 @@
   display: none;
 }
 
-/* One row. The 8px left padding and 19px row height are repeated as PAD_X /
-   LINE_HEIGHT in src/vimTextPane.ts, which positions the cursor with them. */
+/* One row. The 12px left padding and 19px row height are repeated as PAD_X /
+   LINE_HEIGHT in src/vimTextPane.ts, which positions the cursor with them. The
+   same 12px is Monaco's lineDecorationsWidth (src/fileEditor.ts) and the width
+   of the gutter's mask, so both surfaces put the text in the same place. */
 .vim-pane-line {
   position: absolute;
   left: 0;
   right: 0;
   height: 19px;
-  padding: 0 8px;
+  padding: 0 12px;
   line-height: 19px;
   white-space: pre;
   tab-size: 4;

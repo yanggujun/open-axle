@@ -1,0 +1,346 @@
+/*
+ * sessionsTab.css - presentation of the 'Sessions' tab in the RIGHT-side dock.
+ *
+ * Reuses the app's dark palette (see workingDir.css / styles.css):
+ *   panel background -> #1e1e1e      card -> #252526
+ *   header           -> #2d2d30      borders -> #444
+ *   accent (cyan)    -> #4fc3f7      text -> #e0e0e0
+ *   muted text       -> #9e9e9e / #888
+ *   hover tint       -> #37373a / #3a3a3d
+ *
+ * Each session is a TWO-LINE block: the timestamp on the first line
+ * (.session-time, muted, smaller) and the description on the second
+ * (.session-desc, ellipsized). Hovering a block tints it, matching the row
+ * hover of the Files tab.
+ */
+
+/* Fill the dock panel and keep the list scrollable on its own. */
+.sessions-view {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  padding: 8px;
+  box-sizing: border-box;
+  background: var(--panel-bg, #1e1e1e);
+  color: #e0e0e0;
+  overflow: hidden;
+}
+
+.sessions-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+
+/* One session: a two-line block (timestamp, then description). */
+.session-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 8px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background-color: #252526;
+  cursor: default;
+  transition: background-color 0.12s ease, border-color 0.12s ease;
+}
+
+.session-item:hover {
+  background-color: #37373a;
+  border-color: #444;
+}
+
+/* Line 1: the creation timestamp, muted and slightly smaller.
+   The source store is kept on the block as data-from-file, not drawn here. */
+.session-time {
+  font-size: 11px;
+  line-height: 1.4;
+  color: #9e9e9e;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Line 2: the session description (first request, already truncated). */
+.session-desc {
+  font-size: 13px;
+  line-height: 1.4;
+  color: #e0e0e0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* The row's visible half: the two lines plus the hover-only expand button.
+   Keeping the button out of the text column is what stops it from becoming a
+   third line. */
+.session-head {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+/* The two stacked lines; shrinks so the button keeps its width. */
+.session-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+/* The expand and detail buttons: hidden until the row is hovered (or already
+   expanded, which keeps the expand button reachable to close it again), so the
+   list stays calm while it is only being read. Both are icon buttons of the
+   same size, pinned to the right of the two lines by .session-head. */
+.session-expand,
+.session-load-btn,
+.session-detail-btn {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: none;
+  color: #9e9e9e;
+  cursor: pointer;
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity 0.12s ease, color 0.12s ease, background-color 0.12s ease;
+}
+
+/* Revealed on hover, while expanded (so it can be clicked again to close) and
+   on keyboard focus, which the hover-only rule would otherwise hide. */
+.session-item:hover .session-expand,
+.session-item:hover .session-load-btn,
+.session-item:hover .session-detail-btn,
+.session-expanded .session-expand,
+.session-expand:focus-visible,
+.session-load-btn:focus-visible,
+.session-detail-btn:focus-visible {
+  opacity: 1;
+  visibility: visible;
+}
+
+.session-expand:hover,
+.session-load-btn:hover,
+.session-detail-btn:hover {
+  color: #ffffff;
+  background-color: #3a3a3d;
+}
+
+/* Loading a session is a one-shot action, so the button greys out while the
+   request is in flight instead of accepting a second click. */
+.session-load-btn:disabled {
+  color: #6f6f6f;
+  cursor: default;
+  background: none;
+}
+
+/* The row whose session the model is now continuing. The left accent is enough
+   to spot it without competing with the hover highlight. */
+.session-loaded {
+  border-left: 2px solid #4fc3f7;
+}
+
+/* The chevron strokes with currentColor, so it follows the button's colour. */
+/* Every session-row glyph (the expand chevron, the load and detail icons)
+   strokes with currentColor, so it follows its button's colour. The CSS box
+   sizes them above the SVGs' 14px attribute default, which is what makes the
+   row icons render larger. */
+.session-expand svg,
+.session-load-btn svg,
+.session-detail-btn svg {
+  display: block;
+  width: 20px;
+  height: 20px;
+}
+
+/* A read is in flight: keep the button visible so the row does not look idle. */
+.session-busy .session-expand {
+  opacity: 1;
+  visibility: visible;
+}
+
+/* Expanded body: the stored turns, drawn below the two lines. */
+.session-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid #3a3a3d;
+}
+
+/* One stored conversation. */
+.session-cvs {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+/* Conversation id and its turn count, muted so the turns stand out. */
+.session-cvs-title {
+  font-size: 10px;
+  line-height: 1.4;
+  color: #6f6f6f;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* One request/response exchange. The help cursor mirrors the 'exec_action'
+   bubbles: hovering a turn reveals its response action json in a tooltip
+   (attachTurnTooltip in sessionsTab.ts), styled like the chat log's own. */
+.session-turn {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 5px 6px;
+  border: 1px solid #333;
+  border-radius: 4px;
+  background-color: #202021;
+  cursor: help;
+}
+
+/* One half of a turn: a label above its text. */
+.session-turn-request,
+.session-turn-response {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.session-turn-label {
+  font-size: 10px;
+  line-height: 1.4;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: #888;
+}
+
+/* The request keeps the app accent; the response stays muted. */
+.session-turn-request .session-turn-label {
+  color: #4fc3f7;
+}
+
+/* Turn text wraps instead of ellipsizing: the body is what was asked for. */
+.session-turn-text {
+  font-size: 12px;
+  line-height: 1.45;
+  color: #e0e0e0;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* 'loading' / 'failed' / 'no turns' note inside the body. */
+.session-body-note {
+  padding: 2px 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: #888;
+}
+
+/* Empty state / load failure message. */
+.sessions-empty {
+  padding: 12px 8px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: #888;
+  text-align: center;
+}
+
+/* The 'load older' bar: a row-shaped bar after the last session block.
+   It appears only while an older archive store exists. */
+.sessions-more {
+  display: block;
+  padding: 0;
+  border: 1px solid #444;
+  border-radius: 5px;
+  background-color: #252526;
+}
+
+/* Fills the bar so the WHOLE bar is clickable, not just the label. */
+.sessions-more-btn {
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+  padding: 6px 8px;
+  border: none;
+  border-radius: 5px;
+  background: none;
+  color: #9e9e9e;
+  font-size: 12px;
+  text-align: center;
+  cursor: pointer;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.sessions-more-btn:hover {
+  color: #ffffff;
+  background-color: #37373a;
+}
+
+/* The chevron is drawn with currentColor, so it follows the button's text
+   colour; it only needs to be centred inside the full-width button. */
+.sessions-more-btn svg {
+  display: block;
+  margin: 0 auto;
+}
+
+/* ---------------------------------------------- folding one conversation */
+
+/* The conversation bar: chevron first, then the title naming the conversation. */
+.session-cvs-bar {
+	display: flex;
+	align-items: center;
+	gap: 4px;
+}
+
+/* Chevron folding one conversation; it sits in the bar so it stays visible when folded. */
+.session-cvs-toggle {
+	flex: 0 0 auto;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: 16px;
+	height: 16px;
+	padding: 0;
+	border: none;
+	border-radius: 3px;
+	background: transparent;
+	color: inherit;
+	cursor: pointer;
+	opacity: 0.6;
+}
+
+.session-cvs-toggle:hover {
+	opacity: 1;
+	background: rgba(127, 127, 127, 0.18);
+}
+
+.session-cvs-toggle:focus-visible {
+	outline: 2px solid currentColor;
+	outline-offset: 1px;
+}
+
+/* Folded conversation: only its bar is left on screen, so the title dims. */
+.session-cvs-collapsed .session-cvs-title {
+	opacity: 0.6;
+}
+
+/* The turns wrapper that the fold actually hides. */
+.session-cvs-turns[hidden] {
+	display: none;
+}

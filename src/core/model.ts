@@ -1,13 +1,7 @@
 import OpenAI from 'openai';
 import { logger } from './logger';
 import { AxlePrompt } from './prompt';
-
-export interface Attachment {
-  /** Image format, e.g. 'jpeg', 'png', 'webp'. */
-  format: string;
-  /** Base64-encoded image content (without the `data:` prefix). */
-  content: string;
-}
+import { Attachment } from '../common/common';
 
 export interface ChatInput {
   userinput: string;
@@ -86,6 +80,72 @@ export function buildResponsesInput(text: string, attachments?: Attachment[]): a
       ],
     },
   ];
+}
+
+/**
+ * Convert completion-style message content into responses-API input parts.
+ *
+ * The history a model holds is built for the COMPLETION api, where an
+ * attachment is an `image_url` part with a `data:` url and text is a `text`
+ * part. The responses API names those `input_image` / `input_text`, so a part
+ * is translated here rather than being sent in the wrong shape; a plain string
+ * becomes a single text part.
+ */
+function buildResponsesParts(content: MessageContent): any[] {
+  if (typeof content === 'string') {
+    return content.length > 0 ? [{ type: 'input_text', text: content }] : [];
+  }
+  const parts: any[] = [];
+  for (const part of content) {
+    if (part?.type === 'image_url' && part.image_url?.url) {
+      parts.push({ type: 'input_image', image_url: part.image_url.url });
+    } else if (typeof part?.text === 'string' && part.text.length > 0) {
+      parts.push({ type: 'input_text', text: part.text });
+    }
+  }
+  return parts;
+}
+
+/**
+ * Build the responses-API `input` from a conversation history plus the new turn.
+ *
+ * The responses API normally relies on its server-side chain
+ * ({@link Model.previousRespId}) and records no local history. A history is
+ * only non-empty when it was seeded from a LOADED session (see
+ * AxleAgent.loadSession), in which case those exchanges are replayed as input
+ * user/assistant messages ahead of the new one - attachments included - so the
+ * restored conversation becomes the context of this request.
+ *
+ * The new turn is appended last, built exactly like {@link buildResponsesInput}
+ * would build it on its own.
+ */
+export function buildResponsesHistoryInput(
+  history: ConversationMessage[],
+  text: string,
+  attachments?: Attachment[]
+): any[] {
+  const items: any[] = [];
+  for (const msg of history) {
+    const parts = buildResponsesParts(msg.content);
+    if (parts.length === 0) {
+      continue;
+    }
+    items.push({ role: msg.role === 'assistant' ? 'assistant' : 'user', content: parts });
+  }
+
+  const limited = limitAttachments(attachments);
+  if (limited.length === 0) {
+    items.push({ role: 'user', content: [{ type: 'input_text', text }] });
+  } else {
+    items.push({
+      role: 'user',
+      content: [
+        { type: 'input_text', text },
+        ...limited.map((a) => ({ type: 'input_image', image_url: toDataUrl(a) })),
+      ],
+    });
+  }
+  return items;
 }
 
 /**
@@ -343,10 +403,20 @@ export class Model {
       }
     ];
 
+    // A non-empty history only happens when a stored session was loaded, since
+    // this API records none itself. Those exchanges are then replayed as input
+    // (attachments included) ahead of the new turn, so the restored
+    // conversation becomes the context of this request.
+    const seeded = this.conversationHistory.length > 0;
+    if (seeded) {
+      logger.log(`loading conversation history, size: ${this.conversationHistory.length}`);
+    }
     const kwargs: any = {
       model: this.modelName,
       instructions: this.systemPrompt,
-      input: buildResponsesInput(userMessage, attachments),
+      input: seeded
+        ? buildResponsesHistoryInput(this.conversationHistory, userMessage, attachments)
+        : buildResponsesInput(userMessage, attachments),
       tools,
     };
     if (this.previousRespId) {
@@ -357,6 +427,12 @@ export class Model {
     }
 
     const response = await this.responsesClient!.responses.create(kwargs);
+    // The seeded history has been sent, so it is dropped: this API records no
+    // local history, and keeping it would replay it on every later turn.
+    if (seeded) {
+      this.conversationHistory = [];
+      logger.log('Responses API: seeded conversation history sent and cleared');
+    }
     // The response this one was chained to: the tip of the chain at REQUEST
     // time. Captured before previousRespId is overwritten, because it is what
     // keeps the ordered list aligned with the live chain.
@@ -535,7 +611,7 @@ export class Model {
   }
 
   clear(): void {
-    logger.log(`Clearing response id of ${this.modelName}`)
+    logger.log(`Clearing messages of ${this.modelName}`)
     this.previousRespId = null;
     this.respIdByMessageId.clear();
     this.conversationHistory = [];

@@ -1,7 +1,7 @@
 import { Conduit, Protocol } from './conduit';
-import { Model, Attachment } from './model';
+import { Model, ChatResult } from './model';
 import { discoverExecutors, validate, ExecutorMap, parseActionJson } from './executor';
-import { buildImageUri, extractJson } from '../common/common';
+import { Attachment, buildImageUri, extractJson } from '../common/common';
 import { generateMessageId } from '../common/id';
 import { ExecutionResponse } from '../common/common';
 import { getFullWorkingPath, getFullSkillConfig, parsePath } from './config';
@@ -12,9 +12,11 @@ import { TextType } from './parser';
 import { logger, truncateLogContent} from './logger';
 import { ModelConfig } from './config';
 import { AxlePrompt } from './prompt';
+import { AxleSession, BinaryResponse, Session, SessionSummary } from './session';
 
 
 export class AxleAgent {
+  name: string;
   modelName: string;
   skillsFolder: string;
   model: Model;
@@ -34,10 +36,13 @@ export class AxleAgent {
   /** Set to true to request the running continuous task loop to stop. */
   private _stopRequested = false;
 
+  private session: AxleSession | undefined;
+
   constructor(
     modelConfig: ModelConfig,
     conduit: Conduit
   ) {
+    this.name = modelConfig.name;
     this.modelName = modelConfig.model;
     this.skillsFolder = modelConfig.skillsFolder ?? "skills";
     this.prompt = new AxlePrompt(this.skillsFolder);
@@ -138,6 +143,113 @@ export class AxleAgent {
   }
 
   /**
+   * List the summarized sessions stored for this agent's model.
+   *
+   * The summaries live in the model's CSV store, so reading them only needs an
+   * {@link AxleSession} bound to the model name. The live session is reused when
+   * it exists; otherwise a throwaway wrapper is built for the read alone - it is
+   * NOT assigned to {@link AxleAgent.session} and it is never flushed, so a
+   * listing can neither create a session nor write a row.
+   */
+  getAllSessions(currentFile?: string): SessionSummary[] {
+    const session = this.session ?? new AxleSession(this.name);
+    return session.getAll(currentFile);
+  }
+
+  /**
+   * Read ONE stored session of this agent's model, WITHOUT touching the live
+   * conversation.
+   *
+   * This is a pure read: {@link AxleSession.read} locates the record carrying
+   * `sessionId`, decodes its payload and returns the session object, so the
+   * caller can inspect a stored session without switching to it. The live
+   * session is reused when it exists, otherwise a throwaway wrapper is built
+   * for the read alone - it is NOT assigned to {@link AxleAgent.session} and it
+   * is never flushed, so a read can neither create a session nor write a row.
+   *
+   * `fromFile` selects which store of the model's chain is read (the value a
+   * listing reported as `SessionSummary.fromFile`), so a session listed from an
+   * archive stays readable; omitted reads the live store. Returns `undefined`
+   * when the store or the id is not there.
+   */
+  readSession(sessionId: string, fromFile?: string): Session | undefined {
+    const session = this.session ?? new AxleSession(this.name);
+    return session.read(sessionId, fromFile);
+  }
+
+  /**
+   * Switch this agent to a STORED session and seed the model's history from it.
+   *
+   * This is the WRITE counterpart of {@link AxleAgent.readSession}: instead of
+   * only inspecting a stored session, the agent continues it.
+   * {@link AxleSession.load} flushes the current session first, then replaces
+   * the wrapped one with the stored data under a freshly generated id, so the
+   * restored conversation continues as its own record rather than editing the
+   * one it came from.
+   *
+   * The model's history is then rebuilt from the restored turns: every turn
+   * contributes its REQUEST and its RESPONSE, in stored order. The per-turn
+   * `messages` (the protocol traffic of a turn) are deliberately left out - they
+   * are the record of how a turn was executed, not part of the conversation to
+   * replay - so the model sees the exchange itself.
+   *
+   * Both APIs can consume that history: the completion API replays it ahead of
+   * the next user message, and the responses API sends it once as input on the
+   * next request (see {@link Model.chat}).
+   *
+   * Returns false - leaving the live conversation untouched - when the store
+   * does not exist or the id is not in it.
+   */
+  loadSession(sessionId: string): boolean {
+    const session = this.session ?? new AxleSession(this.name);
+
+    // Verify the stored session EXISTS before anything is cleared: clear()
+    // flushes and then discards the live conversation, so running it on an id
+    // that turns out to be missing would throw the current session away for
+    // nothing. read() is a pure lookup (it assigns and flushes nothing), which
+    // makes it the safe gate.
+    if (!session.read(sessionId)) {
+      return false;
+    }
+
+    // Flush and clear the current conversation first, as an explicit switch.
+    // This hands the live session's turns to the store (flush writes them out
+    // as their own record), drops the model's history, and resets the wrapped
+    // session - which is also why load() below finds nothing left to flush and
+    // cannot write a duplicate record.
+    this.clear();
+
+    if (!session.load(sessionId)) {
+      return false;
+    }
+    this.session = session;
+
+    // A restored session starts a NEW chain: previousRespId, the recorded
+    // response ids and any history of the replaced session are all dropped
+    // before the restored turns are seeded back in.
+    this.model.clear();
+
+    for (const cvs of session.conversations) {
+      for (const turn of cvs.turns) {
+        const request = turn.request ? turn.request.content : '';
+        const response = turn.response ? turn.response.content : '';
+        if (request.length > 0) {
+          this.model.conversationHistory.push({ role: 'user', content: request, id: turn.msgId });
+        }
+        if (response.length > 0) {
+          this.model.conversationHistory.push({ role: 'assistant', content: response, id: turn.msgId });
+        }
+      }
+    }
+
+    logger.log(
+      `[agent] ${this.name}: loaded session ${sessionId} with ${this.model.conversationHistory.length} history entr${this.model.conversationHistory.length === 1 ? 'y' : 'ies'}`
+    );
+    this.conduit.sendMessage('', '\nSession loaded. The conversation continues from it.\n');
+    return true;
+  }
+
+  /**
    * Request the currently running continuous task loop to stop. This only
    * raises a flag; the talk() loop checks it at each iteration and breaks
    * cleanly at the next safe point. Safe to call at any time (also when the
@@ -163,23 +275,47 @@ export class AxleAgent {
     if (this.workingDir) {
       this.prompt.buildOsPrompt(this.workingDir);
     }
+    if (this.session) {
+      this.session.flush();
+    }
     this.model.clear();
     this.conduit.sendMessage('', '\nSkills reloaded and conversation reset.\n');
   }
 
   /**
    * Delete ONE request/response pair from the conversation, addressed by the
-   * message id the UI stamped on it. The heavy lifting lives on the model
-   * (local history for the completion API, a server-side delete for the
-   * responses API). Returns true when something was actually removed.
+   * message id the UI stamped on it.
+   *
+   * The model keeps the live history used by the next request (local history
+   * for the completion API, a server-side delete for the responses API), while
+   * the session only drops the turn from its in-memory conversation so the
+   * history replayed for this agent no longer contains it. Nothing is rewritten
+   * on disk: a flushed session stays as it was. Returns true when something was
+   * actually removed from either side.
    */
   async deleteMessage(messageId: string): Promise<boolean> {
-    const deleted = await this.model.deleteMessage(messageId);
+    let deleted = await this.model.deleteMessage(messageId);
+    const session = this.session;
+    if (session) {
+      try {
+        if (session.deleteTurn(messageId)) {
+          deleted = true;
+        }
+      } catch (error) {
+        // A failing session delete must not hide the model result: the next
+        // request has already dropped the message from its own history.
+        const reason = error instanceof Error ? error.message : String(error);
+        logger.log(`Failed to delete message ${messageId} from the session: ${reason}`);
+      }
+    }
     logger.log(`Delete message ${messageId}: ${deleted ? 'done' : 'nothing to delete'}`);
     return deleted;
   }
 
   clear(): void {
+    if (this.session) {
+      this.session.flush();
+    }
     this.model.clear();
     this.conduit.sendMessage('', '\nConversation history cleared.\n');
   }
@@ -211,15 +347,22 @@ export class AxleAgent {
     // Fresh task loop: clear any previous stop request and tell the UI the
     // continuous loop is now running (this enables the Stop button).
     this._stopRequested = false;
-    this.conduit.sendMessage('', 'running', 'stop-state');
+    const runningSignal: Protocol = { id: '', message: 'running', content: '', format: '', signal: 'state', misc: {}};
+    this.conduit.send(runningSignal);
+    if (!this.session) {
+      this.session = new AxleSession(this.name);
+    }
+    this.session.newConversation();
 
     // Snapshot of the stop flag, taken in the finally below BEFORE the flag is
     // cleared, so the epilogue can still distinguish a user-requested stop from
     // a normal finish (the epilogue used to read the flag before it was reset).
     let stoppedByUser = false;
+    let isUserMessage = true;
+    let previousResponseId : string | undefined = prevRespId;
 
     // The try/catch/finally below wraps the WHOLE turn loop, not a single
-    // iteration: a finally inside the loop would re-send idle / stop-state
+    // iteration: a finally inside the loop would re-send idle / running
     // between every turn and wrongly flip the UI out of its running state. The
     // loop body intentionally keeps its original indentation so this stays a
     // minimal, review-friendly change.
@@ -228,117 +371,43 @@ export class AxleAgent {
         // Break out cleanly if a stop was requested (e.g. via the Stop button).
         if (this._stopRequested) {
           logger.log(`Task loop stopped by user request for ${this.modelName}`);
-          this.conduit.sendMessage('', 'The task was stopped by user request.', 'md');
+          this.conduit.sendMessage('', 'The task was stopped by user request.', 'md', undefined, this.session);
           break;
         }
 
         // Get response from agent. Both APIs return the SAME shape:
         // { text, binary }. `text` drives the normal flow; `binary`, when
         // present (responses API image output), is forwarded to the UI.
+        this.session.appendRequest(msgId, userInput, currentAttachments ?? null, isUserMessage ? 'user' : 'auto');
         const chatResult = await this.model.chat({ 
                                                     userinput: userInput, 
                                                     attachments: currentAttachments ,
-                                                    prevRespId: prevRespId,
+                                                    prevRespId: previousResponseId,
                                                     messageId: msgId
                                                   });
+        previousResponseId = undefined;
+        isUserMessage = false;
         const response = chatResult.text;
-
-        logger.log(`${this.modelName} Response: \n${response}`);
+        let binary: BinaryResponse | null = null;
+        if (chatResult.binary) {
+          binary = {type: "image/png", content: chatResult.binary};
+        }
+        this.session.appendResponse(msgId, chatResult.respId, response, binary);
 
         // If the model produced an image, push it to the UI as an 'image'
         // message (rendered as a clickable bubble in the chat log).
-        if (chatResult.binary) {
-          const chatResultImageUri = buildImageUri('image/png', chatResult.binary);
-          this.conduit.sendMessage(msgId, '', 'image', chatResultImageUri);
-        }
-        const [textType, payload, text] = validate(response);
-        logger.log(`Response format: ${textType}`);
+        let result: (ExecutionResponse | string | null) | undefined;
+        ({ result, attempt } = await this.processLlmResponse(chatResult, msgId, response, attempt));
 
-        let result: ExecutionResponse | string | null = null;
-        if (textType === TextType.TRUNCATED_JSON) {
-          logger.log(`JSON response is truncated. attempt = ${attempt}`)
-          if (attempt < 3) {
-            const retryPrompt = 'The previous response is truncated, please regenerate the response and consider seperate the response into smaller pieces.';
-            result = new ExecutionResponse('', retryPrompt, true, false);
-            attempt += 1;
-          } else {
-            result = new ExecutionResponse('Unrecognized response', '', false, true);
-          }
-        } else if (textType === TextType.MALFORMATED_JSON) {
-          logger.log(`JSON response format is incorrect. attempt = ${attempt}`)
-          if (attempt < 3) {
-            const retryPrompt = 'The JSON format of the previous response is incorrect, please correct the JSON format and regenerate the response.';
-            result = new ExecutionResponse('', retryPrompt, true, false);
-            attempt += 1;
-          } else {
-            result = new ExecutionResponse('Unrecognized response', '', false, true);
-          }
-        } else if (textType === TextType.JSON || textType == TextType.TRAILING_JSON) {
-          result = await this.execute(payload, msgId) as ExecutionResponse | string;
-          if (text) {
-            this.conduit.sendMessage(msgId, `${text}`, 'md');
-          }
-        } else {
-          result = new ExecutionResponse(response, '', false, true, 'md', '', true);
-        }
+        ({ msgId, followup, userInput, currentAttachments } = this.processActionCall(result, msgId, followup, userInput, currentAttachments));
 
-        if (ExecutionResponse.isExecutionResponse(result)) {
-          logger.log(`continue: ${result.sequential}`);
-          const needPrint = result.print;
-          const persist = result.persist;
-          let imageUri: string | undefined = undefined;
-          if (needPrint && needPrint === true && result.content) {
-            if (result.format === 'image') {
-              imageUri = buildImageUri(result.mimeType, result.content);
-              this.conduit.sendMessage(msgId, '', result.format, imageUri);
-            } else if (result.format === 'svg') {
-              this.conduit.sendMessage(msgId, '', result.format, result.content);
-            } else {
-              const prc: Protocol = {id: msgId, message: result.content, content: '', format: result.format, signal: (persist ? 'Persistable' : ''), misc: result.misc};
-              this.conduit.send(prc);
-            }
-          }
-
-          followup = result.sequential;
-          if (followup) {
-            const nextPrompt = result.prompt;
-            userInput = nextPrompt + '\n\n';
-            let imageUri: string | undefined = undefined;
-            if (result.format === 'image') {
-              currentAttachments = [{ format: result.mimeType, content: result.content }];
-              imageUri = buildImageUri(result.mimeType, result.content);
-            } else {
-              userInput += result.content;
-              currentAttachments = undefined;
-            }
-
-            const promptLog = truncateLogContent(userInput);
-            logger.log(`Auto prompt: ${promptLog}`);
-            msgId = generateMessageId();
-            this.conduit.sendMessage(msgId, userInput, result.format, imageUri);
-          } else {
-            const logContent = truncateLogContent(result.content);
-            logger.log(`Result:\n${logContent}`);
-          }
-        } else {
-          followup = false;
-          if (result) {
-            const rsl = JSON.stringify(result)
-            logger.log(`Execution result: ${rsl}`);
-            const prc: Protocol = {id: msgId, message: rsl, content: '', format: '', signal: 'Persistable', misc: {}};
-            this.conduit.send(prc);
-          } else {
-            logger.log('Empty result');
-            this.conduit.sendMessage(msgId, 'No response');
-          }
-        }
       } // end of while (followup)
     } catch (err) {
       // A rejected turn (e.g. a throwing skill executor) must never be silent:
       // report it here instead of letting the rejection escape talk().
       const reason = err instanceof Error ? err.message : String(err);
       logger.log(`Task loop failed for ${this.modelName}: ${reason}`);
-      this.conduit.sendMessage(msgId, `Task failed: ${reason}`, 'md');
+      this.conduit.sendMessage(msgId, `Task failed: ${reason}`, 'md', undefined, this.session);
     } finally {
       // Runs on EVERY exit path: normal completion, user-requested stop, and a
       // thrown error. Snapshot the stop flag before clearing it so the epilogue
@@ -346,17 +415,113 @@ export class AxleAgent {
       // the UI the loop is no longer running (this disables the Stop button).
       stoppedByUser = this._stopRequested;
       this._stopRequested = false;
-      this.conduit.sendMessage('', 'idle', 'stop-state');
+      const idleSignal: Protocol = { id: '', message: 'idle', content: '', format: '', signal: 'state', misc: {}};
+      this.conduit.send(idleSignal)
     }
 
     // Only announce completion when the loop actually finished on its own.
     if (!stoppedByUser) {
+      // How many turns the user just went through: the LAST conversation of the
+      // active session is the one this loop appended to, because appendRequest
+      // and appendResponse always target the latest conversation. A session
+      // without a conversation yet reports 0 instead of throwing.
+      const conversations = this.session ? this.session.conversations : [];
+      const latest = conversations[conversations.length - 1];
+      const turns = latest ? latest.turns.length : 0;
       logger.log('The requested task is completed.');
-      this.conduit.sendMessage(msgId, 'The requested task is completed.');
+      this.conduit.sendMessage(msgId, `Conversation is completed in ${turns} turns.`);
     }
     userInput = '';
     msgId = '';
     followup = true;
+  }
+
+  private processActionCall(result: string | ExecutionResponse, msgId: string, followup: boolean, userInput: string, currentAttachments: Attachment[] | undefined) {
+    if (ExecutionResponse.isExecutionResponse(result)) {
+      logger.log(`continue: ${result.sequential}`);
+      const needPrint = result.print;
+      const persist = result.persist;
+      let imageUri: string | undefined = undefined;
+      if (needPrint && needPrint === true && result.content) {
+        if (result.format === 'image') {
+          imageUri = buildImageUri(result.mimeType, result.content);
+          this.conduit.sendMessage(msgId, '', result.format, imageUri, this.session);
+        } else if (result.format === 'svg') {
+          this.conduit.sendMessage(msgId, '', result.format, result.content, this.session);
+        } else {
+          const fmt = result.format ? result.format : 'md';
+          const prc: Protocol = { id: msgId, message: result.content, content: '', format: fmt, signal: (persist ? 'Persistable' : ''), misc: result.misc };
+          this.conduit.send(prc, this.session);
+        }
+      }
+
+      followup = result.sequential;
+      if (followup) {
+        const nextPrompt = result.prompt;
+        userInput = nextPrompt + '\n\n';
+        let imageUri: string | undefined = undefined;
+        if (result.format === 'image') {
+          currentAttachments = [{ format: result.mimeType, content: result.content }];
+          imageUri = buildImageUri(result.mimeType, result.content);
+        } else {
+          userInput += result.content;
+          currentAttachments = undefined;
+        }
+
+        // the auto prompt message belongs to the next turn, generate the new msg id and it will be recorded in next turn, here the message is not recorded.
+        msgId = generateMessageId();
+        this.conduit.sendMessage(msgId, userInput, result.format, imageUri);
+      }
+    } else {
+      followup = false;
+      if (result) {
+        const rsl = JSON.stringify(result);
+        const prc: Protocol = { id: msgId, message: rsl, content: '', format: 'md', signal: 'Persistable', misc: {} };
+        this.conduit.send(prc, this.session);
+      } else {
+        logger.log('Empty result');
+        this.conduit.sendMessage(msgId, 'No response', '', undefined, this.session);
+      }
+    }
+    return { msgId, followup, userInput, currentAttachments };
+  }
+
+  private async processLlmResponse(chatResult: ChatResult, msgId: string, response: string, attempt: number) {
+    if (chatResult.binary) {
+      const chatResultImageUri = buildImageUri('image/png', chatResult.binary);
+      this.conduit.sendMessage(msgId, '', 'image', chatResultImageUri, this.session);
+    }
+    const [textType, payload, text] = validate(response);
+    logger.log(`Response format: ${textType}`);
+
+    let result: ExecutionResponse | string | null = null;
+    if (textType === TextType.TRUNCATED_JSON) {
+      logger.log(`JSON response is truncated. attempt = ${attempt}. Truncated JSON:\n${response}`);
+      if (attempt < 3) {
+        const retryPrompt = 'The previous response is truncated, please regenerate the response and consider seperate the response into smaller pieces.';
+        result = new ExecutionResponse('', retryPrompt, true, false);
+        attempt += 1;
+      } else {
+        result = new ExecutionResponse('Unrecognized response', '', false, true);
+      }
+    } else if (textType === TextType.MALFORMATED_JSON) {
+      logger.log(`JSON response format is incorrect. attempt = ${attempt}. Malformed JSON:\n${response}`);
+      if (attempt < 3) {
+        const retryPrompt = 'The JSON format of the previous response is incorrect, please correct the JSON format and regenerate the response.';
+        result = new ExecutionResponse('', retryPrompt, true, false);
+        attempt += 1;
+      } else {
+        result = new ExecutionResponse('Unrecognized response', '', false, true);
+      }
+    } else if (textType === TextType.JSON || textType == TextType.TRAILING_JSON) {
+      result = await this.execute(payload, msgId) as ExecutionResponse | string;
+      if (text) {
+        this.conduit.sendMessage(msgId, `${text}`, 'md', undefined, this.session);
+      }
+    } else {
+      result = new ExecutionResponse(response, '', false, true, 'md', '', true);
+    }
+    return { result, attempt };
   }
 
   async execute(
@@ -375,7 +540,7 @@ export class AxleAgent {
       const action = actionJson?.action;
       const reasoning = actionJson?.thinking;
       if (reasoning) {
-        this.conduit.sendMessage(messageId, reasoning, "reasoning");
+        this.conduit.sendMessage(messageId, reasoning, "reasoning", undefined, this.session);
       }
       if (action in executors) {
         logger.log(`find executor for action ${action}`)
@@ -384,7 +549,14 @@ export class AxleAgent {
         // break this summary: JSON.stringify(undefined) returns the *value*
         // undefined, so the old `raw.length` threw a TypeError here and aborted
         // the whole turn before any message reached the UI.
-        const params = actionProps
+        // The full command is NOT crammed into the bubble any more: the bubble
+        // keeps a one-line caption and the whole name/value list travels as the
+        // `content` of an 'exec_action' message, which the UI reveals as a
+        // TOOLTIP on the bubble (see renderMessageInto). A single value is still
+        // cut at 300 characters - a command in a tooltip is useful, a 50KB one
+        // is not - and the cut is marked with a trailing '...'.
+        const ACTION_VALUE_MAX = 300;
+        const contentLines = actionProps
           .filter((p) => p != null && typeof p.name === 'string')
           .map((p) => {
             const raw =
@@ -393,11 +565,17 @@ export class AxleAgent {
                 : p.value === undefined
                   ? ''
                   : JSON.stringify(p.value) ?? '';
-            const value = raw.length > 10 ? `${raw.slice(0, 10)}...` : raw;
-            return `${JSON.stringify(p.name)}: ${JSON.stringify(value)}`;
-          })
-          .join(', ');
-        this.conduit.sendMessage(messageId, `Executing ${action} with params: [${params}]`);
+            const value =
+              raw.length > ACTION_VALUE_MAX ? `${raw.slice(0, ACTION_VALUE_MAX)}...` : raw;
+            return `${p.name}: ${value}`;
+          });
+        this.conduit.sendMessage(
+          messageId,
+          `Executing ${action}...`,
+          'exec_action',
+          contentLines.join('\n'),
+          this.session
+        );
         const executor = executors[action];
         try {
           const response: ExecutionResponse = await executor(jsonPayload, this.runtime);
@@ -406,7 +584,7 @@ export class AxleAgent {
           // A failing executor must never leave the UI waiting for a message.
           const reason = err instanceof Error ? err.message : String(err);
           logger.log(`executor ${action} failed: ${reason}`);
-          this.conduit.sendMessage(messageId, `Error executing ${action}: ${reason}`, 'md');
+          this.conduit.sendMessage(messageId, `Error executing ${action}: ${reason}`, 'md', undefined, this.session);
           return new ExecutionResponse(`Error executing ${action}: ${reason}`, '', false, true);
         }
       } else {
@@ -420,7 +598,8 @@ export class AxleAgent {
           let content = '';
           for (const k in props) {
             if (k === 'svg') {
-              this.conduit.sendMessage(messageId, '', 'svg', props[k]);
+              logger.log('receiving svg image...')
+              this.conduit.sendMessage(messageId, '', 'svg', props[k], this.session);
             } else {
               content += `### ${k}:\n\n${props[k]}\n\n`;
             }

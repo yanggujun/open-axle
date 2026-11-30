@@ -385,9 +385,12 @@ export function openFileEditor(options: FileEditorOptions): FileEditorHandle {
     // widens both columns at the same moment.
     lineNumbersMinChars: 3,
     // The gap between the numbers and the text. The vim rows carry the same
-    // 8px of left padding (.vim-pane-line), which is what PAD_X in
-    // src/vimTextPane.ts positions the cursor with.
-    lineDecorationsWidth: 8,
+    // 12px of left padding (.vim-pane-line), which is what PAD_X in
+    // src/vimTextPane.ts positions the cursor with, and the gutter's own
+    // box-shadow repeats the same 12px so the gap survives horizontal panning.
+    // All three numbers move together: a value here that the vim side does not
+    // share shifts the text sideways the moment VIM VIEW is toggled.
+    lineDecorationsWidth: 12,
     // Neither column exists in the vim view, so leaving them on would push the
     // text - and the gutter with it - sideways every time VIM VIEW is toggled.
     glyphMargin: false,

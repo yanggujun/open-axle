@@ -47,9 +47,8 @@ When the skill is triggered, the LLM must:
 
 ## Required JSON Output Schema
 
-The LLM's response MUST be a pure JSON string with no code blocks.
+The LLM's response MUST be a pure JSON string with no code fence.
 
-```
 {
   "action": "run_command",
   "thinking": "<ai-thinking-trace>",
@@ -66,7 +65,6 @@ The LLM's response MUST be a pure JSON string with no code blocks.
     { "name": "description", "value": "" }
   ]
 }
-```
 
 ### Field Rules
 
@@ -130,7 +128,6 @@ User Prompt
 **User:** "Run `ls -la` in the current directory."
 
 **LLM emits:**
-```
 {
   "action": "run_command",
   "thinking": "User wants to list files in the current directory.",
@@ -144,13 +141,11 @@ User Prompt
     { "name": "description", "value": "List directory contents" }
   ]
 }
-```
 
 ### Example 2: Simple shell command (Windows Command Prompt)
 **User:** "Run `dir /w` in the current directory."
 
 **LLM emits:**
-```
 {
   "action": "run_command",
   "thinking": "User wants to list files in the current directory using Windows Command Prompt.",
@@ -164,13 +159,11 @@ User Prompt
     { "name": "description", "value": "List directory contents wide format" }
   ]
 }
-```
 
 ### Example 3: Simple shell command (Windows PowerShell)
 **User:** "Run `Get-ChildItem` in the current directory."
 
 **LLM emits:**
-```
 {
   "action": "run_command",
   "thinking": "User wants to list files using PowerShell.",
@@ -184,13 +177,11 @@ User Prompt
     { "name": "description", "value": "List directory contents via PowerShell" }
   ]
 }
-```
 
 ### Example 4: Command with custom working directory
 **User:** "Run `make build` in the `projects/myapp` directory."
 
 **LLM emits:**
-```
 {
   "action": "run_command",
   "thinking": "User wants to build the project from a specific directory.",
@@ -204,13 +195,11 @@ User Prompt
     { "name": "description", "value": "Build the project" }
   ]
 }
-```
 
 ### Example 5: Command with environment variables
 **User:** "Run `echo $MY_VAR` with MY_VAR=hello."
 
 **LLM emits:**
-```
 {
   "action": "run_command",
   "thinking": "User wants to run a command with custom environment variables.",
@@ -224,13 +213,11 @@ User Prompt
     { "name": "description", "value": "Test environment variable" }
   ]
 }
-```
 
 ### Example 6: Long-running command with timeout
 **User:** "Run `sleep 60` but timeout after 10 seconds."
 
 **LLM emits:**
-```
 {
   "action": "run_command",
   "thinking": "User wants a command that might take long, with a short timeout.",
@@ -244,7 +231,6 @@ User Prompt
     { "name": "description", "value": "Test timeout" }
   ]
 }
-```
 
 ## Safety Guidelines
 

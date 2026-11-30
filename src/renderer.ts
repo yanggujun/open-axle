@@ -21,6 +21,7 @@ import { generateMessageId } from './common/id';
 import {
   registerRightTab,
   openRightTab,
+  refreshRightTab,
   initRightWorkspace,
   handleRightWorkspaceResize,
   collapseRightWorkspace,
@@ -28,7 +29,9 @@ import {
 } from './rightWorkspace';
 import { LOGS_TAB_ID, buildLogView } from './logView';
 import { FILES_TAB_ID, buildFilesView, refreshFiles, setFilesModelName, setFilesChangeDirHandler, setFilesSetDirHandler, setFilesInsertToChatHandler, getFilesHighlightedFolder } from './filesTab';
-import { setViewSpaceModelName } from './viewSpace';
+import { SESSIONS_TAB_ID, buildSessionsView, setSessionsModelName } from './sessionsTab';
+import { attachHoverTip, textTipRows } from './hoverTip';
+import { setViewSpaceModelName, closeViewSpace } from './viewSpace';
 import {
   createAttachmentState,
   registerAttachment,
@@ -45,13 +48,18 @@ import { renderDiffInto } from './diffView';
 
 /**
  * Destination for a 'Save' action taken from the chat log or an image preview:
- * the folder currently HIGHLIGHTED in the Files tab, expressed the way the main
- * process parses paths.
+ * the folder pointed at by the HIGHLIGHT in the Files tab, expressed the way the
+ * main process parses paths.
  *
- * Returns undefined when nothing is highlighted (or a FILE is), which leaves the
- * save handlers using the agent's working directory exactly as before. The
- * `only` filter lets the image flow ask for a LOCAL folder, because saving an
- * image over SFTP is not supported: a remote highlight then simply falls back.
+ * A highlighted FOLDER means that folder. A highlighted FILE means the folder
+ * that CONTAINS it - the user has already pointed at where the file lives, so
+ * requiring a folder row to be selected separately only made the button ignore
+ * the highlight (see getFilesHighlightedFolder in src/filesTab.ts).
+ *
+ * Returns undefined when nothing is highlighted, which leaves the save handlers
+ * using the agent's working directory exactly as before. The `only` filter lets
+ * the image flow ask for a LOCAL folder, because saving an image over SFTP is
+ * not supported: a remote highlight then simply falls back.
  */
 function highlightedSaveTarget(only?: 'local' | 'remote'): string | undefined {
   const folder = getFilesHighlightedFolder();
@@ -83,7 +91,7 @@ interface AxleBroadcast {
   /**
    * Conduit Protocol `id`: the uuid of the message that produced this
    * broadcast, stamped onto the bubble as `data-message-id`. Empty for
-   * non-conversational messages (e.g. the 'running' / 'idle' stop-state).
+   * non-conversational messages (e.g. the 'running' / 'idle' state).
    */
   id?: string;
   message: string;
@@ -187,7 +195,7 @@ interface Workspace {
   attachments: AttachmentState;
   /**
    * Floating up-arrow button in the bottom-right corner of the chat window.
-   * It is shown once a stop-state broadcast is received. Each click jumps to
+   * It is shown once a state broadcast is received. Each click jumps to
    * the NEWEST user message and then one user message further up.
    */
   scrollToUserBtn: HTMLButtonElement;
@@ -197,6 +205,17 @@ interface Workspace {
    * together with the up arrow.
    */
   scrollToUserDownBtn: HTMLButtonElement;
+  /**
+   * Floating button that jumps STRAIGHT to the FIRST message on screen.
+   *
+   * Unlike the up/down pair, which WALK the USER's messages one at a time, these
+   * two move to an end of the whole conversation - assistant replies, tool output
+   * and errors included - in one click. They are shown and hidden together with
+   * the pair.
+   */
+  scrollToFirstMsgBtn: HTMLButtonElement;
+  /** Floating button that jumps STRAIGHT to the LAST message on screen. */
+  scrollToLastMsgBtn: HTMLButtonElement;
   /**
    * Index of the user message the floating arrows are currently sitting on,
    * or -1 when no message has been visited since the walk was reset.
@@ -435,6 +454,21 @@ function forgetMessageReveal(log: HTMLElement): void {
   messageRevealQueues.delete(log);
 }
 
+/**
+ * Reveal the full command of an 'exec_action' bubble while the pointer is over
+ * it, or focus is inside it.
+ *
+ * The panel itself lives in src/hoverTip.ts, shared with the session turn
+ * tooltip in sessionsTab.ts so the two look and behave identically: it is
+ * interactive while shown, which lets the pointer travel onto it to read,
+ * highlight and copy the command, and a live selection keeps it on screen.
+ * `textTipRows` splits the one-property-per-line content into a quiet name and
+ * a bold value, which a single textContent dump could not style.
+ */
+function attachExecActionTooltip(msgDiv: HTMLElement, text: string): void {
+  attachHoverTip(msgDiv, () => textTipRows(text));
+}
+
 function renderMessageInto(
   log: HTMLElement,
   type: string,
@@ -446,13 +480,24 @@ function renderMessageInto(
   messageId = ''
 ): void {
   const msgDiv = document.createElement('div');
-  msgDiv.className = `message ${type}${format === 'reasoning' ? ' reasoning' : ''}${format === 'diff' ? ' diff' : ''}`;
+  msgDiv.className = `message ${type}${format === 'reasoning' ? ' reasoning' : ''}${format === 'diff' ? ' diff' : ''}${format === 'exec_action' ? ' exec-action' : ''}`;
   // The id travels with the bubble as a data attribute: it ties the rendered
   // message back to the turn (and the conversation-history entry) that
   // produced it. Non-conversational messages have no id and get none.
   if (messageId) {
     msgDiv.dataset.messageId = messageId;
   }
+  // An 'exec_action' bubble keeps a one-line caption ('Executing <action>') and
+  // hides the full name/value command behind a STYLED tooltip, revealed on
+  // hover (see attachExecActionTooltip). The payload already had each value
+  // capped at 300 characters and marked with a trailing '...' by the agent, so
+  // no truncation happens here.
+  //
+  // The text is captured into a LOCAL now, before the innerHTML assignment a
+  // few lines below: that assignment replaces every child of the bubble, so a
+  // node attached beforehand would simply disappear.
+  const execActionTooltip =
+    format === 'exec_action' && typeof misc?.content === 'string' ? misc.content : '';
   const time = new Date().toLocaleTimeString();
 
   // A 'diff' message (a successful change_file operation) carries the file
@@ -479,9 +524,16 @@ function renderMessageInto(
   // send path reads `log.lastElementChild` right after this call.
   enqueueMessage(log, msgDiv, type === 'user');
 
+  // An 'exec_action' bubble shows only its caption in the body; the full
+  // name/value command is revealed by a styled tooltip on hover (or keyboard
+  // focus). Ordinary messages carry no tooltip text and are left alone.
+  if (execActionTooltip) {
+    attachExecActionTooltip(msgDiv, execActionTooltip);
+  }
+
   // NOTE: the pair DELETE button is deliberately NOT attached here. Like the
   // collapse toggle it only becomes available once the turn is finished (the
-  // stop-state branch of handleResponse grants it), because deleting a pair
+  // state branch of handleResponse grants it), because deleting a pair
   // mid-stream would pull the conversation out from under the running loop.
 
   // Original text on the LEFT, new text on the RIGHT, differing lines and
@@ -784,6 +836,48 @@ const DOUBLE_UP_ARROW_SVG =
   '</svg>';
 
 /**
+ * The Send button's two glyphs: a paper-plane for 'send' and a filled square
+ * for 'stop'.
+ *
+ * Both are drawn with `currentColor`, so the button's own colour rules
+ * (.send-btn, .send-btn:disabled, .send-btn.stop-mode in styles.css) still
+ * decide the tint - the icons carry no colour of their own. The button used to
+ * spell out 'Send' / 'Stop', which made it as wide as the word and unable to
+ * keep a one-line height; a square icon button can, which is what lets it line
+ * up with the text box no matter how tall the box grows.
+ */
+const SEND_ARROW_SVG =
+  '<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" focusable="false" ' +
+  'fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">' +
+  '<path d="M4 12 L20 4 L14 20 L11.5 13.5 Z"/>' +
+  '<path d="M11.5 13.5 L20 4"/>' +
+  '</svg>';
+
+const STOP_SVG =
+  '<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" focusable="false" ' +
+  'fill="currentColor" stroke="none">' +
+  '<rect x="7" y="7" width="10" height="10" rx="1.5"/>' +
+  '</svg>';
+
+/**
+ * Put the Send button into its sending or stopping state.
+ *
+ * MODULE SCOPE on purpose: the state broadcast is handled outside
+ * buildWorkspace (one handler serves every panel), so a helper nested in the
+ * workspace builder would not be reachable from there. Everything the swap
+ * touches lives on the button element itself - icon, `stop-mode` tint and the
+ * tooltip/aria label - so no per-panel state is needed and the call is
+ * idempotent.
+ */
+function applySendButtonMode(btn: HTMLButtonElement, running: boolean): void {
+  btn.innerHTML = running ? STOP_SVG : SEND_ARROW_SVG;
+  btn.classList.toggle('stop-mode', running);
+  const label = running ? 'Stop the running task loop' : 'Send the message';
+  btn.title = label;
+  btn.setAttribute('aria-label', label);
+}
+
+/**
  * Inline SVG glyphs of the chat-input tool buttons. The text labels these
  * buttons used to carry ('Get Skills', 'Reload', 'Clear') moved into their
  * tooltips so the chat input keeps a single compact icon row. They use
@@ -803,14 +897,27 @@ const ICON_RELOAD =
   '<path d="M20 4 V9 H15"/>' +
   '</svg>';
 
+// A BROOM, not a bin: the button CLEARS the log by sweeping it away, and the
+// sweeping metaphor is what the row's neighbours already use (a reload arrow, a
+// skills book). Drawn to the same conventions as the glyphs above - 24x24
+// viewBox rendered at 16px, fill:none, stroke currentColor at 1.8 with round
+// caps - so hover and disabled colours come from CSS like every other icon.
+//
+// The HEAD is deliberately large and fanned, filling most of the box: an earlier
+// version drew a slim parallelogram in the lower-left third, which at 16px read
+// as a pen rather than a broom. Here the head runs from a narrow cuff (top edge
+// ~5 units wide) down to a wide sweep (~8.5 units, bottom-left corner at 2,16),
+// the CUFF overshoots the head on both sides so the binding is unmistakable, and
+// three separators divide the bristles.
 const ICON_CLEAR =
   '<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false" ' +
   'fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">' +
-  '<path d="M4 7 H20"/>' +
-  '<path d="M9 7 V4.8 A0.8 0.8 0 0 1 9.8 4 H14.2 A0.8 0.8 0 0 1 15 4.8 V7"/>' +
-  '<path d="M6.3 7 L7.2 19.2 A1.9 1.9 0 0 0 9.1 21 H14.9 A1.9 1.9 0 0 0 16.8 19.2 L17.7 7"/>' +
-  '<path d="M10.2 11 V17"/>' +
-  '<path d="M13.8 11 V17"/>' +
+  '<path d="M21 3 L12.3 11.7"/>' +
+  '<path d="M9.6 9.6 L14.4 14.4"/>' +
+  '<path d="M10.2 10.2 L13.8 13.8 L8 22 L2 16 Z"/>' +
+  '<path d="M10.9 10.9 L3.2 17.2"/>' +
+  '<path d="M12 12 L5 19"/>' +
+  '<path d="M13.1 13.1 L6.8 20.8"/>' +
   '</svg>';
 
 /**
@@ -844,6 +951,10 @@ function scrollLogToElement(log: HTMLElement, el: HTMLElement): void {
 function hideScrollToUser(ws: Workspace): void {
   ws.scrollToUserBtn.classList.add('hidden');
   if (ws.scrollToUserDownBtn) ws.scrollToUserDownBtn.classList.add('hidden');
+  // The first/last pair belongs to the SAME control: it appears and disappears
+  // with the walk arrows, so every path that hides one hides all four.
+  if (ws.scrollToFirstMsgBtn) ws.scrollToFirstMsgBtn.classList.add('hidden');
+  if (ws.scrollToLastMsgBtn) ws.scrollToLastMsgBtn.classList.add('hidden');
   ws.userJumpIndex = -1;
 }
 
@@ -859,6 +970,10 @@ function showScrollToUser(ws: Workspace): void {
   ws.userJumpIndex = -1;
   ws.scrollToUserBtn.classList.remove('hidden');
   if (ws.scrollToUserDownBtn) ws.scrollToUserDownBtn.classList.remove('hidden');
+  // All four are one control: reveal the pair that jumps to an end alongside
+  // the pair that walks, never one without the other.
+  if (ws.scrollToFirstMsgBtn) ws.scrollToFirstMsgBtn.classList.remove('hidden');
+  if (ws.scrollToLastMsgBtn) ws.scrollToLastMsgBtn.classList.remove('hidden');
 }
 
 /**
@@ -866,7 +981,7 @@ function showScrollToUser(ws: Workspace): void {
  * message, the next one on the message before it, and so on. The walk stops at
  * the oldest message (it stays there and the button stays visible); the cursor
  * is only reset when the buttons are hidden again (new send / logout of the
- * stop-state) or when a fresh stop-state arrives.
+ * state) or when a fresh state arrives.
  *
  * The cursor is SHARED with the down arrow (see jumpToUserMessageDown), so the
  * two buttons walk one single sequence of user messages instead of each keeping
@@ -898,7 +1013,7 @@ function jumpToUserMessage(ws: Workspace): void {
  * jumpToUserMessage: the first click lands on the OLDEST user message, the next
  * one on the message after it, and so on toward the newest. The walk stops at
  * the newest message (it stays there and the button stays visible); the cursor
- * is only reset when the buttons are hidden again or when a fresh stop-state
+ * is only reset when the buttons are hidden again or when a fresh state
  * arrives.
  *
  * It moves the SAME cursor as the up arrow, so pressing it after walking up
@@ -920,10 +1035,69 @@ function jumpToUserMessageDown(ws: Workspace): void {
   scrollLogToElement(ws.chatLog, target);
 
   // Same flash treatment as the up arrow, so both directions feel identical.
+  flashJumpTarget(target);
+}
+
+/**
+ * Flash a jump target so the message that was landed on is easy to follow.
+ *
+ * Shared by all four jump buttons: the animation is restarted by reading
+ * offsetWidth between the class removal and re-addition, which is what makes a
+ * second jump to the SAME message flash again instead of doing nothing.
+ */
+function flashJumpTarget(target: HTMLElement): void {
   target.classList.remove('user-jump-flash');
   void target.offsetWidth; // restart the CSS animation
   target.classList.add('user-jump-flash');
   window.setTimeout(() => target.classList.remove('user-jump-flash'), 1400);
+}
+
+/**
+ * EVERY message in the log, OLDEST first, whoever wrote it.
+ *
+ * userMessagesOf() narrows this to the user's own bubbles, which is what the
+ * WALK arrows need. The end arrows are different: they move to the beginning or
+ * the end of the conversation as it is shown, so they must see assistant
+ * replies, tool output and error bubbles too.
+ */
+function messagesOf(log: HTMLElement): HTMLElement[] {
+  return Array.from(log.querySelectorAll('.message')) as HTMLElement[];
+}
+
+/**
+ * Jump to the FIRST message on screen - the top of the conversation.
+ *
+ * This is the whole log, not the first USER message: reaching the top of a long
+ * conversation should not depend on who happened to speak first. The walk
+ * arrows' cursor (userJumpIndex) is deliberately left alone, because it indexes
+ * the USER-message array and moving it from here would send those arrows
+ * somewhere unrelated.
+ */
+function jumpToFirstMessage(ws: Workspace): void {
+  const messages = messagesOf(ws.chatLog);
+  if (messages.length === 0) {
+    hideScrollToUser(ws);
+    return;
+  }
+  const target = messages[0];
+  scrollLogToElement(ws.chatLog, target);
+  flashJumpTarget(target);
+}
+
+/**
+ * Jump to the LAST message on screen - the bottom of the conversation, whoever
+ * wrote it. The mirror of jumpToFirstMessage, and again independent of the walk
+ * arrows' user-message cursor.
+ */
+function jumpToLastMessage(ws: Workspace): void {
+  const messages = messagesOf(ws.chatLog);
+  if (messages.length === 0) {
+    hideScrollToUser(ws);
+    return;
+  }
+  const target = messages[messages.length - 1];
+  scrollLogToElement(ws.chatLog, target);
+  flashJumpTarget(target);
 }
 
 /**
@@ -1013,7 +1187,7 @@ function attachDeleteButtonTo(log: HTMLElement, msgDiv: HTMLElement, modelName?:
 
 /**
  * Ensure a bubble owns its delete button when it has a message id. Bubbles
- * without an id (stop-state signals, notes) are left untouched.
+ * without an id (state signals, notes) are left untouched.
  */
 function attachDeleteButton(log: HTMLElement, msgDiv: HTMLElement, modelName?: string): void {
   if (!msgDiv.dataset.messageId) return;
@@ -1024,7 +1198,7 @@ function attachDeleteButton(log: HTMLElement, msgDiv: HTMLElement, modelName?: s
  * Grant the pair delete button to EVERY bubble in the log that carries a
  * message id.
  *
- * Called when a turn finishes (the idle stop-state), never while it streams:
+ * Called when a turn finishes (the idle state), never while it streams:
  * a request/response pair is only deletable once the conversation is at rest.
  * Rendered bubbles are never finished before then, so one sweep covers the
  * whole turn - all of its bubbles share the message id, and the button is
@@ -1092,6 +1266,19 @@ function attachShrinkButtonTo(log: HTMLElement, userMsg: HTMLElement): void {
   const expand = (): void => {
     for (const el of collapsedEls) el.classList.remove('msg-collapsed');
     collapsedEls = [];
+    // Sweep the block by POSITION as well. Messages that arrived after the
+    // collapse were hidden by foldTailIntoCollapsedBlock, so they never entered
+    // collapsedEls; without this second pass they would stay hidden after the
+    // note is gone, leaving bubbles the user cannot reach.
+    const sweep = Array.from(log.children) as HTMLElement[];
+    const from = sweep.indexOf(userMsg);
+    if (from >= 0) {
+      for (let i = from + 1; i < sweep.length; i++) {
+        const el = sweep[i];
+        if (el.classList.contains('message') && el.classList.contains('user')) break;
+        el.classList.remove('msg-collapsed');
+      }
+    }
     if (note) {
       note.remove();
       note = null;
@@ -1124,7 +1311,11 @@ function attachShrinkButtonTo(log: HTMLElement, userMsg: HTMLElement): void {
     // a click, so nothing can be lost behind a collapsed block.
     note = document.createElement('div');
     note.className = 'msg-collapsed-note';
-    note.textContent = collected.length + (collected.length === 1 ? ' message collapsed' : ' messages collapsed');
+    // The note carries the block's LAST message instead of a bare count, so a
+    // folded turn still shows how it ended. collapsedLabelFor falls back to the
+    // count when no bubble in the block carries text, which keeps image-only or
+    // empty blocks meaningful.
+    note.textContent = collapsedLabelFor(collected);
     note.title = 'Click to show the collapsed messages';
     note.addEventListener('click', () => expand());
     userMsg.insertAdjacentElement('afterend', note);
@@ -1138,6 +1329,86 @@ function attachShrinkButtonTo(log: HTMLElement, userMsg: HTMLElement): void {
     if (collapsedEls.length > 0) expand();
     else collapse();
   });
+}
+
+/**
+ * One-line, length-clipped summary of a message bubble's text.
+ *
+ * The collapse note is a single-line affordance, so any multi-paragraph body
+ * (markdown, tool output, JSON) is flattened to one line and clipped. Clipping
+ * rather than wrapping is deliberate: the note must not grow with the message
+ * it stands for, otherwise collapsing a long turn saves nothing.
+ */
+function summarizeMessageText(msgDiv: HTMLElement, maxLen = 160): string {
+  const body = msgDiv.querySelector(':scope > .message-body') as HTMLElement | null;
+  const raw = (body ? body.textContent : msgDiv.textContent) ?? '';
+  const oneLine = raw.replace(/\s+/g, ' ').trim();
+  if (oneLine.length <= maxLen) {
+    return oneLine;
+  }
+  return oneLine.slice(0, maxLen - 1).trimEnd() + '\u2026';
+}
+
+/**
+ * Label for a collapsed block: the LAST message that carries text.
+ *
+ * Walking backwards means the note always names how the turn ENDED (e.g.
+ * 'Conversation is completed in 3 turns.') rather than how it started. Bubbles
+ * without text - an image bubble, an empty state bubble - are skipped so they
+ * cannot blank the label; when nothing in the block has text at all, the old
+ * count wording is kept as the fallback.
+ */
+function collapsedLabelFor(els: HTMLElement[]): string {
+  for (let i = els.length - 1; i >= 0; i--) {
+    const text = summarizeMessageText(els[i]);
+    if (text) {
+      return text;
+    }
+  }
+  return els.length === 1 ? '1 message collapsed' : els.length + ' messages collapsed';
+}
+
+/**
+ * Fold away the reply block of EVERY user message that still has one open,
+ * exactly as a click on that message's own collapse toggle would.
+ *
+ * Called when a NEW turn starts streaming. Folding the accumulated history at
+ * that moment keeps the log readable as turns pile up, while the turn that just
+ * FINISHED stays expanded until the next turn supersedes it - collapsing on
+ * completion would hide the very answer the user is waiting for.
+ *
+ * Why this CLICKS the button instead of repeating the DOM walk: the collapse
+ * logic and its state (collapsedEls, note) live in the closure created by
+ * attachShrinkButtonTo. Clicking the button is the only way to drive that one
+ * implementation, so there is a single source of truth and no chance of the
+ * closure's state drifting away from the classes on screen.
+ *
+ * The state guard is REQUIRED, not defensive noise:
+ *   - the click handler TOGGLES, so clicking an already-collapsed block would
+ *     EXPAND it (the opposite of what the caller wants);
+ *   - calling collapse() a second time would collect the same bubbles again
+ *     and insert a SECOND 'N messages collapsed' note.
+ * Only an expanded block ('\u2212') is therefore clicked. A block the user has
+ * manually collapsed is left alone, and because the idle signal fires once per
+ * turn, a block the user re-expands afterwards is never re-collapsed by a later
+ * turn - by then the NEWEST user message is a different bubble.
+ */
+function collapseAllReplies(log: HTMLElement): void {
+  for (const userMsg of userMessagesOf(log) as HTMLElement[]) {
+    const btn = (
+      userMsg.querySelector(':scope > .message-top-actions > .message-shrink-btn') ||
+      userMsg.querySelector(':scope > .message-shrink-btn')
+    ) as HTMLButtonElement | null;
+    // No toggle means nothing to fold. The NEWEST user message only earns its
+    // toggle once its own turn finishes, which is what keeps the turn that just
+    // completed expanded while it streams no longer, and an image-only user
+    // message never gets a toggle at all.
+    if (!btn) continue;
+    // Already folded: the handler toggles, so a blind click would EXPAND it.
+    // Skipping keeps this idempotent and leaves a hand-collapsed block alone.
+    if (btn.textContent !== '\u2212') continue;
+    btn.click();
+  }
 }
 
 /**
@@ -1165,7 +1436,7 @@ function buildWorkspace(model: ModelConfig): Workspace {
   btnReload.type = 'button';
   btnReload.className = 'tool-btn';
   btnReload.innerHTML = ICON_RELOAD;
-  btnReload.title = 'Reload the conversation';
+  btnReload.title = 'Reload skills (re-read the skills folder)';
 
   const btnClear = document.createElement('button');
   btnClear.type = 'button';
@@ -1212,7 +1483,7 @@ function buildWorkspace(model: ModelConfig): Workspace {
   chatLog.className = 'chat-log';
   chatLogWrap.appendChild(chatLog);
 
-  // Floating up-arrow button (hidden until a stop-state broadcast arrives).
+  // Floating up-arrow button (hidden until a state broadcast arrives).
   const scrollToUserBtn = document.createElement('button');
   scrollToUserBtn.type = 'button';
   scrollToUserBtn.className = 'chat-log-scroll-btn hidden';
@@ -1231,11 +1502,42 @@ function buildWorkspace(model: ModelConfig): Workspace {
   scrollToUserDownBtn.innerHTML = DOWN_ARROW_SVG;
   chatLogWrap.appendChild(scrollToUserDownBtn);
 
+  // Second row of the same control: jump STRAIGHT to an end of the log.
+  //
+  // The pair above WALKS the user's messages one at a time, which is right for
+  // reading a conversation in order but slow for a long one. These two move to
+  // the first or last user message in a single click. Double-chevron glyphs
+  // distinguish 'go to the end' from 'take one step'.
+  const scrollToFirstMsgBtn = document.createElement('button');
+  scrollToFirstMsgBtn.type = 'button';
+  scrollToFirstMsgBtn.className = 'chat-log-scroll-btn chat-log-scroll-btn-first hidden';
+  scrollToFirstMsgBtn.title = 'Jump to the first message';
+  scrollToFirstMsgBtn.innerHTML =
+    '<svg viewBox=\"0 0 16 16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.6\"' +
+    ' stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\">' +
+    '<path d=\"M4 13 L8 9 L12 13\"/>' +
+    '<path d=\"M4 8 L8 4 L12 8\"/>' +
+    '</svg>';
+  chatLogWrap.appendChild(scrollToFirstMsgBtn);
+
+  const scrollToLastMsgBtn = document.createElement('button');
+  scrollToLastMsgBtn.type = 'button';
+  scrollToLastMsgBtn.className = 'chat-log-scroll-btn chat-log-scroll-btn-last hidden';
+  scrollToLastMsgBtn.title = 'Jump to the last message';
+  scrollToLastMsgBtn.innerHTML =
+    '<svg viewBox=\"0 0 16 16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.6\"' +
+    ' stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\">' +
+    '<path d=\"M4 3 L8 7 L12 3\"/>' +
+    '<path d=\"M4 8 L8 12 L12 8\"/>' +
+    '</svg>';
+  chatLogWrap.appendChild(scrollToLastMsgBtn);
+
   panel.appendChild(chatLogWrap);
 
   // Input area (chat box). It is a vertical stack: a compact row of ICON
-  // TOOL buttons across the top-left, then the text box with the Send button.
-  // The old 'controls' bar was removed entirely.
+  // TOOL buttons aligned to the top-RIGHT, then the text box with the Send
+  // button (and, trailing it, the tools toggle). The old 'controls' bar was
+  // removed entirely.
   const inputArea = document.createElement('div');
   inputArea.className = 'input-area';
 
@@ -1268,7 +1570,7 @@ function buildWorkspace(model: ModelConfig): Workspace {
   const inputRow = document.createElement('div');
   inputRow.className = 'input-row';
 
-  // Tools toggle: a double-up-arrow sitting at the LEFT of the chat input box.
+  // Tools toggle: a double-up-arrow sitting to the RIGHT of the Send button.
   // The icon tool row above starts COLLAPSED, so this button is the only way to
   // reveal it; clicking it again hides the row and leaves just the arrow (and
   // the text box) behind. aria-expanded + the title keep the state announced.
@@ -1303,20 +1605,142 @@ function buildWorkspace(model: ModelConfig): Workspace {
     btnToggleTools.title = 'Hide tools';
   };
 
+  /**
+   * Close the tool row, keeping the toggle button's class / aria-expanded /
+   * title in sync. Mirror image of expandTools(); also idempotent, so callers
+   * may invoke it unconditionally.
+   */
+  const collapseTools = (): void => {
+    if (inputTools.classList.contains('collapsed')) return;
+    inputTools.classList.add('collapsed');
+    btnToggleTools.classList.remove('expanded');
+    btnToggleTools.setAttribute('aria-expanded', 'false');
+    btnToggleTools.title = 'Show tools';
+  };
+
+  // How long the tool row stays open after one of its buttons is clicked
+  // before it folds itself away again (milliseconds).
+  const TOOLS_AUTO_COLLAPSE_DELAY = 5000;
+
+  // Pending auto-collapse timer id, or null when no countdown is running.
+  let toolsAutoCollapseTimer: number | null = null;
+
+  /** Drop any pending auto-collapse so the row stays open. */
+  const cancelToolsAutoCollapse = (): void => {
+    if (toolsAutoCollapseTimer !== null) {
+      window.clearTimeout(toolsAutoCollapseTimer);
+      toolsAutoCollapseTimer = null;
+    }
+  };
+
+  /**
+   * (Re)start the auto-collapse countdown. Called on every tool-button click, so
+   * repeated clicks PUSH the deadline out instead of stacking timers. The
+   * callback clears its own id and bails out when the panel is no longer in the
+   * document (the workspace may have been removed while it was pending), which
+   * keeps a torn-down tab from keeping a stale timer alive.
+   */
+  const scheduleToolsAutoCollapse = (): void => {
+    cancelToolsAutoCollapse();
+    toolsAutoCollapseTimer = window.setTimeout(() => {
+      toolsAutoCollapseTimer = null;
+      if (!inputTools.isConnected) return;
+      collapseTools();
+    }, TOOLS_AUTO_COLLAPSE_DELAY);
+  };
+
+  // Auto-collapse trigger: clicking ANY tool button in the row except the
+  // attachment button. The attachment button owns a popover -- folding the row
+  // away underneath it would yank that popover out of sight -- so it is
+  // explicitly excluded (by identity AND by its .attachment-btn class, since it
+  // does not carry .tool-btn anyway). Delegation is used so that buttons added
+  // to the row later are covered without extra wiring.
+  inputTools.addEventListener('click', (e: MouseEvent) => {
+    const target = e.target as HTMLElement | null;
+    const toolBtn = target ? target.closest('.tool-btn') : null;
+    if (!toolBtn) return;
+    if (toolBtn === attachment.button || toolBtn.classList.contains('attachment-btn')) return;
+    expandTools();
+    scheduleToolsAutoCollapse();
+  });
+
+  // A manual hide via the toggle button also cancels the countdown: the row is
+  // already gone, so the pending timer has nothing left to do.
+  btnToggleTools.addEventListener('click', () => {
+    cancelToolsAutoCollapse();
+  });
+
   const messageInput = document.createElement('textarea');
-  messageInput.placeholder = 'Type a message...';
-  messageInput.rows = 3;
+  // The placeholder names the new-line key because Enter SENDS (see the
+  // keydown handler below) and a box that starts at one line gives no other
+  // hint that a multi-line draft is possible. SHIFT+Enter is what the handler
+  // leaves to the browser: it is the only combination that inserts a newline,
+  // which is why it is the one advertised - Ctrl+Enter is not bound at all.
+  messageInput.placeholder = 'Type a message... (Shift+Enter for a new line)';
+  // ONE row, so an empty box is exactly one line tall. autoGrowInput() below
+  // raises it as the text wraps; nothing needs the old three-line default.
+  messageInput.rows = 1;
+
+  /**
+   * Resize the text box to fit its content, from one line up to a ceiling.
+   *
+   * The box grows BOTTOM-TO-TOP in practice because .input-area is the last
+   * child of the panel: the chat log above it is the flexible one, so an extra
+   * row of input takes its height from the log rather than pushing the input
+   * down. Nothing here has to scroll the viewport - the layout does it.
+   *
+   * The CEILING is a fraction of the WINDOW, not a hard-coded pixel count, so
+   * the compose box scales with the app rather than with this pane: it stops at
+   * 65% of the window height (and never below one line, so a tiny window still
+   * shows a usable box). Past that point the box stops growing and scrolls
+   * internally.
+   */
+  const autoGrowInput = (): void => {
+    // Reset first: scrollHeight is the CONTENT height, but measuring it while
+    // an old explicit height is still applied never lets the box SHRINK.
+    messageInput.style.height = 'auto';
+    // scrollHeight excludes the borders while `style.height` (border-box, see
+    // .input-row textarea in styles.css) includes them, so the borders are
+    // added explicitly. Without this the box is always 2px shorter than its
+    // own content and keeps a scrollbar visible even on a single line.
+    const styles = window.getComputedStyle(messageInput);
+    const borderY =
+      (parseFloat(styles.borderTopWidth) || 0) + (parseFloat(styles.borderBottomWidth) || 0);
+    const content = messageInput.scrollHeight + borderY;
+    const oneLine = messageInput.offsetHeight;
+    // The ceiling: 65% of the WINDOW, so the composer still leaves the
+    // conversation visible above it while a long draft gets real room. Floored
+    // at one line so a very short window still shows a usable box instead of a
+    // sliver.
+    const maxHeight = Math.max(oneLine, Math.round(window.innerHeight * 0.65));
+    const next = Math.min(content, maxHeight);
+    messageInput.style.height = next + 'px';
+    // Only once it has hit the ceiling does the box scroll inside itself;
+    // otherwise every keystroke would flash a scrollbar while it grows.
+    messageInput.style.overflowY = content > maxHeight ? 'auto' : 'hidden';
+  };
+
+  messageInput.addEventListener('input', autoGrowInput);
+  // A window resize changes the ceiling, so the box is re-measured (and
+  // re-capped) when the window changes size.
+  window.addEventListener('resize', autoGrowInput);
+
   const btnSend = document.createElement('button');
-  btnSend.textContent = 'Send';
   // Tag the Send button with a dedicated class. Its disabled appearance is
   // defined by the `.send-btn:disabled` rule in styles.css; because setting
   // the button's `disabled` property reflects to the `disabled` attribute,
   // that rule takes effect automatically whenever the button is toggled
   // (see handleResponse, which disables the button while the agent runs).
   btnSend.className = 'send-btn';
-  inputRow.appendChild(btnToggleTools);
+  // An ICON rather than the words 'Send' / 'Stop': the button has to stay one
+  // line tall beside a box that grows, and a word would either wrap or stretch
+  // it. The same helper flips it to the stop glyph while the loop runs.
+  applySendButtonMode(btnSend, false);
   inputRow.appendChild(messageInput);
   inputRow.appendChild(btnSend);
+  // The toggle TRAILS the Send button: both controls flank the text box, and
+  // the row reads left-to-right as 'type, send, options'.
+  inputRow.appendChild(btnToggleTools);
 
   inputArea.appendChild(inputTools);
   inputArea.appendChild(inputRow);
@@ -1340,6 +1764,8 @@ function buildWorkspace(model: ModelConfig): Workspace {
     scrollToUserBtn,
     userJumpIndex: -1,
     scrollToUserDownBtn,
+    scrollToFirstMsgBtn,
+    scrollToLastMsgBtn,
   };
 
   // Track this panel's pending pasted images so getPastedImages() /
@@ -1358,6 +1784,17 @@ function buildWorkspace(model: ModelConfig): Workspace {
   scrollToUserDownBtn.addEventListener('click', (e: MouseEvent) => {
     e.stopPropagation();
     jumpToUserMessageDown(ws);
+  });
+
+  // The pair below them jumps straight to an end of the log instead of walking.
+  scrollToFirstMsgBtn.addEventListener('click', (e: MouseEvent) => {
+    e.stopPropagation();
+    jumpToFirstMessage(ws);
+  });
+
+  scrollToLastMsgBtn.addEventListener('click', (e: MouseEvent) => {
+    e.stopPropagation();
+    jumpToLastMessage(ws);
   });
 
   // ---- Per-tab event handlers (bound to THIS model name) ----
@@ -1446,11 +1883,20 @@ function buildWorkspace(model: ModelConfig): Workspace {
     }
 
     // NOTE: the collapse toggle is NOT attached here. A user message only
-    // earns a toggle once its turn reaches a stop-state (see the idle branch
-    // of the stop-state handler), so a bubble that is still being answered
+    // earns a toggle once its turn reaches a state (see the idle branch
+    // of the state handler), so a bubble that is still being answered
     // never shows one. Once granted, the toggle is permanent.
-    chatLog.scrollTop = chatLog.scrollHeight;
     messageInput.value = '';
+    // The message now lives in the log, so the box goes back to ONE line.
+    // Clearing `value` alone is not enough: autoGrowInput() sets an explicit
+    // pixel height, and that height would survive the clear, leaving an empty
+    // box still several rows tall. Re-measuring resets it to 'auto' first, so
+    // it can shrink as well as grow.
+    autoGrowInput();
+    // Pin to the newest message AFTER the collapse, not before: shrinking the
+    // composer hands those rows back to the log, and scrolling first would
+    // leave the view a few lines short of the message that was just sent.
+    chatLog.scrollTop = chatLog.scrollHeight;
     // A previous response id, when present, chains this turn to that earlier
     // Responses API response. It is read once here and CLEARED immediately
     // after the send so the next message starts fresh unless the user sets
@@ -1466,6 +1912,12 @@ function buildWorkspace(model: ModelConfig): Workspace {
     if (attachmentsToSend) {
       clearPastedImages(modelName);
     }
+
+    // The turn has been handed to the agent, so this is the safest place to arm
+    // the tool-row auto-collapse: it runs LAST, after every other effect of the
+    // send, and it also covers sending with the Enter key (which never fires a
+    // click on the Send button). An already-collapsed row is left alone.
+    if (!inputTools.classList.contains('collapsed')) scheduleToolsAutoCollapse();
   };
 
   // Send button. While this model's task loop is running the button doubles
@@ -1479,6 +1931,16 @@ function buildWorkspace(model: ModelConfig): Workspace {
     }
     doSend();
   });
+
+  // Sending also re-arms the auto-collapse countdown: an open tool row stays
+  // visible for about five seconds (so the click feels acknowledged) and then
+  // folds itself away, exactly as a tool-button click would. A collapsed row is
+  // left alone, so nothing is scheduled when the tools are already tucked away.
+  // Kept as a SEPARATE listener so the send/stop handler above is untouched.
+  btnSend.addEventListener('click', () => {
+    if (!inputTools.classList.contains('collapsed')) scheduleToolsAutoCollapse();
+  });
+
   messageInput.addEventListener('keydown', (e: KeyboardEvent) => {
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
@@ -1548,6 +2010,11 @@ function buildWorkspace(model: ModelConfig): Workspace {
     flushMessageReveal(chatLog);
     chatLog.innerHTML = '';
     window.axle.clear(modelName);
+    // The live session starts over, so a Sessions tab left on screen would
+    // otherwise still list the pre-clear snapshot. refreshRightTab routes to
+    // the tab's refresh(), which reloads ONLY while that tab is visible - so
+    // this is a no-op when another dock tab (or no tab) is active.
+    refreshRightTab(SESSIONS_TAB_ID);
   });
 
   // The 'Change Dir' flow was moved to the right-dock 'Files' tab; its
@@ -1626,7 +2093,7 @@ function handleResponse(data: AxleBroadcast): void {
   // Control signal: the agent tells us whether its continuous task loop is
   // running. This does NOT belong in the chat log; it only toggles the Stop
   // button (enabled while running, disabled while idle).
-  if (data.format === 'stop-state') {
+  if (data.signal === 'state') {
     // While the conduit reports 'running' the Send button doubles as the
     // Stop button: its label becomes 'Stop' and it is tinted light orange.
     // When the conduit reports 'idle' it reverts to 'Send' with its normal
@@ -1634,9 +2101,9 @@ function handleResponse(data: AxleBroadcast): void {
     // running task loop can be stopped with the mouse.
     const running = data.message === 'running';
     ws.isRunning = running;
-    ws.btnSend.textContent = running ? 'Stop' : 'Send';
-    ws.btnSend.classList.toggle('stop-mode', running);
-    ws.btnSend.title = running ? 'Stop the running task loop' : 'Send the message';
+    // Icon, `stop-mode` tint and tooltip all move together, so the swap has
+    // ONE home (applySendButtonMode) instead of three assignments here.
+    applySendButtonMode(ws.btnSend, running);
 
     // The turn just finished: surface the floating 'jump to an earlier user
     // message' button and give the newest user message its collapse toggle.
@@ -1644,10 +2111,13 @@ function handleResponse(data: AxleBroadcast): void {
     // hid them), so they are cleared in that case.
     if (running) {
       hideScrollToUser(ws);
-      // Nothing else to reset. A previously collapsed block is NOT expanded
-      // here: the loop starting must not reopen history the user hid, so those
-      // blocks keep their hidden replies and their 'N messages collapsed'
-      // note while this turn streams in below them.
+      // A NEW turn is streaming, so fold away every reply block that already
+      // existed: the log then shows the fresh turn instead of the accumulated
+      // answer history, which is what keeps a long session readable. Blocks the
+      // user collapsed by hand are skipped by the state check inside the
+      // helper. The turn that just FINISHED is folded HERE, not at its own
+      // completion, so its answer stays open until the next turn supersedes it.
+      collapseAllReplies(ws.chatLog);
     } else {
       showScrollToUser(ws);
       // The turn is at rest, so its messages become manageable: the newest user
@@ -1656,6 +2126,19 @@ function handleResponse(data: AxleBroadcast): void {
       // helpers are idempotent and nothing removes them once granted.
       attachShrinkButton(ws.chatLog);
       attachDeleteButtons(ws.chatLog);
+
+      // Deliberately NOT collapsed here. A turn that just finished stays
+      // expanded so its answer is readable; the fold happens when the NEXT turn
+      // starts running (see the `running` branch above). Collapsing on
+      // completion would hide the very answer the user is waiting for.
+
+      // The turn is at rest, so the session it was just appended to can be
+      // listed: refresh the Sessions tab so the ACTIVE session of the agent
+      // shows up in it (a session that recorded nothing yet stays hidden by
+      // the tab itself). refreshRightTab routes to that tab's refresh(), which
+      // reloads ONLY while the tab is visible - so this is a no-op when
+      // another dock tab (or no tab) is active.
+      refreshRightTab(SESSIONS_TAB_ID);
     }
     return;
   }
@@ -1711,7 +2194,10 @@ function handleResponse(data: AxleBroadcast): void {
   // The escaped source is still shown when no picture could be built, so a
   // broken payload is never silently swallowed.
   if (data.message && !(data.format === 'svg' && imageSrc)) {
-    renderMessageInto(ws.chatLog, 'broadcast', data.message, data.format, data.signal ?? '', modelName, data.misc, data.id ?? '');
+    // `content` is fused into `misc` so renderMessageInto can use it without a
+    // new parameter: an 'exec_action' message keeps its one-line caption in the
+    // body and reveals this payload as a tooltip on hover.
+    renderMessageInto(ws.chatLog, 'broadcast', data.message, data.format, data.signal ?? '', modelName, { ...(data.misc ?? {}), content: data.content ?? ''}, data.id ?? '');
   }
 
   // Render the image as a chat message bubble IDENTICAL to a user-sent image:
@@ -1729,7 +2215,7 @@ function handleResponse(data: AxleBroadcast): void {
     if (data.id) {
       imgMsg.dataset.messageId = data.id;
       // The pair delete button is granted with the rest of the turn when the
-      // stop-state arrives (see attachDeleteButtons), exactly like the collapse
+      // state arrives (see attachDeleteButtons), exactly like the collapse
       // toggle - an image bubble is part of the same request/response pair.
     }
     const imgTime = new Date().toLocaleTimeString();
@@ -2708,6 +3194,8 @@ function switchToModel(modelName: string): void {
   // Point the right-dock 'Files' tab at this model so it shows the working
   // directory of the model currently in focus.
   setFilesModelName(modelName);
+  // Keep the Sessions tab on the same model as the Files tab.
+  setSessionsModelName(modelName);
 
   // The view space is model based too, like the 'Files' tab: switching models
   // destroys the view space of the model being left behind and leaves this
@@ -3018,6 +3506,14 @@ async function changeActiveDir(): Promise<void> {
   const ws = workspaceMap.get(modelName);
   if (ws) ws.dirLabel.textContent = chosenDir;
 
+  // Close the view space BEFORE anything can look at it again. Every file it
+  // shows was opened from the OLD tree, and the searchable path box derives its
+  // search base from this model's working directory - so a surviving tab went on
+  // searching a directory that is no longer current (a remote search then failed
+  // outright, because the old ssh:// base no longer resolved). Closing the area
+  // means the next reveal mounts fresh from the directory set just above.
+  closeViewSpace();
+
   // Reload the Files tab so the listing reflects the new working directory.
   refreshFiles();
 }
@@ -3059,6 +3555,14 @@ async function applyTypedDir(path: string): Promise<boolean> {
   // Reflect the new directory in the ACTIVE model's workspace dir label.
   const ws = workspaceMap.get(modelName);
   if (ws) ws.dirLabel.textContent = dir;
+
+  // Close the view space BEFORE anything can look at it again. Every file it
+  // shows was opened from the OLD tree, and the searchable path box derives its
+  // search base from this model's working directory - so a surviving tab went on
+  // searching a directory that is no longer current (a remote search then failed
+  // outright, because the old ssh:// base no longer resolved). Closing the area
+  // means the next reveal mounts fresh from the directory set just above.
+  closeViewSpace();
 
   // Reload the Files tab so the listing reflects the new working directory.
   refreshFiles();
@@ -3111,6 +3615,13 @@ function setupRightWorkspace(): void {
     mount: buildLogView,
   });
   registerRightTab({
+    id: SESSIONS_TAB_ID,
+    title: 'Sessions',
+    icon: '\ud83d\udd52',
+    order: 15,
+    mount: buildSessionsView,
+  });
+  registerRightTab({
     id: FILES_TAB_ID,
     title: 'Files',
     icon: '\ud83d\udcc1',
@@ -3122,10 +3633,11 @@ function setupRightWorkspace(): void {
   // resize grip) -- idempotent, so calling it again in showWorkspaces is safe.
   initRightWorkspace();
 
-  // Open both built-in tabs so they are ready in the dock. (openRightTab
+  // Open all three built-in tabs so they are ready in the dock. (openRightTab
   // expands the dock via setActive -> showDock; we collapse it right after so
   // the app starts minimized.)
   openRightTab(LOGS_TAB_ID);
+  openRightTab(SESSIONS_TAB_ID);
   openRightTab(FILES_TAB_ID);
 
   // Start with the dock COLLAPSED (minimized) at the far right: only the
@@ -3137,7 +3649,7 @@ function setupRightWorkspace(): void {
 async function init(): Promise<void> {
   window.axle.onBroadcast((data: AxleBroadcast) => handleResponse(data));
 
-  // Bring up the pluggable right-side dock (Logs + Files tabs).
+  // Bring up the pluggable right-side dock (Logs, Sessions and Files tabs).
   setupRightWorkspace();
 
   // Keep the right workspace at its current SHOW PERCENTAGE when the main

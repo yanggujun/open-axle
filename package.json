@@ -4,32 +4,45 @@
   "version": "0.1.0",
   "description": "Open-Axle - an AI agent desktop workbench with file, shell, database, SSH and browser automation skills",
   "main": ".webpack/main",
+  "bin": {
+    "open-axle": "./bin/open-axle.js"
+  },
   "files": [
+    "bin/",
     ".webpack/",
     "dist/",
+    "src/",
+    "resources/app-icon.png",
+    "tsconfig.json",
+    "tsconfig.skills.json",
     "README.md",
     "LICENSE"
   ],
   "scripts": {
     "play": "npm run build && npm start",
     "start": "electron-forge start",
-    "package": "npm run build && electron-forge package",
-    "make": "node scripts/clean.js && npm run build && electron-forge make",
-    "make:win": "node scripts/clean.js && npm run build && electron-forge make --platform win32",
-    "make:mac": "node scripts/clean.js && npm run build && electron-forge make --platform darwin",
-    "make:linux": "node scripts/clean.js && npm run build && electron-forge package --platform linux && node scripts/package-linux.js",
-    "make:linux:deb": "node scripts/clean.js && npm run build && electron-forge make --platform linux --targets @electron-forge/maker-deb",
-    "make:linux:rpm": "node scripts/clean.js && npm run build && electron-forge make --platform linux --targets @electron-forge/maker-rpm",
+    "package": "npm run build:app && npm run build:skills -- --external-drivers && npm run strip:maps && electron-forge package && node scripts/strip-maps.js .webpack",
+    "make": "node scripts/clean.js && npm run build && npm run strip:maps && electron-forge make",
+    "make:win": "node scripts/clean.js && npm run build:app && npm run build:skills -- --hana-target win32 && npm run strip:maps && electron-forge make --platform win32",
+    "make:mac": "node scripts/clean.js && npm run build:app && npm run build:skills -- --hana-target darwin && npm run strip:maps && electron-forge make --platform darwin",
+    "make:linux": "node scripts/clean.js && npm run build:app && npm run build:skills -- --hana-target linux && npm run strip:maps && electron-forge package --platform linux && node scripts/package-linux.js",
+    "make:linux:deb": "node scripts/clean.js && npm run build:app && npm run build:skills -- --hana-target linux && npm run strip:maps && electron-forge make --platform linux --targets @electron-forge/maker-deb",
+    "make:linux:rpm": "node scripts/clean.js && npm run build:app && npm run build:skills -- --hana-target linux && npm run strip:maps && electron-forge make --platform linux --targets @electron-forge/maker-rpm",
+    "strip:maps": "node scripts/strip-maps.js",
     "publish": "electron-forge publish",
     "lint": "eslint --ext .ts,.tsx .",
     "test": "jest",
     "test:watch": "jest --watch",
     "build:app": "tsc -p tsconfig.json",
     "build:skills": "tsx scripts/build.ts",
+    "build:skills:all": "tsx scripts/build.ts --hana-target all",
     "typecheck:skills": "tsc -p tsconfig.skills.json --noEmit",
     "build": "npm run build:app && npm run build:skills",
     "clean": "node scripts/clean.js",
-    "prepublishOnly": "npm run lint && npm run typecheck:skills && npm run test && npm run build"
+    "normalize:webpack": "node scripts/normalize-webpack.js",
+    "prepack": "node -e \"require('fs').mkdirSync('out',{recursive:true})\" && npm run package && node scripts/normalize-webpack.js && node scripts/verify-package.js",
+    "prepublishOnly": "npm run lint && npm run typecheck:skills && npm run test",
+    "publish:dynamic": "node scripts/publish-dynamic.js"
   },
   "keywords": [
     "electron",
@@ -43,9 +56,18 @@
     "skills"
   ],
   "author": {
-    "name": "Yang, Alan"
+    "name": "Yang, Alan",
+    "url": "https://github.com/yanggujun"
   },
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yanggujun/open-axle.git"
+  },
+  "homepage": "https://github.com/yanggujun/open-axle#readme",
+  "bugs": {
+    "url": "https://github.com/yanggujun/open-axle/issues"
+  },
   "engines": {
     "node": ">=18"
   },
@@ -62,7 +84,6 @@
     "@electron-forge/plugin-fuses": "^7.11.2",
     "@electron-forge/plugin-webpack": "^7.11.2",
     "@electron/fuses": "^1.8.0",
-    "@sap/hana-client": "^2.30.27",
     "@types/chrome-remote-interface": "^0.34.1",
     "@types/jest": "^30.0.0",
     "@types/markdown-it": "^14.2.0",
@@ -80,14 +101,9 @@
     "eslint-plugin-import": "^2.32.0",
     "fork-ts-checker-webpack-plugin": "^7.3.0",
     "jest": "^30.5.2",
+    "monaco-editor": "^0.52.2",
     "monaco-editor-webpack-plugin": "^7.1.1",
-    "mssql": "^12.7.2",
-    "mysql2": "^3.24.4",
     "node-loader": "^2.1.0",
-    "openai": "7.15.0",
-    "oracledb": "^7.0.1",
-    "pg": "^8.23.0",
-    "ssh2": "^1.17.0",
     "style-loader": "^3.3.4",
     "ts-jest": "^29.4.14",
     "ts-loader": "^9.6.2",
@@ -98,14 +114,15 @@
     "@sap/hana-client": "^2.30.27",
     "chrome-remote-interface": "^0.34.0",
     "diff": "^9.0.0",
+    "electron": "^44.5.1",
     "electron-squirrel-startup": "^1.0.1",
     "highlight.js": "^11.12.0",
     "markdown-it": "^15.0.2",
-    "monaco-editor": "^0.52.2",
     "mssql": "^12.7.2",
     "mysql2": "^3.24.4",
     "openai": "7.15.0",
     "oracledb": "^7.0.1",
-    "pg": "^8.23.0"
+    "pg": "^8.23.0",
+    "ssh2": "^1.17.0"
   }
 }

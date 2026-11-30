@@ -40,9 +40,8 @@ When the skill is triggered, the LLM must:
 
 ## Required JSON Output Schema
 
-The LLM's response MUST be a pure JSON string with no code blocks (no leading ```` ``` ````).
+The LLM's response MUST be a pure JSON string with no code fence.
 
-``` JSON
 {
   "action": "create_folder",
   "thinking": "<ai-thinking-trace>",
@@ -56,7 +55,6 @@ The LLM's response MUST be a pure JSON string with no code blocks (no leading ``
     { "name": "description", "value": "Create a new folder" }
   ]
 }
-```
 
 ### Field Rules
 

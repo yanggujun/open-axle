@@ -360,7 +360,23 @@ export function createSaveController(options: SaveControllerOptions): SaveContro
     isDirty: () => dirty,
     isSaving: () => saving,
     confirmDiscard,
-    setBaseline: (text: string) => { baseline = text; },
+    // INSTALL AND RECOMPUTE, never just assign.
+    //
+    // A surface that re-hosts a LIVE buffer - the view space carrying a dirty
+    // tab into the vim pane, or back into the editor - calls this AFTER the
+    // constructor has already run its one refresh(), when `baseline` still
+    // equalled the buffer. Assigning alone therefore left `dirty` (and with it
+    // the Save enablement, the host's unsaved marker and onDirtyChange)
+    // describing the buffer as it was BEFORE the baseline moved: the surface
+    // reported itself clean while its text differed from the file, so
+    // performSave() had nothing to compare against and Ctrl+S did nothing.
+    //
+    // Refreshing here fixes every caller at once and means a surface cannot
+    // forget the second call - src/vimTextPane.ts never made it.
+    setBaseline: (text: string) => {
+      baseline = text;
+      refresh();
+    },
     getBaseline: () => baseline
   };
 }

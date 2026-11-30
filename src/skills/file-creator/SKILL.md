@@ -43,9 +43,8 @@ When the skill is triggered, the LLM must:
 
 ## Required JSON Output Schema
 
-The LLM's response MUST contain exactly pure JSON format string with no code blocks start with "```". When there is no content specified by the user, just directly create an empty file.
+The LLM's response MUST contain exactly pure JSON format string with no code fence. When there is no content specified by the user, just directly create an empty file.
 
-```` JSON
 {
   "action": "create_file",
   "thinking": "<ai-thinking-trace>",
@@ -79,7 +78,6 @@ The LLM's response MUST contain exactly pure JSON format string with no code blo
     }
   ]
 }
-````
 
 ### Field Rules
 

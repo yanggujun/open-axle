@@ -49,7 +49,6 @@ When the skill is triggered, the LLM must:
 
 ## Required JSON Output Schema
 
-```json
 {
   "action": "curl",
   "thinking": "<ai-thinking-trace>",
@@ -68,7 +67,6 @@ When the skill is triggered, the LLM must:
     { "name": "description", "value": "" }
   ]
 }
-```
 
 ### Field Rules
 
@@ -161,7 +159,6 @@ The authentication configuration is defined in the local .axle configuration fil
 **User:** "Fetch https://api.github.com/users/octocat"
 
 **LLM emits:**
-```json
 {
   "action": "curl",
   "thinking": "User wants to make a GET request to the GitHub API.",
@@ -177,13 +174,11 @@ The authentication configuration is defined in the local .axle configuration fil
     { "name": "description", "value": "Fetch GitHub user info" }
   ]
 }
-```
 
 ### Example 2: POST with JSON data
 **User:** "POST to https://httpbin.org/post with JSON data: {"key": "value"}"
 
 **LLM emits:**
-```json
 {
   "action": "curl",
   "thinking": "User wants to POST JSON data to httpbin.",
@@ -199,13 +194,11 @@ The authentication configuration is defined in the local .axle configuration fil
     { "name": "description", "value": "POST JSON payload" }
   ]
 }
-```
 
 ### Example 3: Request with custom headers
 **User:** "Send a GET request to https://api.example.com with an Authorization header: Bearer mytoken"
 
 **LLM emits:**
-```json
 {
   "action": "curl",
   "thinking": "User wants a GET request with a Bearer token.",
@@ -221,7 +214,6 @@ The authentication configuration is defined in the local .axle configuration fil
     { "name": "description", "value": "Authenticated API request" }
   ]
 }
-```
 
 ## Safety Guidelines
 

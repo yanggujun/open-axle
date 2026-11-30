@@ -103,20 +103,14 @@ The `SKILL.md` file is used as context for the LLM.
 - open binary files, word, excel, ppt, pdf...
 - read svg file 
 - skill config UI
-- vim editor, ctrl shortcuts not work in java files. seems not support '/' and '%' commands like search. 
-- save not work in remote
-- files tab, drag and drop
-- view-space file search not work. looks working partially, but cannot search out java files
-- view formated md/html file. 
 - file link on change and create.
-- partial log
-- add new tab clears existing model tab
 - add ext svg on view-space file tab
-- ctrl p short cut should work for file path box
-- getpageinfo of web accessor not work
-- switching dir should close the files in view-space
 - working dir history
 - session
 - browser templates js not copied into dist
 - restrict change in working dir
 - add scheduler
+- viewspace tab select cause the input cursor in the editor or viewer
+- vimview h does not trigger scroll to left when the left texts are hidden.
+- Ctrl S does not save in normal view
+- support code fenced json

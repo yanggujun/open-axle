@@ -188,30 +188,77 @@ h1 {
   border-top: 1px solid #444;
 }
 
-/* Top-left row of square icon buttons (attachments / skills / reload / clear). */
+/* Top-right row of square icon buttons (attachments / skills / reload / clear).
+   The buttons keep their order and are aligned to the RIGHT edge, so the row
+   sits above the Send button instead of trailing the text box. */
 .input-tools {
   display: flex;
   flex-direction: row;
   align-items: center;
+  justify-content: flex-end;
   gap: 6px;
 }
 
-/* Second row: the text box grows, the Send button keeps its natural width. */
+/* Second row: the text box grows, the buttons stay on its FIRST line.
+
+   flex-start, not stretch. The box grows upwards as the text wraps, and
+   `stretch` made the Send button and the tools toggle grow WITH it - a tall
+   accent slab beside the input instead of a one-line control. Aligned to the
+   start, each button keeps its own height and rides the top line, which is
+   what the tools toggle already did with `align-self: flex-start`. */
 .input-row {
   display: flex;
   gap: 10px;
-  align-items: stretch;
+  align-items: flex-start;
 }
 
+/* ONE LINE IS 42px, and everything here is sized from that.
+
+   border-box + a 20px line-height + 10px padding + a 1px border gives
+   1 + 10 + 20 + 10 + 1 = 42px for an empty box (rows=1), which is also the
+   height .send-btn is pinned to below. autoGrowInput() in src/renderer.ts sets
+   an explicit height in px on top of this; `resize: none` keeps the user from
+   fighting it, and `overflow-y` is toggled by that helper only once the box
+   hits its ceiling. */
 .input-row textarea {
   flex: 1;
+  box-sizing: border-box;
   resize: none;
   padding: 10px;
+  line-height: 20px;
+  min-height: 42px;
+  overflow-y: hidden;
   background-color: #1e1e1e;
   border: 1px solid #444;
   color: #e0e0e0;
   border-radius: 4px;
   font-family: inherit;
+}
+
+/* The Send/Stop button: a SQUARE icon button exactly one line tall, so it can
+   sit on the top line of a box that is growing. The word labels it used to
+   carry ('Send' / 'Stop') needed 20px of horizontal padding each side and
+   could wrap in a narrow panel; an 18px glyph in a 42px box cannot.
+
+   Scoped under .input-area to beat the `.input-area button` base rule, whose
+   `padding: 0 20px` would otherwise widen the square. The accent fill, the
+   hover tint, the disabled look and the .stop-mode tint all still come from
+   those existing rules - the glyph is drawn in currentColor, so it inherits
+   whatever colour the button is showing at the time. */
+.input-area .send-btn {
+  flex: 0 0 auto;
+  width: 42px;
+  height: 42px;
+  padding: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.input-area .send-btn svg {
+  display: block;
+  width: 18px;
+  height: 18px;
 }
 
 .input-area button {
@@ -1103,10 +1150,18 @@ pre {
    The agent forwards its thinking trace via the conduit with
    the format "reasoning" (see src/core/agent.ts). The renderer
    tags those messages with the '.message.reasoning' class.
-   They are shown in italic and 1px smaller than normal chat
-   messages (base message font-size resolves to 16px, so 15px).
+   They are shown in italic and a little smaller than normal chat
+   messages (base message font-size resolves to 16px, so 14px).
+
+   The selector is deliberately scoped to .message-body ONLY. The
+   earlier form also targeted `.message.reasoning` itself, which
+   leaked `color` and `font-style` into the header's .time span by
+   INHERITANCE (that span sets neither), so a reasoning bubble drew
+   its timestamp in italic yellow while every other bubble - the
+   'exec_action' caption included - drew it in the normal style.
+   Scoping to the body leaves the timestamp untouched; no override
+   is needed because .time already sets its own font-size.
    ============================================================ */
-.message.reasoning,
 .message.reasoning .message-body {
   font-style: italic;
   font-size: 14px;   /* 1 unit smaller than the base 16px chat message */
@@ -2017,7 +2072,7 @@ pre {
                          floating 'jump to an earlier user message'
                          button, so the button is pinned to the corner
                          of the chat window and never scrolls away.
-   .chat-log-scroll-btn  up-arrow revealed after a stop-state; each
+   .chat-log-scroll-btn  up-arrow revealed after a state; each
                          click walks one user message further up.
    .message-shrink-btn   collapse toggle in the TOP-RIGHT corner of a
                          user message.
@@ -2031,16 +2086,17 @@ pre {
   overflow: hidden;
 }
 
-/* Floating up-arrow button: bottom-right corner of the chat window,
-   deliberately a little larger than a default icon button so it is easy to
-   hit, and hidden via the .hidden class until a stop-state arrives. */
+/* One of the four floating navigation arrows stacked in the bottom-right
+   corner of the chat window. The base rule doubles as the 'previous' slot of
+   that column (see the offset block further down); the button stays hidden
+   via the .hidden class until a state arrives. */
 .chat-log-scroll-btn {
   position: absolute;
   right: 18px;
-  bottom: 18px;
+  bottom: 94px;
   z-index: 5;
-  width: 44px;
-  height: 44px;
+  width: 32px;
+  height: 32px;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -2068,8 +2124,8 @@ pre {
 
 .chat-log-scroll-btn svg {
   display: block;
-  width: 26px;
-  height: 26px;
+  width: 18px;
+  height: 18px;
 }
 
 /* Brief highlight of the user message a jump landed on. */
@@ -2133,12 +2189,29 @@ pre {
   background: rgba(0, 0, 0, 0.45);
   color: #d8d8d8;
   cursor: pointer;
-  opacity: 0.75;
+  /* Hidden until the message is hovered (or focus is inside it): the action
+     row keeps its space, so nothing reflows when the buttons appear. */
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
   transition: background 0.12s ease, color 0.12s ease,
-    border-color 0.12s ease, opacity 0.12s ease;
+    border-color 0.12s ease, opacity 0.12s ease,
+    visibility 0.12s ease;
 }
 
-.message-shrink-btn:hover {
+/* Reveal the buttons only while the pointer is over the message area, or when
+   focus is inside it so keyboard users can still reach them. `:focus-within`
+   also keeps them visible while the confirm dialog steals the hover. */
+.message:hover .message-shrink-btn,
+.message:hover .message-delete-btn,
+.message:focus-within .message-shrink-btn,
+.message:focus-within .message-delete-btn {
+  opacity: 0.75;
+  visibility: visible;
+  pointer-events: auto;
+}
+
+.message .message-shrink-btn:hover {
   background: rgba(0, 0, 0, 0.8);
   border-color: #4fc3f7;
   color: #4fc3f7;
@@ -2147,7 +2220,7 @@ pre {
 
 /* A destructive action: red on hover instead of blue, so it never reads as
    just another view toggle. */
-.message-delete-btn:hover {
+.message .message-delete-btn:hover {
   background: rgba(0, 0, 0, 0.8);
   border-color: #e05252;
   color: #e05252;
@@ -2249,26 +2322,64 @@ pre {
   pointer-events: none;
 }
 
-/* Down-arrow twin of the floating jump button.
-   ------------------------------------------------------------
-   The pair walks the user's messages in opposite directions and is shown /
-   hidden together. It inherits every visual property from
-   .chat-log-scroll-btn (44px round button, #252526 surface, accent hover,
-   26px svg) and only shifts LEFT by one button width plus an 8px gap so the
-   two never overlap in the bottom-right corner:
-     up   -> right: 18px
-     down -> right: 18 + 44 + 8 = 70px */
+/* The four navigation arrows now form ONE vertical COLUMN in the bottom-right
+   corner instead of a 2x2 grid. Every button keeps the same right offset, so
+   the stack reads top to bottom as:
+
+     top      -> .chat-log-scroll-btn-first   bottom: 132px  (jump to the first message)
+     previous -> .chat-log-scroll-btn         bottom:  94px  (walk one user message older)
+     next     -> .chat-log-scroll-btn-down    bottom:  56px  (walk one user message newer)
+     bottom   -> .chat-log-scroll-btn-last    bottom:  18px  (jump to the last message)
+
+   The 6px gaps come from the shared 32px button height: 18 + 32 + 6 = 56,
+   56 + 32 + 6 = 94, 94 + 32 + 6 = 132. Changing the button height means
+   recomputing these offsets with it. */
+.chat-log-scroll-btn-first {
+  right: 18px;
+  bottom: 132px;
+}
+
 .chat-log-scroll-btn-down {
-  right: 70px;
+  right: 18px;
+  bottom: 56px;
+}
+
+.chat-log-scroll-btn-last {
+  right: 18px;
+  bottom: 18px;
+}
+
+/* The arrows are painted only while the pointer is over the chat log.
+   ------------------------------------------------------------
+   The .hidden class above stays the REAL gate: it decides whether the group is
+   offered at all (it appears only after a state). Hovering merely decides
+   whether an OFFERED group is painted, which is why this uses opacity and
+   pointer-events instead of display - a display rule here would fight .hidden
+   and could leave the buttons stuck on screen.
+
+   pointer-events: none matters as much as opacity: an invisible button that
+   still took clicks would swallow a click meant for the chat log. The
+   :focus-visible rule keeps the arrows usable from the keyboard, since a focus
+   ring the user cannot see would be worse than no focus at all. */
+.chat-log-scroll-btn {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.chat-log-wrap:hover .chat-log-scroll-btn:not(.hidden),
+.chat-log-scroll-btn:focus-visible {
+  opacity: 1;
+  pointer-events: auto;
 }
 
 /* ============================================================
    Collapsible chat-input tool bar
    ------------------------------------------------------------
    The icon tool row (attachments / previous response id / skills / reload /
-   clear) now starts HIDDEN. A double-up-arrow button sits at the LEFT edge of
-   the chat input box; clicking it reveals the row, clicking again hides it.
-   Collapsed is the default so the input box stays compact.
+   clear) now starts HIDDEN and is aligned to the RIGHT. A double-up-arrow
+   button TRAILS the Send button, at the right end of the composer row;
+   clicking it reveals the row, clicking again hides it. Collapsed is the
+   default so the input box stays compact.
    ============================================================ */
 
 /* Fold the whole tool row away while collapsed. */
@@ -2282,8 +2393,23 @@ pre {
 .input-area .tools-toggle {
   align-self: flex-start;
   flex: 0 0 auto;
-  width: 30px;
-  height: 30px;
+  /* THE SAME SQUARE AS THE SEND/STOP BUTTON (see .input-area .send-btn):
+     42 x 42, one composer line tall, so the two controls read as a matching
+     pair flanking the text box.
+
+     box-sizing is spelled out because this button HAS a border and the Send
+     button does not: under content-box the 1px frame would make it 44px and
+     the two would no longer line up. With border-box the 42px is the OUTER
+     size of both.
+
+     No top margin is needed any more. A 42px button's centre is 21px down,
+     which is exactly the first text line's centre (1px border + 10px padding
+     + half of the 20px line-height the textarea is given), so the icons line
+     up on their own - the old 6px nudge existed only because the button was
+     30px tall. */
+  box-sizing: border-box;
+  width: 42px;
+  height: 42px;
   padding: 0;
   display: flex;
   align-items: center;
@@ -2291,12 +2417,9 @@ pre {
   background: #3c3c3c;
   border: 1px solid #555;
   color: #bdbdbd;
-  border-radius: 5px;
+  border-radius: 4px;
   font-weight: normal;
   cursor: pointer;
-  /* Nudge the icon down so its centre lines up with the textarea's first
-     text line (the textarea has 10px padding plus a 1px border). */
-  margin-top: 1px;
   transition: background-color 0.12s ease, color 0.12s ease,
     border-color 0.12s ease;
 }
@@ -2320,14 +2443,138 @@ pre {
   color: #81d4fa;
 }
 
+/* 22px, LARGER than the Send/Stop glyph (18px) on purpose.
+
+   Both buttons are the same 42px square, but the two drawings are not alike:
+   the paper plane and the stop square are solid shapes that fill their box,
+   while this one is a pair of thin 1.8px chevrons whose strokes sit inset from
+   the viewBox edges. At 18px the chevrons read as a small mark lost in a 42px
+   button, so the glyph is drawn bigger to carry the same visual weight.
+
+   It still has room: 22px of drawing inside 42px leaves 10px of air on each
+   side, so the button's border and rounded corners stay clear of the strokes.
+   The transform transition is what animates the flip to the 'collapse'
+   direction while the tool row is open. */
 .input-area .tools-toggle svg {
   display: block;
-  width: 16px;
-  height: 16px;
+  width: 22px;
+  height: 22px;
   transition: transform 0.16s ease;
 }
 
 /* Open: the double chevron points DOWN (flip), i.e. 'click to collapse'. */
 .input-area .tools-toggle.expanded svg {
   transform: rotate(180deg);
+}
+
+/* ============================================================
+   'exec_action' command tooltip
+   ------------------------------------------------------------
+   An 'exec_action' bubble shows only 'Executing <action>' in its
+   body; the full name/value command is revealed on hover by this
+   panel (renderer.ts, attachExecActionTooltip).
+
+   The panel is a SINGLE element appended to document.body and
+   positioned with viewport coordinates, NOT a child of the
+   bubble: `.chat-log` scrolls with `overflow-y: auto`, so a panel
+   anchored inside a bubble would be clipped exactly at the bottom
+   edge where the newest bubbles live.
+
+   The panel is INTERACTIVE while shown: `pointer-events: auto`
+   lets the pointer travel onto it (hoverTip.ts cancels the pending
+   hide on entry) so its text can be highlighted and copied, and
+   `user-select: text` makes that selection possible. The HIDDEN
+   state keeps `pointer-events: none`, so a panel that is fading out
+   never swallows a click meant for the UI behind it. `pre-wrap`
+   keeps the one-property-per-line content readable while still
+   wrapping long commands.
+   ============================================================ */
+.exec-action {
+  cursor: help;
+}
+
+.exec-action-tooltip {
+  position: fixed;
+  top: 0;
+  left: 0;
+  /* Above every MODAL, not just above the chat log: the panel is also shown
+     for a session turn inside the session-detail dialog, whose overlay sits at
+     z-index 10000 (sessionDetail.css). Anything lower is painted underneath
+     that backdrop and looks exactly like a tooltip that never opened. */
+  z-index: 10050;
+  max-width: 560px;
+  max-height: 40vh;
+  overflow: auto;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid #4a5568;
+  background: rgba(28, 32, 38, 0.98);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  color: #e6edf3;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace;
+  font-size: 12px;
+  line-height: 1.5;
+  text-align: left;
+  white-space: pre-wrap;
+  word-break: break-word;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.6);
+  opacity: 0;
+  visibility: hidden;
+  transform: translateY(-6px);
+  transition: opacity 0.14s ease, transform 0.14s ease, visibility 0.14s ease;
+  pointer-events: none;
+  user-select: none;
+}
+
+.exec-action-tooltip.visible {
+  opacity: 1;
+  visibility: visible;
+  transform: translateY(0);
+  /* Shown panels accept the pointer, so it can travel from the bubble (or the
+     session turn) onto the text to highlight and copy it; hoverTip.ts cancels
+     the pending hide on entry, which is what keeps the panel up meanwhile. */
+  pointer-events: auto;
+  user-select: text;
+  cursor: text;
+}
+
+/* The highlighted text stays readable on the dark panel. */
+.exec-action-tooltip ::selection {
+  background: #2f6f9f;
+  color: #ffffff;
+}
+
+/* One row per property inside the 'exec_action' tooltip. The NAME stays dim
+   and regular weight so the eye lands on the VALUE, which is drawn bold and
+   bright: the command itself is what the user is hovering to read (see
+   fillExecActionTip in renderer.ts). */
+.exec-action-tip-row + .exec-action-tip-row {
+  margin-top: 4px;
+}
+
+.exec-action-tip-key {
+  color: #8b98a5;
+  font-weight: 400;
+}
+
+.exec-action-tip-value {
+  color: #f0f6fc;
+  font-weight: 700;
+}
+
+/* The exec_action CAPTION ('Executing <action>').
+   ---------------------------------------------
+   Same pattern as .message.reasoning above: a type class on the .message
+   element plus a descendant rule on .message-body, overriding ONLY the
+   typography so the bubble's padding, background and layout stay exactly as
+   they were. A monospace face at the theme cyan makes the line read as a
+   machine action being announced instead of ordinary prose; the small
+   letter-spacing keeps the short caption crisp at this size. */
+.exec-action .message-body {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace;
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0.02em;
+  color: #4fc3f7;
 }

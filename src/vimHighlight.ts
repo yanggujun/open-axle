@@ -592,8 +592,30 @@ function tokenizeBufferCached(lines: readonly string[], languageId: string): Hig
     }
   }
 
-  if (bufferCache.size >= BUFFER_CACHE_LIMIT) bufferCache.clear();
-  bufferCache.set(key, out);
+  // A run that produced NO COLOUR is deliberately NOT memoised.
+  //
+  // monaco.editor.tokenize() answers with plaintext rows while a language's
+  // grammar is still registering, and that answer used to be cached under
+  // 'language:text' like any other - so the first paint of a pane opened inside
+  // that window pinned the file to plain text for the tab's whole life, however
+  // long the user stayed in it. That is the reported "sometimes a code file is
+  // not highlighted in vim mode": whether a file came out coloured depended on
+  // a race the user could not see. Leaving the miss UNCACHED costs one tokenizer
+  // call on the next repaint and lets the colours appear as soon as the grammar
+  // answers.
+  //
+  // The test is on className, not on "any token at all": a row carrying only
+  // default-foreground tokens (identifiers, punctuation) is exactly as
+  // colourless to the eye as no tokens, and tokenClassOf() returns '' for those
+  // by design. A genuinely monochrome file therefore also stays uncached and
+  // pays one tokenizer run per repaint - the same correctness-first trade this
+  // module already makes for the whole-buffer run above.
+  const coloured = out.some((line) =>
+    line.tokens.some((token) => token.className.length > 0));
+  if (coloured) {
+    if (bufferCache.size >= BUFFER_CACHE_LIMIT) bufferCache.clear();
+    bufferCache.set(key, out);
+  }
   return out;
 }
 
