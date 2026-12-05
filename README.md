@@ -15,6 +15,11 @@ The agent is well tested with deepseek-v4-flash.
 
 ## Installation
 
+npm install:
+```bash
+npx open-axle
+```
+
 Checkout the code into local
 
 ### Start GUI
