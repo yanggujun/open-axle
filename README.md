@@ -29,13 +29,21 @@ npx open-axle
 ```
 
 Checkout the code into local
-
-### Start GUI
 ```bash
 npm install
 npm run build
 npm start
 ```
+
+## Features
+ - Transparent interaction with LLM
+ - Working on a specific directory, including a remote ssh directory
+ - Integrated file system window
+ - Session Management
+ - Automated browser integration (now only support chrome)
+ - SSH and SCP operations
+ - Direct database query
+ - Curl ability (call rest APIs, etc)
 
 ## Sample Prompt
 

@@ -53,7 +53,11 @@
     "electron-forge",
     "desktop",
     "llm",
-    "skills"
+    "skills",
+    "ssh",
+    "remote",
+    "database",
+    "browser"
   ],
   "author": {
     "name": "Yang, Alan",
