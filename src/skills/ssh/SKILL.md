@@ -74,7 +74,7 @@ The LLM's response MUST be a pure JSON string with no code fence.
 |--------------------|---------|----------|-----------------------------------------------------------------------|
 | `action`           | string  | Yes      | Must be exactly `"ssh"`.                                      |
 | `command`          | string  | Yes*     | The shell command to execute on the remote host. Required for `exec` operation. |
-| `host`             | string  | Yes      | Remote host name as configured in `.axle` or direct hostname/IP.      |
+| `host`             | string  | Yes      | Remote host name as configured in `.skill.config` or direct hostname/IP.      |
 | `operation`        | string  | No       | One of `exec`, `upload`, `download`. Default `"exec"`.               |
 | `timeout`          | string  | No       | Timeout in seconds as string. Default `"30"`. Max `"120"`.          |
 | `allowDestructive` | string  | No       | `"true"` or `"false"`. Default `"false"`.                          |
@@ -93,7 +93,7 @@ The LLM's response MUST be a pure JSON string with no code fence.
 
 
 ### SSH Connection Configuration
-The SSH configuration should always be in `.axle` in the working directory.
+The SSH configuration should always be in `.skill.config` in the working directory.
 Sample configuration:
 ```JSON
 {
@@ -258,7 +258,7 @@ User Prompt
 3. Enforce a reasonable timeout (default 30s, max 120s).
 4. Limit the output size to prevent excessive output (default 1MB max).
 5. Always echo the JSON payload so the user can review before execution.
-6. The connection details (host, port, user, auth_type, password/key) must be provided in the `.axle` configuration; do not read them from external files without explicit user consent.
+6. The connection details (host, port, user, auth_type, password/key) must be provided in the `.skill.config` configuration; do not read them from external files without explicit user consent.
 7. Do not expose passwords or private keys in logs or error messages; mask them if shown.
 8. For `upload` operations, verify the local file exists before attempting transfer.
 9. For `download` operations, ensure the local path is writable and does not overwrite existing files without user confirmation.

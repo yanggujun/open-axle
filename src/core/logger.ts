@@ -64,7 +64,7 @@ export class AxleLogger {
 
   log(content: string): void {
     const timestamp = this.formatTimestamp(new Date());
-    const logEntry = `[axle] ${timestamp}\n${content}\n`;
+    const logEntry = `${timestamp}: ${content}\n`;
     // Publish only: the single subscriber (see the constructor) performs the
     // actual file append, so all writes go through the conduit's queue.
     this.conduit.sendMessage(generateMessageId(), logEntry);

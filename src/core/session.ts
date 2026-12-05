@@ -180,14 +180,14 @@ export class AxleSession {
   newConversation(): Conversation {
     const cvs: Conversation = { cvsId: AxleSession.generateId('cvs'), turns: [] };
     this.session.conversations.push(cvs);
-    logger.log(`[session] ${this.sessionId}: new conversation ${cvs.cvsId}`);
+    logger.log(`[${this.model}]: [session] ${this.sessionId}: new conversation ${cvs.cvsId}`);
     return cvs;
   }
 
   /** Append an existing conversation to the wrapped session and return it. */
   appendConversation(cvs: Conversation): Conversation {
     this.session.conversations.push(cvs);
-    logger.log(`[session] ${this.sessionId}: appended conversation ${cvs.cvsId} (${cvs.turns.length} turn(s))`);
+    logger.log(`[${this.model}]: [session] ${this.sessionId}: appended conversation ${cvs.cvsId} (${cvs.turns.length} turn(s))`);
     return cvs;
   }
 
@@ -210,7 +210,7 @@ export class AxleSession {
       messages: [],
     };
     cvs.turns.push(turn);
-    logger.log(`[session] ${this.sessionId}: append request ${msgId} to ${cvs.cvsId} (${request.length} chars)`);
+    logger.log(`[${this.model}]: [session] ${this.sessionId}: append request ${msgId} to ${cvs.cvsId} (${request.length} chars)`);
     return turn;
   }
 
@@ -225,7 +225,7 @@ export class AxleSession {
     const turn = this.requireTurn(msgId);
     turn.response = { respId, content: response, binary: binary };
     logger.log(
-      `[session] ${this.sessionId}: append response ${msgId} (respId=${respId ?? 'none'}, ${response.length} chars${binary ? ', with binary' : ''})`
+      `[${this.model}]: [session] ${this.sessionId}: append response ${msgId} (respId=${respId ?? 'none'}, ${response.length} chars${binary ? ', with binary' : ''})`
     );
   }
 
@@ -242,7 +242,7 @@ export class AxleSession {
       const turn = this.requireTurn(protocol.id);
       turn.messages.push(protocol);
       logger.log(
-        `[session] ${this.sessionId}: append message ${protocol.id} (format=${protocol.format || 'none'})`
+        `[${this.model}]: [session] ${this.sessionId}: append message ${protocol.id} (format=${protocol.format || 'none'})`
       );
     }
   }
@@ -262,11 +262,11 @@ export class AxleSession {
       const index = cvs.turns.findIndex((turn) => turn.msgId === msgId);
       if (index !== -1) {
         cvs.turns.splice(index, 1);
-        logger.log(`[session] ${this.sessionId}: deleted turn ${msgId} from ${cvs.cvsId}`);
+        logger.log(`[${this.model}]: [session] ${this.sessionId}: deleted turn ${msgId} from ${cvs.cvsId}`);
         return true;
       }
     }
-    logger.log(`[session] ${this.sessionId}: no turn to delete for ${msgId}`);
+    logger.log(`[${this.model}]: [session] ${this.sessionId}: no turn to delete for ${msgId}`);
     return false;
   }
 
@@ -297,7 +297,7 @@ export class AxleSession {
   flush(): void {
     const first = this.firstTurn();
     if (first === undefined) {
-      logger.log(`[session] ${this.sessionId}: flush skipped, the session has no turn`);
+      logger.log(`[${this.model}]: [session] ${this.sessionId}: flush skipped, the session has no turn`);
       return;
     }
 
@@ -321,7 +321,7 @@ export class AxleSession {
 
     this.writeRow(target, line);
     logger.log(
-      `[session] ${this.sessionId}: flushed to ${target} (description='${description}', ${line.length} chars)`
+      `[${this.model}]: [session] ${this.sessionId}: flushed to ${target} (description='${description}', ${line.length} chars)`
     );
 
     // Start a fresh session so later turns never extend the persisted one.
@@ -405,7 +405,7 @@ export class AxleSession {
     const archive = path.join(folder, `${base}.${String(next).padStart(7, '0')}`);
     fs.renameSync(target, archive);
     logger.log(
-      `[session] ${this.model}: store ${target} reached ${MAX_STORE_BYTES} bytes, archived as ${archive}`
+      `[${this.model}]: [session] store ${target} reached ${MAX_STORE_BYTES} bytes, archived as ${archive}`
     );
   }
 
@@ -443,7 +443,7 @@ export class AxleSession {
     // the entry it was just shown must be answered from memory instead of being
     // sent to a store that cannot contain it yet.
     if (sessionId === this.sessionId) {
-      logger.log(`[session] ${this.model}: read ${sessionId} served from the active session`);
+      logger.log(`[${this.model}]: [session] ${this.model}: read ${sessionId} served from the active session`);
       return this.session;
     }
 
@@ -455,12 +455,12 @@ export class AxleSession {
     // back from a listing can never point outside the storage folder.
     const name = fromFile ? path.basename(fromFile) : live;
     if (!name.startsWith(live)) {
-      logger.log(`[session] ${this.model}: read ${sessionId} skipped, ${name} is not a store of this model`);
+      logger.log(`[${this.model}]: [session] ${this.model}: read ${sessionId} skipped, ${name} is not a store of this model`);
       return undefined;
     }
     const target = path.join(folder, name);
     if (!fs.existsSync(target)) {
-      logger.log(`[session] ${this.model}: read ${sessionId} skipped, no store at ${target}`);
+      logger.log(`[${this.model}]: [session] ${this.model}: read ${sessionId} skipped, no store at ${target}`);
       return undefined;
     }
 
@@ -477,7 +477,7 @@ export class AxleSession {
       }
     }
     if (payload === undefined) {
-      logger.log(`[session] ${this.model}: read ${sessionId} skipped, no record with that id in ${target}`);
+      logger.log(`[${this.model}]: [session] ${this.model}: read ${sessionId} skipped, no record with that id in ${target}`);
       return undefined;
     }
 
@@ -487,7 +487,7 @@ export class AxleSession {
       throw new Error('Invalid session JSON: does not match the session scheme.');
     }
     logger.log(
-      `[session] ${this.model}: read ${sessionId} from ${target} (${data.conversations.length} conversation(s))`
+      `[${this.model}]: [session] read ${sessionId} from ${target} (${data.conversations.length} conversation(s))`
     );
     return data;
   }
@@ -518,7 +518,7 @@ export class AxleSession {
     const encoded = Buffer.from(this.model, 'utf-8').toString('base64url');
     const target = path.join(getAppHome(), '.storage', `${encoded}.csv`);
     if (!fs.existsSync(target)) {
-      logger.log(`[session] ${this.model}: load ${sessionId} skipped, no store at ${target}`);
+      logger.log(`[${this.model}]: [session] load ${sessionId} skipped, no store at ${target}`);
       return false;
     }
 
@@ -537,7 +537,7 @@ export class AxleSession {
       }
     }
     if (payload === undefined) {
-      logger.log(`[session] ${this.model}: load ${sessionId} skipped, no record with that id in ${target}`);
+      logger.log(`[${this.model}]: [session] load ${sessionId} skipped, no record with that id in ${target}`);
       return false;
     }
 
@@ -548,7 +548,7 @@ export class AxleSession {
     }
     // The wrapped session is about to be replaced, so hand its turns to the
     // store first; overwriting them without a flush would lose the data.
-    logger.log(`[session] ${this.model}: flushing the current session ${this.sessionId} before loading ${sessionId}`);
+    logger.log(`[${this.model}]: [session] flushing the current session ${this.sessionId} before loading ${sessionId}`);
     this.flush();
     const turns = data.conversations.reduce((sum, cvs) => sum + cvs.turns.length, 0);
     this.session = data;
@@ -556,7 +556,7 @@ export class AxleSession {
     this.session.sessionId = AxleSession.generateId('ssn');
     this.session.timestamp = new Date().toISOString();
     logger.log(
-      `[session] ${this.model}: loaded ${previousId} from ${target} (${data.conversations.length} conversation(s), ${turns} turn(s)), continuing as ${this.session.sessionId}`
+      `[${this.model}]: [session] loaded ${previousId} from ${target} (${data.conversations.length} conversation(s), ${turns} turn(s)), continuing as ${this.session.sessionId}`
     );
     return true;
   }
@@ -683,7 +683,7 @@ export class AxleSession {
     const name = this.resolveStoreFile(folder, live, currentFile);
     if (name === undefined) {
       const after = currentFile ? currentFile : 'the live store';
-      logger.log(`[session] ${this.model}: no older store to list after ${after}`);
+      logger.log(`[${this.model}]: [session] no older store to list after ${after}`);
       return [];
     }
 
@@ -719,7 +719,7 @@ export class AxleSession {
       // A missing ARCHIVE ends the chain: there is nothing to list there and no
       // older store to point at. A missing LIVE store is not an error, since the
       // active session below is listed even before the first row is written.
-      logger.log(`[session] ${this.model}: no session store at ${target}`);
+      logger.log(`[${this.model}]: [session] no session store at ${target}`);
       return [];
     }
 
@@ -737,7 +737,7 @@ export class AxleSession {
     }
 
     const result = Array.from(summaries.values()).sort((left, right) => right.timestamp.localeCompare(left.timestamp));
-    logger.log(`[session] ${this.model}: ${result.length} session(s) listed from ${target}`);
+    logger.log(`[${this.model}]: [session] ${result.length} session(s) listed from ${target}`);
     return result;
   }
 

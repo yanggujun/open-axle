@@ -125,7 +125,7 @@ User Prompt
 ```
 
 ## Authentication Configuration
-The authentication configuration is defined in the local .axle configuration file.
+The authentication configuration is defined in the local .skill.config configuration file.
 ```JSON
 {
     "skill_configs": [
@@ -223,3 +223,4 @@ The authentication configuration is defined in the local .axle configuration fil
 4. Do not send sensitive credentials (passwords, tokens) unless user explicitly authorizes.
 5. Always echo the JSON payload so the user can review before execution.
 6. Cap response body size to prevent excessive output (e.g., 1MB max).
+7. localhost is only allowed when user explicitly requested.

@@ -89,17 +89,17 @@ export class AxleAgent {
       if (parsed.server) {
         this.workingDir = parsed;
         await this.prompt.buildOsPrompt(parsed);
-        logger.log(`Working directory changed to remote server '${parsed.serverName}' at '${parsed.path}' (config resolved)`);
-        this.conduit.sendMessage('', `Working directory changed to remote: ${parsed.serverName}:${parsed.path}`);
+        logger.log(`[${this.name}]: Working directory changed to remote server '${parsed.serverName}' at '${parsed.path}' (config resolved)`);
+        this.conduit.sendMessage('', `Working on remote directory: ${parsed.serverName}:${parsed.path}`);
       } else {
-        logger.log(`Working directory changed to remote server '${parsed.serverName}' at '${parsed.path}' but no 'ssh'/'scp' config was found`);
-        this.conduit.sendMessage('', `Working directory changed to remote: ${parsed.serverName}:${parsed.path} (warning: no matching server configuration found)`);
+        logger.log(`[${this.model}]: Working directory changed to remote server '${parsed.serverName}' at '${parsed.path}' but no 'ssh'/'scp' config was found`);
+        this.conduit.sendMessage('', `Working on remote directory: ${parsed.serverName}:${parsed.path} (warning: no matching server configuration found)`);
       }
     } else {
       this.workingDir = parsed;
       await this.prompt.buildOsPrompt(parsed);
-      logger.log(`Working directory changed to local path '${parsed.path}'`);
-      this.conduit.sendMessage('', `Working directory changed to: ${parsed.path}`);
+      logger.log(`[${this.name}]: Working directory changed to local path '${parsed.path}'`);
+      this.conduit.sendMessage('', `Working on directory: ${parsed.path}`);
     }
     this.buildRuntime();
   }
@@ -243,7 +243,7 @@ export class AxleAgent {
     }
 
     logger.log(
-      `[agent] ${this.name}: loaded session ${sessionId} with ${this.model.conversationHistory.length} history entr${this.model.conversationHistory.length === 1 ? 'y' : 'ies'}`
+      `[${this.name}]: loaded session ${sessionId} with ${this.model.conversationHistory.length} history entr${this.model.conversationHistory.length === 1 ? 'y' : 'ies'}`
     );
     this.conduit.sendMessage('', '\nSession loaded. The conversation continues from it.\n');
     return true;
@@ -257,7 +257,7 @@ export class AxleAgent {
    */
   requestStop(): void {
     this._stopRequested = true;
-    logger.log(`Stop requested for ${this.modelName}`);
+    logger.log(`[${this.name}]: Stop requested for ${this.modelName}`);
   }
 
   /** Alias for requestStop(), used by the IPC layer. */
@@ -305,10 +305,10 @@ export class AxleAgent {
         // A failing session delete must not hide the model result: the next
         // request has already dropped the message from its own history.
         const reason = error instanceof Error ? error.message : String(error);
-        logger.log(`Failed to delete message ${messageId} from the session: ${reason}`);
+        logger.log(`[${this.name}]: Failed to delete message ${messageId} from the session: ${reason}`);
       }
     }
-    logger.log(`Delete message ${messageId}: ${deleted ? 'done' : 'nothing to delete'}`);
+    logger.log(`[${this.name}]: Delete message ${messageId}: ${deleted ? 'done' : 'nothing to delete'}`);
     return deleted;
   }
 
@@ -341,7 +341,7 @@ export class AxleAgent {
     // turn of the task loop; subsequent auto-prompt turns are text-only.
     let currentAttachments: Attachment[] | undefined = input.attachments?.slice(0, 5);
     let followup = true;
-    logger.log(`To ${this.modelName}: ${userInput}`);
+    logger.log(`[${this.name}]: ${userInput}`);
     let attempt = 0;
 
     // Fresh task loop: clear any previous stop request and tell the UI the
@@ -370,7 +370,7 @@ export class AxleAgent {
       while (followup) {
         // Break out cleanly if a stop was requested (e.g. via the Stop button).
         if (this._stopRequested) {
-          logger.log(`Task loop stopped by user request for ${this.modelName}`);
+          logger.log(`[${this.name}]: Task loop stopped by user request.`);
           this.conduit.sendMessage('', 'The task was stopped by user request.', 'md', undefined, this.session);
           break;
         }
@@ -406,7 +406,7 @@ export class AxleAgent {
       // A rejected turn (e.g. a throwing skill executor) must never be silent:
       // report it here instead of letting the rejection escape talk().
       const reason = err instanceof Error ? err.message : String(err);
-      logger.log(`Task loop failed for ${this.modelName}: ${reason}`);
+      logger.log(`[${this.name}]: Task loop failed: ${reason}`);
       this.conduit.sendMessage(msgId, `Task failed: ${reason}`, 'md', undefined, this.session);
     } finally {
       // Runs on EVERY exit path: normal completion, user-requested stop, and a
@@ -428,7 +428,7 @@ export class AxleAgent {
       const conversations = this.session ? this.session.conversations : [];
       const latest = conversations[conversations.length - 1];
       const turns = latest ? latest.turns.length : 0;
-      logger.log('The requested task is completed.');
+      logger.log(`[${this.name}]: The requested task is completed.`);
       this.conduit.sendMessage(msgId, `Conversation is completed in ${turns} turns.`);
     }
     userInput = '';
@@ -438,7 +438,7 @@ export class AxleAgent {
 
   private processActionCall(result: string | ExecutionResponse, msgId: string, followup: boolean, userInput: string, currentAttachments: Attachment[] | undefined) {
     if (ExecutionResponse.isExecutionResponse(result)) {
-      logger.log(`continue: ${result.sequential}`);
+      logger.log(`[${this.name}]: continue: ${result.sequential}`);
       const needPrint = result.print;
       const persist = result.persist;
       let imageUri: string | undefined = undefined;
@@ -479,7 +479,7 @@ export class AxleAgent {
         const prc: Protocol = { id: msgId, message: rsl, content: '', format: 'md', signal: 'Persistable', misc: {} };
         this.conduit.send(prc, this.session);
       } else {
-        logger.log('Empty result');
+        logger.log(`[${this.name}]: Empty result`);
         this.conduit.sendMessage(msgId, 'No response', '', undefined, this.session);
       }
     }
@@ -492,11 +492,11 @@ export class AxleAgent {
       this.conduit.sendMessage(msgId, '', 'image', chatResultImageUri, this.session);
     }
     const [textType, payload, text] = validate(response);
-    logger.log(`Response format: ${textType}`);
+    logger.log(`[${this.name}]: Response format: ${textType}`);
 
     let result: ExecutionResponse | string | null = null;
     if (textType === TextType.TRUNCATED_JSON) {
-      logger.log(`JSON response is truncated. attempt = ${attempt}. Truncated JSON:\n${response}`);
+      logger.log(`[${this.name}]: JSON response is truncated. attempt = ${attempt}. Truncated JSON:\n${response}`);
       if (attempt < 3) {
         const retryPrompt = 'The previous response is truncated, please regenerate the response and consider seperate the response into smaller pieces.';
         result = new ExecutionResponse('', retryPrompt, true, false);
@@ -505,7 +505,7 @@ export class AxleAgent {
         result = new ExecutionResponse('Unrecognized response', '', false, true);
       }
     } else if (textType === TextType.MALFORMATED_JSON) {
-      logger.log(`JSON response format is incorrect. attempt = ${attempt}. Malformed JSON:\n${response}`);
+      logger.log(`[${this.name}]: JSON response format is incorrect. attempt = ${attempt}. Malformed JSON:\n${response}`);
       if (attempt < 3) {
         const retryPrompt = 'The JSON format of the previous response is incorrect, please correct the JSON format and regenerate the response.';
         result = new ExecutionResponse('', retryPrompt, true, false);
@@ -543,7 +543,7 @@ export class AxleAgent {
         this.conduit.sendMessage(messageId, reasoning, "reasoning", undefined, this.session);
       }
       if (action in executors) {
-        logger.log(`find executor for action ${action}`)
+        logger.log(`[${this.name}]: find executor for action ${action}`)
         const actionProps: Array<{ name: string; value: unknown }> = actionJson?.properties ?? [];
         // Malformed property entries (missing `name`, or missing `value`) must not
         // break this summary: JSON.stringify(undefined) returns the *value*
@@ -583,12 +583,12 @@ export class AxleAgent {
         } catch (err) {
           // A failing executor must never leave the UI waiting for a message.
           const reason = err instanceof Error ? err.message : String(err);
-          logger.log(`executor ${action} failed: ${reason}`);
+          logger.log(`[${this.name}]: executor ${action} failed: ${reason}`);
           this.conduit.sendMessage(messageId, `Error executing ${action}: ${reason}`, 'md', undefined, this.session);
           return new ExecutionResponse(`Error executing ${action}: ${reason}`, '', false, true);
         }
       } else {
-        logger.log('no action is defined');
+        logger.log('[${this.name}]: no action is defined');
         const data = extractJson(jsonPayload);
         if (data) {
           const props: Record<string, any> = {};
@@ -598,7 +598,7 @@ export class AxleAgent {
           let content = '';
           for (const k in props) {
             if (k === 'svg') {
-              logger.log('receiving svg image...')
+              logger.log(`[${this.name}]: receiving svg image...`)
               this.conduit.sendMessage(messageId, '', 'svg', props[k], this.session);
             } else {
               content += `### ${k}:\n\n${props[k]}\n\n`;
@@ -619,7 +619,7 @@ export class AxleAgent {
       // the turn: report it and hand the model a sequential prompt asking it
       // to regenerate a well-formed action JSON.
       const reason = err instanceof Error ? err.message : String(err);
-      logger.log(`execute() failed: ${reason}`);
+      logger.log(`[${this.name}]: execute() failed: ${reason}`);
       const retryPrompt =
         `The previous action JSON is malformed: ${reason}. ` +
         'Please regenerate a valid action JSON with the correct schema ' +

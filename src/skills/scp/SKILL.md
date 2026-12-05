@@ -34,7 +34,7 @@ When the skill is triggered, the LLM must:
 
 1. **Extract** the following from the user's request (asking clarifying questions only if truly ambiguous):
    - **operation** (required): The copy direction. One of `upload` (local to remote) or `download` (remote to local).
-   - **host** (required): The remote host to connect to (must be a configured host name in `.axle`).
+   - **host** (required): The remote host to connect to (must be a configured host name in `.skill.config`).
    - **localPath** (required): Path to the local file. Required for both operations.
    - **remotePath** (required): Path on the remote host. Required for both operations.
    - **timeout** (optional): Maximum execution time in seconds. Defaults to `30`. Max `120`.
@@ -74,7 +74,7 @@ The LLM's response MUST be a pure JSON string with no code fence.
 |---------------|---------|----------|-----------------------------------------------------------------------|
 | `action`      | string  | Yes      | Must be exactly `"scp"`.                                              |
 | `operation`   | string  | Yes      | One of `upload`, `download`.                                          |
-| `host`        | string  | Yes      | Remote host name as configured in `.axle`.                            |
+| `host`        | string  | Yes      | Remote host name as configured in `.skill.config`.                            |
 | `localPath`   | string  | Yes      | Local file path. Required for both operations.                        |
 | `remotePath`  | string  | Yes      | Remote file path. Required for both operations.                       |
 | `timeout`     | string  | No       | Timeout in seconds. Default `"30"`. Max `"120"`.                     |
@@ -92,7 +92,7 @@ The LLM's response MUST be a pure JSON string with no code fence.
 
 ### SCP Connection Configuration
 
-The SCP configuration should always be in `.axle` in the working directory.
+The SCP configuration should always be in `.skill.config` in the home dir's .axle folder.
 
 Sample configuration:
 ```JSON
@@ -231,7 +231,7 @@ User Prompt
 5. Enforce a reasonable timeout (default 30s, max 120s).
 6. Limit the output size to prevent excessive output (default 1MB max).
 7. Always echo the JSON payload so the user can review before execution.
-8. Connection details (host, port, user, auth_type, password/key) must be provided in the `.axle` configuration; do not read them from external files without explicit user consent.
+8. Connection details (host, port, user, auth_type, password/key) must be provided in the `.skill.config` configuration; do not read them from external files without explicit user consent.
 9. Do not expose passwords or private keys in logs or error messages; mask them if shown.
 10. Ensure the remote directory exists or is creatable before upload; do not use unsafe shell expansion.
 11. Refuse transfers that modify SSH configuration or install backdoors.

@@ -27,7 +27,6 @@ import {
   isProbablyTextFile,
   sftpReadFileBuffer,
   sftpWriteFile,
-  sftpMkdir,
   remoteFileExists
 } from './common/common';
 // Message ids live in a dependency-free module so the RENDERER can mint ids
@@ -2247,12 +2246,12 @@ function registerIpc(): void {
         // message belongs to. Both worlds are handled below unchanged, so a
         // highlighted LOCAL folder writes with fs and a highlighted REMOTE folder
         // writes over the cached SFTP session.
+        const isSkill = asSkill === true;
         const overrideDir = typeof targetDir === 'string' ? targetDir.trim() : '';
         const workingDirStr = resolveAgent(modelName)?.getCwd() ?? process.cwd();
-        const parsed = overrideDir ? parsePath(overrideDir) : parsePath(workingDirStr);
+        const parsed = (overrideDir && !isSkill) ? parsePath(overrideDir) : parsePath(workingDirStr);
 
         // 'Save as Skill' targets `<workingDir>/.axle/skills`.
-        const isSkill = asSkill === true;
 
         if (parsed.kind === 'remote') {
           const resolved = resolveRemoteTarget(parsed.serverName, modelName);

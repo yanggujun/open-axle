@@ -351,7 +351,7 @@ function grepFromPayload(payload: string | Record<string, any>, runtime?: Runtim
   }
 
   if (output.length <= 0) {
-    return _wrapResponse('No file is found', data.sequential);
+    return _wrapResponse('No file is found', data.sequential, data.prompt);
   }
 
   return _wrapResponse(formatResult(output), data.sequential, data.prompt);
@@ -468,7 +468,7 @@ async function grepFromPayloadRemote(
     }
 
     if (seen.size === 0) {
-      return _wrapResponse('No file is found', data.sequential);
+      return _wrapResponse('No file is found', data.sequential, data.prompt);
     }
 
     if (fileLimitReached) {
