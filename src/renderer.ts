@@ -46,7 +46,7 @@ import {
 } from './attachment';
 import { renderDiffInto } from './diffView';
 
-import { UP_ARROW_SVG, DOWN_ARROW_SVG, DOUBLE_UP_ARROW_SVG, SEND_ARROW_SVG, STOP_SVG, ICON_SKILLS, ICON_RELOAD, ICON_CLEAR, SCROLL_FIRST_ARROW_SVG, SCROLL_LAST_ARROW_SVG } from './icons';
+import { UP_ARROW_SVG, DOWN_ARROW_SVG, DOUBLE_UP_ARROW_SVG, SEND_ARROW_SVG, STOP_SVG, ICON_SKILLS, ICON_RELOAD, ICON_CLEAR, SCROLL_FIRST_ARROW_SVG, SCROLL_LAST_ARROW_SVG, appIconDataUrl } from './icons';
 /**
  * Destination for a 'Save' action taken from the chat log or an image preview:
  * the folder pointed at by the HIGHLIGHT in the Files tab, expressed the way the
@@ -3073,6 +3073,23 @@ function openCreateDialog(anchor?: HTMLElement): void {
 // ---- Tab rendering ----
 function renderTabs(): void {
   tabBar.innerHTML = '';
+
+  // App icon pinned to the LEFT-MOST end of the model tab bar. The artwork is
+  // the inline SVG in src/icons.ts, turned into a data: URL by appIconDataUrl()
+  // -- no file is loaded, so the icon needs no path resolution and renders the
+  // same from source (npm start), from a packaged asar and from an npm install.
+  // The bar is cleared just above, so prepending here keeps the icon the FIRST
+  // child on every rebuild: it can never be duplicated and never drifts behind
+  // the tabs as they are re-rendered.
+  const appIcon = document.createElement('img');
+  appIcon.className = 'tabbar-app-icon';
+  appIcon.src = appIconDataUrl();
+  appIcon.alt = '';
+  appIcon.setAttribute('aria-hidden', 'true');
+  appIcon.width = 18;
+  appIcon.height = 18;
+  appIcon.draggable = false;
+  tabBar.prepend(appIcon);
 
   for (const model of models) {
     const isActive = model.name === currentModelName;

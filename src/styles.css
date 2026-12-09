@@ -394,6 +394,39 @@ h1 {
   flex: 0 0 auto;
 }
 
+/* App icon pinned to the LEFT-MOST end of the model tab bar. renderTabs()
+   prepends the <img class="tabbar-app-icon"> right after clearing the bar, so
+   this element always opens the strip.
+
+   The WIDTH must stay DEFINITE. This is a replaced element whose source SVG
+   declares width="800" height="800", and a replaced element with `width: auto`
+   resolves to that intrinsic width -- the icon then paints at its full 800px
+   and looks like the original artwork dropped into the strip. `aspect-ratio`
+   cannot override that once BOTH width and height are auto.
+
+   So the width is a fixed 36px (about one tab's height) while the HEIGHT is
+   left auto: #tab-bar is a flex row with align-items: stretch, a 6px top
+   padding and no bottom padding, so the stretched height equals the tabs' own
+   height and the icon's top and bottom edges sit flush with theirs. object-fit:
+   contain keeps the square artwork undistorted inside that box, so the icon
+   reads as an app tile the height of a tab.
+
+   If the tabs ever grow taller (a larger font or more padding), bump this one
+   width to match. It never takes a click or a drag, so the collapse control
+   and the tabs stay the only interactive things in the header. */
+.tab-bar .tabbar-app-icon {
+  flex: 0 0 auto;
+  align-self: stretch;
+  width: 36px;
+  height: auto;
+  object-fit: contain;
+  display: block;
+  margin-right: 6px;
+  user-select: none;
+  pointer-events: none;
+  -webkit-user-drag: none;
+}
+
 .tab-button {
   display: flex;
   align-items: center;
