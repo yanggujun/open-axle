@@ -345,17 +345,24 @@ function makeElision(label: string): HTMLElement {
  * line and every differing word. The container is emptied first, so it can be
  * the freshly created .message-body of a chat message.
  *
- * Only CONTEXT_LINES unchanged rows are rendered on either side of the change:
- * everything further away collapses into a .diff-elision marker, so a one-line
- * edit in a 3000-line file stays readable. The summary underneath still counts
- * the WHOLE edit, because the statistics are gathered before the window is cut.
+ * By DEFAULT only CONTEXT_LINES unchanged rows are rendered on either side of
+ * the change: everything further away collapses into a .diff-elision marker, so
+ * a one-line edit in a 3000-line file stays readable. The summary underneath
+ * still counts the WHOLE edit, because the statistics are gathered before the
+ * window is cut.
+ *
+ * `options.wholeFile` shows EVERY row instead, with no elision: that is what a
+ * diff OF a file (the git view's whole-file diff) asks for, where the point is
+ * the file itself rather than the few lines around one change.
  */
 export function renderDiffInto(
   container: HTMLElement,
   origin: string,
   updated: string,
-  filePath?: string
+  filePath?: string,
+  options?: { wholeFile?: boolean }
 ): void {
+  const wholeFile = options?.wholeFile === true;
   container.textContent = '';
 
   // The file this diff belongs to, shown ABOVE the grid so the reader knows
@@ -401,10 +408,17 @@ export function renderDiffInto(
   // The rendered window: 10 unchanged rows above the first change and 10 below
   // the last one. With no change at all there is nothing to surround, so the
   // head of the file is shown instead of the entire (identical) text.
-  const windowStart =
-    firstChanged === -1 ? 0 : Math.max(0, firstChanged - CONTEXT_LINES);
-  const windowEnd =
-    firstChanged === -1
+  // wholeFile renders the ENTIRE file; otherwise the window is CONTEXT_LINES
+  // unchanged rows around the change. With no change at all the default shows
+  // the head of the file, because an identical pair has nothing to surround.
+  const windowStart = wholeFile
+    ? 0
+    : firstChanged === -1
+      ? 0
+      : Math.max(0, firstChanged - CONTEXT_LINES);
+  const windowEnd = wholeFile
+    ? rows.length - 1
+    : firstChanged === -1
       ? Math.min(rows.length - 1, CONTEXT_LINES)
       : Math.min(rows.length - 1, lastChanged + CONTEXT_LINES);
 

@@ -62,6 +62,131 @@ export interface RemoteServer {
 }
 
 /**
+ * One changed file reported by `git status`.
+ *
+ * `status` is the two porcelain state columns with surrounding spaces removed
+ * ('M', 'A', 'D', 'R', '??', ...), so the git view can group and colour the row
+ * without re-parsing git's output.
+ */
+export interface GitChange {
+  path: string;
+  status: string;
+}
+
+/** A repository found one level below the working directory. */
+export interface GitSubRepo {
+  name: string;
+  path: string;
+}
+
+/**
+ * Verdict of the git probe for a working directory.
+ *
+ * `kind` says what the UI should do next: 'repo' means the directory itself is
+ * inside a repository (so its changes can be listed at once), 'subrepos' means
+ * it only CONTAINS repositories one level down (so one must be picked) and
+ * 'none' means neither, which is reported as a plain message.
+ */
+export interface GitScanResult {
+  ok: boolean;
+  installed: boolean;
+  kind: 'repo' | 'subrepos' | 'none';
+  dir: string;
+  /** Repository root when `kind` is 'repo' (absolute path). */
+  repoRoot?: string;
+  /** Repositories found directly below `dir` when `kind` is 'subrepos'. */
+  repos?: GitSubRepo[];
+  /** Set when the directory could not be inspected at all (e.g. 'remote'). */
+  reason?: 'remote';
+}
+
+/** Result of reading a repository's changed files. */
+export interface GitStatusResult {
+  ok: boolean;
+  branch?: string;
+  repoRoot?: string;
+  changes?: GitChange[];
+  error?: string;
+}
+
+/**
+ * ONE commit of the branch history shown by the git view's History pane.
+ *
+ * `own` tells the two halves of the story apart: a commit made ON the current
+ * branch (after it forked) or one inherited from the PARENT branch it forked
+ * from. The renderer paints an inherited row with its `branch` tag so the
+ * reader can see where the history came from before the split.
+ */
+export interface GitLogCommit {
+  hash: string;
+  shortHash: string;
+  author: string;
+  date: string;
+  subject: string;
+  own: boolean;
+  branch: string;
+}
+
+/**
+ * Result of reading a branch's history.
+ *
+ * `branch` is the current branch, `parent` the branch it most likely forked
+ * from (the configured upstream, else the usual trunk name) and `forkPoint`
+ * the commit they share - the boundary between `own` commits and inherited
+ * ones. A repository without a usable parent still returns a plain log of the
+ * current branch.
+ */
+export interface GitLogResult {
+  ok: boolean;
+  branch?: string;
+  parent?: string;
+  forkPoint?: string;
+  commits?: GitLogCommit[];
+  error?: string;
+}
+
+/**
+ * Both versions of ONE changed file, for the git view's whole-file diff.
+ *
+ * The diff is computed in the RENDERER (renderDiffInto does the side-by-side
+ * layout and the word-level highlighting), so main only has to deliver the two
+ * texts: `before` is the HEAD version, `after` the working-tree version. Either
+ * may be EMPTY, which is how a newly added file (no HEAD version) and a deleted
+ * one (no working-tree version) are expressed - an absent side of a diff is not
+ * an error.
+ *
+ * `binary` is set when a side could not be read as text; `error` carries a
+ * message for a genuine failure (git refused, file too large to compare).
+ */
+export interface GitFileDiffResult {
+  ok: boolean;
+  before?: string;
+  after?: string;
+  binary?: boolean;
+  error?: string;
+}
+
+/**
+ * ONE file changed by a single commit, for the files listed under a commit in
+ * the git view's History pane.
+ *
+ * `status` is the name-status letter git reports for the change ('M', 'A', 'D',
+ * 'R', ...), so the pane can reuse the very same badge colours the changed-file
+ * list uses.
+ */
+export interface GitCommitFile {
+  path: string;
+  status: string;
+}
+
+/** Result of listing the files a single commit changed. */
+export interface GitCommitFilesResult {
+  ok: boolean;
+  files?: GitCommitFile[];
+  error?: string;
+}
+
+/**
  * Raw protocol message kept with a stored turn.
  *
  * Mirrors the conduit Protocol, narrowed to the fields the 'Sessions' tab can
@@ -313,6 +438,104 @@ const axleApi = {
    */
   listEntries: (dir: string): Promise<{ name: string; type: 'file' | 'folder' }[]> =>
     ipcRenderer.invoke('axle:listEntries', dir),
+
+  /**
+   * Probe git for a directory (the model's working directory when `dir` is
+   * omitted): whether git is installed, whether the directory is inside a
+   * repository, and - failing that - which IMMEDIATE sub-directories are
+   * repositories. The Files tab's git view calls this first and narrates the
+   * verdict before listing anything.
+   */
+  gitScan: (dir?: string, modelName?: string): Promise<GitScanResult> =>
+    ipcRenderer.invoke('axle:gitScan', dir, modelName),
+
+  /**
+   * Read the changed files of a repository, together with its current branch.
+   * `repoDir` is the path the scan reported (a repository root or any directory
+   * inside one).
+   *
+   * A workspace path (ssh://) is read ON THE SERVER over the same cached SSH
+   * connection the Files tab browses with; `modelName` only selects which
+   * agent's skill config resolves the server, exactly as it does for the scan.
+   */
+  gitStatus: (repoDir: string, modelName?: string): Promise<GitStatusResult> =>
+    ipcRenderer.invoke('axle:gitStatus', repoDir, modelName),
+
+  /**
+   * Read the HISTORY of the current branch: its own commits, newest first,
+   * followed by the commits it inherited from the branch it forked from.
+   *
+   * The split point is a real git fork point (merge-base against the likely
+   * parent branch), so the pane shows where this branch started - the parent's
+   * commits BEFORE that point - alongside everything done on it since. A
+   * repository without a usable parent still returns its plain log, so the
+   * pane is never empty just because no trunk branch could be found.
+   *
+   * A workspace path (ssh://) is read ON THE SERVER over the same cached SSH
+   * connection the status call uses; `modelName` only picks which agent's
+   * skill config resolves the server.
+   */
+  gitLog: (repoDir: string, modelName?: string): Promise<GitLogResult> =>
+    ipcRenderer.invoke('axle:gitLog', repoDir, modelName),
+
+  /**
+   * Read BOTH versions of one changed file, so the git view can show the diff
+   * of the whole file instead of only its status letter.
+   *
+   * `repoDir` is the repository the scan reported and `filePath` the
+   * repo-relative path of one row (exactly the `path` a change carries), so the
+   * two together identify the file without the renderer having to join paths
+   * itself. A workspace path (ssh://) is read ON THE SERVER, over the same
+   * cached SSH connection the status call uses.
+   *
+   * Resolves { ok, before, after } - the HEAD text and the working-tree text,
+   * either of which may be empty for an added or a deleted file - or
+   * { ok: false, error } when the file cannot be compared (binary content, too
+   * large to diff, or git refusing to read it).
+   */
+  gitFileDiff: (
+    repoDir: string,
+    filePath: string,
+    modelName?: string
+  ): Promise<GitFileDiffResult> =>
+    ipcRenderer.invoke('axle:gitFileDiff', repoDir, filePath, modelName),
+
+  /**
+   * List the files ONE commit changed, for the git view's History pane.
+   *
+   * `commit` is the full commit hash a History row carries. The pane expands the
+   * row into the files that commit touched, so a reader can drill from a commit
+   * into its changes without leaving the view. A workspace path (ssh://) is read
+   * ON THE SERVER, over the same cached SSH connection gitStatus uses.
+   *
+   * Resolves { ok, files } with one { path, status } row per file, or
+   * { ok: false, error }.
+   */
+  gitCommitFiles: (
+    repoDir: string,
+    commit: string,
+    modelName?: string
+  ): Promise<GitCommitFilesResult> =>
+    ipcRenderer.invoke('axle:gitCommitFiles', repoDir, commit, modelName),
+
+  /**
+   * Read BOTH versions of one file at a single COMMIT, for the git view's
+   * whole-file diff of a file listed under a History row.
+   *
+   * Unlike gitFileDiff (which compares HEAD against the working tree) this
+   * compares `commit^` against `commit`, so the diff shows exactly what that
+   * commit changed. `before` and `after` may each be empty for a root commit or
+   * an added/deleted file. A workspace path (ssh://) is read ON THE SERVER.
+   *
+   * Resolves { ok, before, after } or { ok: false, error }.
+   */
+  gitCommitFileDiff: (
+    repoDir: string,
+    commit: string,
+    filePath: string,
+    modelName?: string
+  ): Promise<GitFileDiffResult> =>
+    ipcRenderer.invoke('axle:gitCommitFileDiff', repoDir, commit, filePath, modelName),
 
   /**
    * List sub-directories of a directory on a REMOTE server, over SSH. Used by

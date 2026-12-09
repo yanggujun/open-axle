@@ -106,6 +106,12 @@ let listEl: HTMLElement | null = null;
 let pageFile: string | undefined;
 let pageHasMore = false;
 const renderedIds = new Set<string>();
+/**
+ * The sessions actually on screen, in rendered order (newest first, plus
+ * whatever older pages were appended). Handed to the detail dialog so its
+ * up/down buttons can step through exactly the rows the user can see.
+ */
+const renderedItems: SessionSummary[] = [];
 let moreEl: HTMLElement | null = null;
 
 /** True while a page request is in flight, so a double click cannot stack. */
@@ -242,6 +248,9 @@ function renderSessions(items: SessionSummary[], replace: boolean): void {
     row.appendChild(head);
     listEl.appendChild(row);
     renderedIds.add(item.sessionId);
+    // Keep the summary in RENDER order, so the detail dialog's up/down buttons
+    // step through the rows exactly as they appear (newest first).
+    renderedItems.push(item);
     if (firstNewRow === null) {
       firstNewRow = row;
     }
@@ -305,6 +314,9 @@ function resetPaging(): void {
   pageFile = undefined;
   pageHasMore = false;
   renderedIds.clear();
+  // The rows those summaries described are about to go, so the navigation
+  // order the detail dialog walks goes with them.
+  renderedItems.length = 0;
   clearMoreBar();
   loadingPage = false;
 }
@@ -506,6 +518,13 @@ function buildDetailButton(item: SessionSummary): HTMLButtonElement {
       sessionId: item.sessionId,
       fromFile: item.fromFile,
       description: item.description,
+      // The rows currently on screen, in render order, so the modal's up/down
+      // buttons step between the sessions the user can actually see.
+      sessions: renderedItems.map((entry) => ({
+        sessionId: entry.sessionId,
+        fromFile: entry.fromFile,
+        description: entry.description,
+      })),
     });
   });
 

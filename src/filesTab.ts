@@ -36,7 +36,18 @@
  */
 
 import type { RightTabContext, RightTabInstance } from './rightWorkspace';
-import { getFileIcon } from './fileIcons';
+import {
+  getFileIcon,
+  FILE_NEW_ICON_PATH,
+  FILE_NEW_FOLDER_ICON_PATH,
+  FILE_COPY_ICON_PATH,
+  FILE_PASTE_ICON_PATH,
+  FILE_RENAME_ICON_PATH,
+  FILE_GIT_VIEW_ICON_PATH,
+  FILE_DELETE_ICON_PATH,
+  FILE_MORE_ACTIONS_ICON_PATH,
+  VIEW_ICON_PATHS
+} from './icons';
 import { openFileEditor } from './fileEditor';
 import { openImageViewer } from './imageViewer';
 // The tabbed area between the chat and the right dock. openInViewSpace returns
@@ -54,6 +65,7 @@ import { openImageViewer } from './imageViewer';
 // to a modal dialog. isMarkdownFilePath still gates the RENDERED-markdown
 // preview, which only .md/.markdown may use.
 import { openInViewSpace, isMarkdownFilePath } from './viewSpace';
+import { showGitView } from './gitView';
 
 /** The dock tab id used to open this view. */
 export const FILES_TAB_ID = 'files';
@@ -367,20 +379,199 @@ let actionButtons: {
   deleteEntry: HTMLButtonElement;
 } | null = null;
 
+// ---- Row action strip (copy path / view / edit on the highlighted row) ----
+//
+// The highlighted row carries its own small toolbar at its right edge, so the
+// three actions are one click away instead of hidden behind a right-click menu.
+// They left-to-right are: copy the item's path into the chat box, view the file
+// and edit the file (the last one only when the file is editable).
+
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
+/**
+ * Build a small stroke icon from path data, matching the viewer headers.
+ *
+ * This is the SAME convention the file editor, the image viewer, the path box
+ * and the view space use (see src/pathBox.ts): a 16x16 viewBox drawn at 14x14,
+ * no fill, `currentColor` stroke at 1.5 with round caps and joins. Copying it
+ * here keeps the row buttons visually identical to every other icon button in
+ * the application, and lets the CSS colour them through `color`.
+ */
+const buildIcon = (paths: string[]): SVGSVGElement => {
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('viewBox', '0 0 16 16');
+  svg.setAttribute('width', '14');
+  svg.setAttribute('height', '14');
+  svg.setAttribute('aria-hidden', 'true');
+  svg.setAttribute('focusable', 'false');
+  for (const d of paths) {
+    const pathEl = document.createElementNS(SVG_NS, 'path');
+    pathEl.setAttribute('d', d);
+    pathEl.setAttribute('fill', 'none');
+    pathEl.setAttribute('stroke', 'currentColor');
+    pathEl.setAttribute('stroke-width', '1.5');
+    pathEl.setAttribute('stroke-linecap', 'round');
+    pathEl.setAttribute('stroke-linejoin', 'round');
+    svg.appendChild(pathEl);
+  }
+  return svg;
+};
+
+/** Copy glyph: the back sheet and the front sheet of a stacked page pair. */
+const ICON_ACTION_COPY = [
+  'M5.5 5.5h7a1 1 0 0 1 1 1v7a1 1 0 0 1-1 1h-7a1 1 0 0 1-1-1v-7a1 1 0 0 1 1-1z',
+  'M10.5 5.5v-2a1 1 0 0 0-1-1h-6a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h1'
+];
+
+/** View glyph: an open eye with its pupil. Defined in src/icons.ts, because the
+ * git view's changed-file row draws the very same button. */
+const ICON_ACTION_VIEW = VIEW_ICON_PATHS;
+
+/** Edit glyph: a pencil with its nib line. */
+const ICON_ACTION_EDIT = [
+  'M11.4 1.9l2.7 2.7-8.1 8.1-3.6.9.9-3.6 8.1-8.1z',
+  'M9.6 3.7l2.7 2.7'
+];
+
+/**
+ * Build one icon button for a row's action strip.
+ *
+ * The click is stopped from bubbling because the row's OWN click handler
+ * selects (and, for a folder, expands) it: without the stop a button press
+ * would also re-run that handler.
+ */
+function rowActionButton(title: string, paths: string[], onClick: () => void): HTMLButtonElement {
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'files-row-action';
+  btn.title = title;
+  // Built as SVG ELEMENTS, not markup: buildIcon() produces the same stroke
+  // icon the rest of the application uses, and its `currentColor` stroke lets
+  // the CSS below colour it (grey at rest, accent on hover).
+  btn.appendChild(buildIcon(paths));
+  btn.addEventListener('click', (e: MouseEvent) => {
+    e.stopPropagation();
+    onClick();
+  });
+  return btn;
+}
+
+/**
+ * Attach the action strip to a highlighted row.
+ *
+ * 'Copy path' is always offered: a LOCAL entry contributes its path RELATIVE TO
+ * THE WORKING DIRECTORY (the form the agent resolves against its own cwd) and a
+ * REMOTE entry contributes its own name, exactly as the old double-click did.
+ * The text lands in the chat box AT THE CARET.
+ *
+ * 'View' and 'Edit' are decided by the MAIN process - the image whitelist and
+ * the text/byte sniff both need fs - so they are requested together and the two
+ * buttons are appended only when their verdict allows the action. Edit is
+ * therefore absent for a binary file, which is what keeps a dead button off the
+ * row.
+ */
+function buildRowActions(row: HTMLElement, entry: SelectedEntry): void {
+  // IDEMPOTENT: clicking the ALREADY highlighted row selects it again, and a
+  // second strip would be appended on top of the first. The buttons then stack
+  // up under the pointer, so every further click landed on a fresh button and
+  // reopened the viewer - the repeated-image bug. Dropping the previous strip
+  // first keeps exactly one strip per row, so each click hits one button once.
+  const previous = row.querySelector(':scope > .files-row-actions');
+  if (previous) {
+    previous.remove();
+  }
+
+  const strip = document.createElement('span');
+  strip.className = 'files-row-actions';
+
+  strip.appendChild(
+    rowActionButton('Copy this path into the chat box', ICON_ACTION_COPY, () => {
+      if (!insertToChatHandler) {
+        return;
+      }
+      insertToChatHandler(entry.remote ? entry.name : relativeToRoot(entry.dir, entry.name));
+    })
+  );
+
+  row.appendChild(strip);
+
+  const axle = getAxle();
+  if (!axle) {
+    return;
+  }
+  const modelName = currentModelName ?? undefined;
+  const viewCheck =
+    typeof axle.canViewFile === 'function'
+      ? axle.canViewFile(entry.path, modelName)
+      : Promise.resolve({ viewable: false, kind: '' as const, reason: '' });
+  const editCheck =
+    typeof axle.canEditFile === 'function'
+      ? axle.canEditFile(entry.path, modelName)
+      : Promise.resolve({ editable: false, reason: '' });
+
+  void Promise.all([viewCheck, editCheck])
+    .then(([preview, verdict]) => {
+      // The highlight may have moved on while the verdicts were in flight; in
+      // that case this strip is already detached and nothing is appended.
+      if (selectedRowEl !== row) {
+        return;
+      }
+      const viewKind = (preview && preview.kind) || '';
+      if (preview && preview.viewable) {
+        strip.appendChild(
+          rowActionButton('View ' + entry.name, ICON_ACTION_VIEW, () => {
+            void startViewFile(entry.path, entry.name, true, viewKind);
+          })
+        );
+      }
+      if (verdict && verdict.editable) {
+        strip.appendChild(
+          rowActionButton('Open ' + entry.name + ' in the editor', ICON_ACTION_EDIT, () => {
+            void startEditFile(entry.path, entry.name, true, entry.remote);
+          })
+        );
+      }
+    })
+    .catch(() => {
+      // A failed verdict simply means no View/Edit button: the row keeps the
+      // copy action, and the failure is already reported by the bridge.
+    });
+}
+
+/**
+ * Re-apply the highlight - and its action strip - to a row that a poll-driven
+ * re-render just rebuilt, when that row is the selected one.
+ */
+function restoreSelectedRow(row: HTMLElement, key: string, entry: SelectedEntry): boolean {
+  if (selectedFileKey !== key) {
+    return false;
+  }
+  selectedRowEl = row;
+  row.classList.add('selected');
+  buildRowActions(row, entry);
+  return true;
+}
+
 /**
  * Select `row` (which highlights its name via the .selected class in
- * workingDir.css), remember the entry it represents and refresh the toolbar.
- * Clearing the highlight from the previously selected row keeps exactly ONE
- * name highlighted.
+ * workingDir.css), remember the entry it represents, give it the action strip
+ * (copy path / view / edit) and refresh the toolbar. Clearing the highlight
+ * from the previously selected row - together with its strip - keeps exactly
+ * ONE name highlighted and one set of row actions on screen.
  */
 function markSelected(row: HTMLElement, key: string, entry: SelectedEntry): void {
   if (selectedRowEl && selectedRowEl !== row) {
     selectedRowEl.classList.remove('selected');
+    const stale = selectedRowEl.querySelector(':scope > .files-row-actions');
+    if (stale) {
+      stale.remove();
+    }
   }
   selectedFileKey = key;
   selectedRowEl = row;
   selectedEntry = entry;
   row.classList.add('selected');
+  buildRowActions(row, entry);
   updateActionButtons();
 }
 
@@ -1374,124 +1565,13 @@ async function startViewFile(
   }
 }
 
-/** Options accepted by openFileContextMenu. */
-interface FileContextMenuOptions {
-  event: MouseEvent;
-  filePath: string;
-  fileName: string;
-  editable: boolean;
-  reason: string;
-  /** True when the file is viewable, so 'View' is enabled (image OR text). */
-  viewable: boolean;
-  /**
-   * Which viewer the verdict chose: 'image' opens the preview dialog, 'text'
-   * opens the read-only editor. Left out (or '') when nothing is viewable, so
-   * the failure call sites need no change.
-   */
-  viewKind?: 'image' | 'text' | '';
-  /** Tooltip shown on the disabled 'View' item (why it cannot be shown). */
-  viewReason: string;
-  /** True for ssh:// entries: their saves need an explicit listing refresh. */
-  isRemote: boolean;
-}
-
-/**
- * Open the file context menu at the pointer with the 'View' and 'Edit' items.
- *
- * The two items are gated independently, so a file that is an image shows
- * 'View' enabled and 'Edit' disabled while a text file shows the opposite. A
- * disabled item is dimmed and carries its reason as a tooltip, so the menu
- * always explains itself instead of silently doing nothing.
- */
-function openFileContextMenu(opts: FileContextMenuOptions): void {
-  closeFileContextMenu();
-  if (!cardEl) return;
-
-  const menu = document.createElement('div');
-  menu.className = 'files-ctxmenu';
-
-  // 'View' comes first: showing a file is a read-only action, listed above the
-  // editor as it is in most file browsers. It covers BOTH kinds of file now:
-  // an image opens the preview dialog and a text file opens the read-only
-  // editor, so the item is enabled whenever the verdict is viewable.
-  const viewItem = document.createElement('div');
-  viewItem.className = 'files-ctxmenu-item';
-  viewItem.textContent = 'View';
-  if (!opts.viewable) {
-    viewItem.classList.add('disabled');
-    viewItem.title = opts.viewReason || 'This file cannot be viewed';
-  } else if (opts.viewKind === 'text') {
-    viewItem.title = 'Show ' + opts.fileName + ' (read-only)';
-  } else {
-    viewItem.title = 'Show ' + opts.fileName;
-  }
-  viewItem.addEventListener('click', () => {
-    void startViewFile(opts.filePath, opts.fileName, opts.viewable, opts.viewKind || '');
-  });
-  menu.appendChild(viewItem);
-
-  const item = document.createElement('div');
-  item.className = 'files-ctxmenu-item';
-  item.textContent = 'Edit';
-  if (!opts.editable) {
-    item.classList.add('disabled');
-    item.title = opts.reason || 'This file cannot be edited';
-  } else {
-    item.title = 'Open ' + opts.fileName + ' in the editor';
-  }
-  item.addEventListener('click', () => {
-    void startEditFile(opts.filePath, opts.fileName, opts.editable, opts.isRemote);
-  });
-  menu.appendChild(item);
-
-  cardEl.appendChild(menu);
-  ctxMenuEl = menu;
-
-  // Position the menu at the pointer, clamped inside the card so it can never
-  // be drawn outside the view. Coordinates are relative to the card because
-  // the menu is absolutely positioned against it (see workingDir.css).
-  const rect = cardEl.getBoundingClientRect();
-  const menuW = menu.offsetWidth;
-  const menuH = menu.offsetHeight;
-  let left = opts.event.clientX - rect.left;
-  let top = opts.event.clientY - rect.top;
-  if (left + menuW > rect.width - 4) left = Math.max(4, rect.width - menuW - 4);
-  if (top + menuH > rect.height - 4) top = Math.max(4, rect.height - menuH - 4);
-  menu.style.left = Math.max(4, left) + 'px';
-  menu.style.top = Math.max(4, top) + 'px';
-
-  // Dismiss on an outside click, Escape, a scroll of the listing, or when the
-  // window is resized or loses focus. Every listener is torn down on close.
-  ctxDismissers.push(
-    onCtx(
-      document,
-      'mousedown',
-      (e: Event) => {
-        if (ctxMenuEl && !ctxMenuEl.contains(e.target as Node)) closeFileContextMenu();
-      },
-      true
-    )
-  );
-  ctxDismissers.push(
-    onCtx(
-      window,
-      'keydown',
-      (e: Event) => {
-        if ((e as KeyboardEvent).key === 'Escape') {
-          e.preventDefault();
-          closeFileContextMenu();
-        }
-      },
-      true
-    )
-  );
-  ctxDismissers.push(onCtx(document, 'scroll', () => closeFileContextMenu(), true));
-  ctxDismissers.push(onCtx(window, 'resize', () => closeFileContextMenu(), false));
-  ctxDismissers.push(onCtx(window, 'blur', () => closeFileContextMenu(), false));
-}
+// The right-click file menu was REMOVED: a selected row shows its own copy /
+// view / edit buttons, so startViewFile and startEditFile are now reached from
+// there. closeFileContextMenu is kept because the listing teardown and the
+// dialogs still call it to drop any stale dismissers.
 
 // Row icons (folder / per-file-type) are produced as inline SVG documents by
-// src/fileIcons.ts (getFileIcon). There are no glyph constants here any more.
+// src/icons.ts (getFileIcon). There are no glyph constants here any more.
 
 // ---- Filesystem change tracking (LOCAL and REMOTE directories) ----
 //
@@ -2067,12 +2147,16 @@ async function renderDir(container: HTMLElement, dir: string): Promise<void> {
       caret.textContent = '\u25b8'; // collapsed triangle
       icon.innerHTML = getFileIcon(entry.name, true);
 
-      // Re-apply the highlight when a poll-driven re-render rebuilds the row, so
-      // a selected FOLDER keeps looking selected (files do the same below).
-      if (selectedFileKey === key) {
-        row.classList.add('selected');
-        selectedRowEl = row;
-      }
+      // Re-apply the highlight AND its action strip when a poll-driven re-render
+      // rebuilds the row, so a selected FOLDER keeps looking selected and keeps
+      // its buttons (files do the same below).
+      restoreSelectedRow(row, key, {
+        dir,
+        name: entry.name,
+        type: 'folder',
+        remote: false,
+        path: childPath
+      });
 
       const children = document.createElement('div');
       children.className = 'files-children';
@@ -2081,24 +2165,10 @@ async function renderDir(container: HTMLElement, dir: string): Promise<void> {
       container.appendChild(row);
       container.appendChild(children);
 
-      // DOUBLE-CLICKING a FOLDER copies its path RELATIVE TO THE CURRENT WORKING
-      // DIRECTORY into the active chat box, exactly like a file row above, so a
-      // whole directory can be referenced in the next message without retyping
-      // its long absolute path. A double-click deliberately does NOT also expand
-      // or collapse the folder: the toggle queued by the click handler below is
-      // cancelled here, before it can run.
-      let toggleTimer: number | undefined;
-      const cancelPendingToggle = (): void => {
-        if (toggleTimer !== undefined) {
-          clearTimeout(toggleTimer);
-          toggleTimer = undefined;
-        }
-      };
-      row.title = 'Click to expand, double-click to insert this folder path into the chat box';
-      row.addEventListener('dblclick', () => {
-        cancelPendingToggle();
-        if (insertToChatHandler) insertToChatHandler(relativeToRoot(dir, entry.name));
-      });
+      // A single click both selects and expands/collapses this folder. There is
+      // no double-click handler any more, so the click acts at once; the folder
+      // path reaches the chat box through the row's own copy button.
+      row.title = 'Click to expand or collapse, select to show its actions';
 
       // Drag-and-drop MOVE. This folder is both a SOURCE (drag it onto another
       // folder to relocate the whole tree) and a DESTINATION (drop a file or
@@ -2117,32 +2187,27 @@ async function renderDir(container: HTMLElement, dir: string): Promise<void> {
           remote: false,
           path: childPath
         });
-        // The toggle waits ONE double-click interval so the second click of a
-        // double-click can cancel it above: a plain single click still expands
-        // or collapses the folder, a double-click only inserts its path.
-        cancelPendingToggle();
-        toggleTimer = window.setTimeout(() => {
-          toggleTimer = undefined;
-          const expanded = !children.classList.contains('hidden');
-          if (!expanded) {
-            // Expanding: track it with the poll loop so later changes on disk are
-            // noticed, and lazily list it the first time it is opened.
-            expandedDirs.add(dirKey('local', childPath));
-            startPolling();
-            children.classList.remove('hidden');
-            caret.textContent = '\u25be'; // expanded triangle
-            if (children.childElementCount === 0) {
-              void renderDir(children, childPath);
-            }
-          } else {
-            // Collapsing: stop tracking this folder AND every expanded descendant
-            // and drop the now-hidden content so a later expand re-lists it fresh.
-            children.classList.add('hidden');
-            caret.textContent = '\u25b8';
-            children.innerHTML = '';
-            forgetSubtree(dirKey('local', childPath));
+        // The single click acts IMMEDIATELY: there is no double-click handler
+        // left to wait for, so the toggle no longer sits behind a 250ms timer.
+        const expanded = !children.classList.contains('hidden');
+        if (!expanded) {
+          // Expanding: track it with the poll loop so later changes on disk are
+          // noticed, and lazily list it the first time it is opened.
+          expandedDirs.add(dirKey('local', childPath));
+          startPolling();
+          children.classList.remove('hidden');
+          caret.textContent = '\u25be'; // expanded triangle
+          if (children.childElementCount === 0) {
+            void renderDir(children, childPath);
           }
-        }, 250);
+        } else {
+          // Collapsing: stop tracking this folder AND every expanded descendant
+          // and drop the now-hidden content so a later expand re-lists it fresh.
+          children.classList.add('hidden');
+          caret.textContent = '\u25b8';
+          children.innerHTML = '';
+          forgetSubtree(dirKey('local', childPath));
+        }
       });
 
       folderRows.push({ childPath, children, caret });
@@ -2154,119 +2219,34 @@ async function renderDir(container: HTMLElement, dir: string): Promise<void> {
       // row so only one file name is highlighted at a time. The selection is
       // re-applied below when this directory is re-rendered after a change.
       const key = fileKey(dir, entry.name);
-      if (selectedFileKey === key) {
-        row.classList.add('selected');
-        selectedRowEl = row;
-      }
-      row.addEventListener('click', () =>
-        markSelected(row, key, {
-          dir,
-          name: entry.name,
-          type: 'file',
-          remote: false,
-          path: joinPath(dir, entry.name)
-        })
-      );
+      // Declared ONCE and shared by the restore path and the click handler, so
+      // both describe the same entry: a repaint re-applies the highlight AND
+      // rebuilds the action strip, and a click selects the very same thing.
+      const sel: SelectedEntry = {
+        dir,
+        name: entry.name,
+        type: 'file',
+        remote: false,
+        path: joinPath(dir, entry.name)
+      };
+      restoreSelectedRow(row, key, sel);
+      row.addEventListener('click', () => {
+        markSelected(row, key, sel);
+      });
 
       // Drag this file onto a folder row (or onto the listing's own area) to
       // MOVE it there. The move itself is main's job, so the same gesture works
       // for local and remote rows (axle:moveEntry).
       makeDraggable(row, joinPath(dir, entry.name));
 
-      // DOUBLE-CLICKING a file copies its path RELATIVE TO THE CURRENT WORKING
-      // DIRECTORY into the active chat box (via the renderer-supplied handler),
-      // so the file can be referenced in the next message without retyping a
-      // long absolute path. The path is expressed from the working directory
-      // ('src/main.ts', not 'main.ts'), which is the form the agent resolves
-      // against its own cwd. A double-click also fires the click handler above,
-      // so the row is selected as well.
-      row.title = 'Click to select, double-click to insert this file path into the chat box';
-      row.addEventListener('dblclick', () => {
-        if (insertToChatHandler) insertToChatHandler(relativeToRoot(dir, entry.name));
-      });
+      // A single click selects this file; its path reaches the chat box through
+      // the row's own copy button instead of a double-click, so a click never
+      // has to be held back waiting for a possible second one.
+      row.title = 'Click to select, then use its actions to copy, view or edit';
 
-      // RIGHT-CLICKING a file selects it and opens the context menu with the
-      // 'View' and 'Edit' items. Both verdicts are decided by the MAIN process
-      // (the image whitelist and the text/byte sniff alike need fs), so the two
-      // checks are requested TOGETHER and the menu is drawn once both resolve:
-      // drawing it earlier would briefly show the wrong enabled state. Every
-      // file still gets the menu, with the reason for a disabled item shown as
-      // its tooltip.
-      row.addEventListener('contextmenu', (e: MouseEvent) => {
-        e.preventDefault();
-        markSelected(row, key, {
-          dir,
-          name: entry.name,
-          type: 'file',
-          remote: false,
-          path: joinPath(dir, entry.name)
-        });
-
-        const filePath = joinPath(dir, entry.name);
-        const modelName = currentModelName ?? undefined;
-        const axle = getAxle();
-        if (!axle) {
-          const reason = 'The application bridge is not ready.';
-          openFileContextMenu({
-            event: e,
-            filePath,
-            fileName: entry.name,
-            editable: false,
-            reason: 'Editing is unavailable: ' + reason,
-            viewable: false,
-            viewReason: 'Preview is unavailable: ' + reason,
-            isRemote: false
-          });
-          return;
-        }
-
-        const editCheck =
-          typeof axle.canEditFile === 'function'
-            ? axle.canEditFile(filePath, modelName)
-            : Promise.resolve({
-                editable: false,
-                reason: 'Editing is unavailable: the application bridge is not ready.'
-              });
-        const viewCheck =
-          typeof axle.canViewFile === 'function'
-            ? axle.canViewFile(filePath, modelName)
-            : Promise.resolve({
-                viewable: false,
-                kind: '' as const,
-                reason: 'Preview is unavailable: the application bridge is not ready.'
-              });
-
-        void Promise.all([editCheck, viewCheck])
-          .then(([verdict, preview]) => {
-            openFileContextMenu({
-              event: e,
-              filePath,
-              fileName: entry.name,
-              editable: Boolean(verdict && verdict.editable),
-              reason: (verdict && verdict.reason) || '',
-              viewable: Boolean(preview && preview.viewable),
-              // 'image' or 'text': tells the View item which viewer to open.
-              // Text files are viewable too, so this can no longer gate on
-              // images alone.
-              viewKind: (preview && preview.kind) || '',
-              viewReason: (preview && preview.reason) || '',
-              isRemote: false
-            });
-          })
-          .catch((err) => {
-            const message = err instanceof Error ? err.message : String(err);
-            openFileContextMenu({
-              event: e,
-              filePath,
-              fileName: entry.name,
-              editable: false,
-              reason: message,
-              viewable: false,
-              viewReason: message,
-              isRemote: false
-            });
-          });
-      });
+      // There is NO right-click menu any more: selecting the row reveals the
+      // copy / view / edit buttons at its right edge, which is one click less
+      // and leaves the pointer free. A right-click is therefore inert.
 
       container.appendChild(row);
     }
@@ -2408,12 +2388,17 @@ async function renderRemoteDir(
     const childPath = joinRemotePath(basePath, name);
     const key = fileKey(basePath, name);
 
-    // Re-apply the highlight when a poll-driven re-render rebuilds this row, so
-    // a selected remote FOLDER keeps looking selected (same as local folders).
-    if (selectedFileKey === key) {
-      row.classList.add('selected');
-      selectedRowEl = row;
-    }
+    // Re-apply the highlight AND its action strip when a poll-driven re-render
+    // rebuilds this row, so a selected remote FOLDER keeps looking selected and
+    // keeps its buttons (same as local folders).
+    restoreSelectedRow(row, key, {
+      dir: basePath,
+      name,
+      type: 'folder',
+      remote: true,
+      server,
+      path: 'ssh://' + server + childPath
+    });
 
     const children = document.createElement('div');
     children.className = 'files-children';
@@ -2438,23 +2423,10 @@ async function renderRemoteDir(
       caret.textContent = '\u25be'; // expanded triangle
     };
 
-    // DOUBLE-CLICKING a remote FOLDER copies its name into the active chat box,
-    // exactly like a remote file row below, so a directory can be referenced in
-    // the next message without retyping it. A double-click deliberately does NOT
-    // also expand or collapse the folder: the toggle queued by the click handler
-    // below is cancelled here, before it can run.
-    let toggleTimer: number | undefined;
-    const cancelPendingToggle = (): void => {
-      if (toggleTimer !== undefined) {
-        clearTimeout(toggleTimer);
-        toggleTimer = undefined;
-      }
-    };
-    row.title = 'Click to expand, double-click to insert this folder name into the chat box';
-    row.addEventListener('dblclick', () => {
-      cancelPendingToggle();
-      if (insertToChatHandler) insertToChatHandler(name);
-    });
+    // A single click both selects and expands/collapses this remote folder.
+    // There is no double-click handler any more, so the click acts at once; the
+    // folder name reaches the chat box through the row's own copy button.
+    row.title = 'Click to expand or collapse, select to show its actions';
 
     // Drag-and-drop MOVE, exactly as for a LOCAL folder: this row is a SOURCE
     // (drag the whole remote tree onto another folder) and a DESTINATION (drop a
@@ -2474,25 +2446,20 @@ async function renderRemoteDir(
         server,
         path: 'ssh://' + server + childPath
       });
-      // The toggle waits ONE double-click interval so the second click of a
-      // double-click can cancel it above: a plain single click still expands or
-      // collapses the remote folder, a double-click only inserts its name.
-      cancelPendingToggle();
-      toggleTimer = window.setTimeout(() => {
-        toggleTimer = undefined;
-        const expanded = !children.classList.contains('hidden');
-        if (!expanded) {
-          reveal();
-        } else {
-          // Collapsing: stop tracking this folder AND every expanded descendant,
-          // then drop the hidden content so a later expand re-lists it fresh.
-          children.classList.add('hidden');
-          caret.textContent = '\u25b8';
-          children.innerHTML = '';
-          loaded = false;
-          forgetSubtree(dirKey('remote', childPath, server));
-        }
-      }, 250);
+      // The single click acts IMMEDIATELY: there is no double-click handler
+      // left to wait for, so the toggle no longer sits behind a 250ms timer.
+      const expanded = !children.classList.contains('hidden');
+      if (!expanded) {
+        reveal();
+      } else {
+        // Collapsing: stop tracking this folder AND every expanded descendant,
+        // then drop the hidden content so a later expand re-lists it fresh.
+        children.classList.add('hidden');
+        caret.textContent = '\u25b8';
+        children.innerHTML = '';
+        loaded = false;
+        forgetSubtree(dirKey('remote', childPath, server));
+      }
     });
 
     remoteFolderRows.push({ childPath, children, caret, reveal });
@@ -2524,122 +2491,35 @@ async function renderRemoteDir(
     // only one file name is highlighted at a time. The selection is re-applied
     // when this remote directory is re-rendered.
     const key = fileKey(basePath, name);
-    if (selectedFileKey === key) {
-      row.classList.add('selected');
-      selectedRowEl = row;
-    }
-    row.addEventListener('click', () =>
-      markSelected(row, key, {
-        dir: basePath,
-        name,
-        type: 'file',
-        remote: true,
-        server,
-        path: 'ssh://' + server + joinRemotePath(basePath, name)
-      })
-    );
+    // Declared ONCE and shared by the restore path and the click handler, so a
+    // poll repaint re-applies the highlight AND rebuilds the action strip while
+    // a click selects the very same entry.
+    const sel: SelectedEntry = {
+      dir: basePath,
+      name,
+      type: 'file',
+      remote: true,
+      server,
+      path: 'ssh://' + server + joinRemotePath(basePath, name)
+    };
+    restoreSelectedRow(row, key, sel);
+    row.addEventListener('click', () => {
+      markSelected(row, key, sel);
+    });
 
     // Drag this remote file onto a remote folder row to MOVE it there. The
     // destination must be on the SAME server, which main enforces.
     makeDraggable(row, 'ssh://' + server + joinRemotePath(basePath, name));
 
-    // DOUBLE-CLICKING a remote file still copies its name into the active chat
-    // box (same behaviour as LOCAL file rows). A double-click also fires the
-    // click handler above, so the row is selected as well.
-    row.title = 'Click to select, double-click to insert this file name into the chat box';
-    row.addEventListener('dblclick', () => {
-      if (insertToChatHandler) insertToChatHandler(name);
-    });
+    // A single click selects this remote file; its name reaches the chat box
+    // through the row's own copy button, exactly like a LOCAL file row, so no
+    // click is ever held back waiting for a possible second one.
+    row.title = 'Click to select, then use its actions to copy, view or edit';
 
-    // RIGHT-CLICKING a remote file selects it and opens the same two-item
-    // context menu as a LOCAL file. Both verdicts are computed by the MAIN
-    // process: previewing an image works over SFTP, so 'View' is offered for
-    // whitelisted image names exactly as it is locally.
-    row.addEventListener('contextmenu', (e: MouseEvent) => {
-      e.preventDefault();
-      markSelected(row, key, {
-        dir: basePath,
-        name,
-        type: 'file',
-        remote: true,
-        server,
-        path: 'ssh://' + server + joinRemotePath(basePath, name)
-      });
-
-      // Remote editing runs over SFTP in the main process. Unlike LOCAL files,
-      // no extension whitelist applies here: the head-of-file byte sniff alone
-      // (isProbablyTextBuffer over the first bytes fetched through the SFTP
-      // connection) decides whether the item is enabled, so remote text files
-      // with no extension or an unlisted one (Makefile, .gitignore, README, ...)
-      // stay editable while binaries are still refused. isRemote tells the save
-      // path to refresh the listing afterwards, since ssh:// folders are not
-      // watched. The 'View' verdict needs no connection at all: it is decided
-      // from the file name alone, so the menu still appears instantly.
-      const remotePath = 'ssh://' + remoteServerName + joinRemotePath(basePath, name);
-      const modelName = currentModelName ?? undefined;
-      const axle = getAxle();
-      if (!axle) {
-        const reason = 'The application bridge is not ready.';
-        openFileContextMenu({
-          event: e,
-          filePath: remotePath,
-          fileName: name,
-          editable: false,
-          reason: 'Editing is unavailable: ' + reason,
-          viewable: false,
-          viewReason: 'Preview is unavailable: ' + reason,
-          isRemote: true
-        });
-        return;
-      }
-
-      const editCheck =
-        typeof axle.canEditFile === 'function'
-          ? axle.canEditFile(remotePath, modelName)
-          : Promise.resolve({
-              editable: false,
-              reason: 'Editing is unavailable: the application bridge is not ready.'
-            });
-      const viewCheck =
-        typeof axle.canViewFile === 'function'
-          ? axle.canViewFile(remotePath, modelName)
-          : Promise.resolve({
-              viewable: false,
-              kind: '' as const,
-              reason: 'Preview is unavailable: the application bridge is not ready.'
-            });
-
-      void Promise.all([editCheck, viewCheck])
-        .then(([verdict, preview]) => {
-          openFileContextMenu({
-            event: e,
-            filePath: remotePath,
-            fileName: name,
-            editable: Boolean(verdict && verdict.editable),
-            reason: (verdict && verdict.reason) || '',
-            viewable: Boolean(preview && preview.viewable),
-            // A remote TEXT file is viewable as well: the verdict is decided
-            // from the file name alone (no connection), and the content is
-            // fetched over the cached SFTP session only when View is clicked.
-            viewKind: (preview && preview.kind) || '',
-            viewReason: (preview && preview.reason) || '',
-            isRemote: true
-          });
-        })
-        .catch((err) => {
-          const message = err instanceof Error ? err.message : String(err);
-          openFileContextMenu({
-            event: e,
-            filePath: remotePath,
-            fileName: name,
-            editable: false,
-            reason: message,
-            viewable: false,
-            viewReason: message,
-            isRemote: true
-          });
-        });
-    });
+    // There is NO right-click menu for remote entries either: selecting the row
+    // reveals the copy / view / edit buttons at its right edge, and the same
+    // canViewFile / canEditFile verdicts decide which of them appear. A
+    // right-click is therefore inert.
 
     container.appendChild(row);
   }
@@ -2655,6 +2535,49 @@ async function renderRemoteDir(
   }
 
   return basePath;
+}
+
+/**
+ * Toggle between the file listing and the GIT VIEW of the current directory.
+ *
+ * One click shows the git view, another returns to the listing, so the toolbar
+ * button behaves like a switch instead of a one-way door. Whether the view is
+ * open is read from the DOM (the git view's own .git-view root) rather than from
+ * a flag: the view's back button calls loadRoot() too, so the DOM is the only
+ * state both paths are guaranteed to keep in step.
+ *
+ * Showing the view tears the listing down FIRST (clearDirTracking stops the poll
+ * loop and drops the registry, expansion flags, cached signatures and
+ * selection), so the background loop cannot repaint rows into a body that now
+ * belongs to the git view. Going back calls loadRoot(), which rebuilds the
+ * listing from scratch exactly as a working-directory change would.
+ *
+ * Only the BODY is replaced: the path row, the toolbar and the tab chrome stay
+ * put, so the current directory is still shown while the view is open and the
+ * switch is always one click away.
+ */
+function toggleGitView(): void {
+  if (!bodyEl) {
+    return;
+  }
+
+  // Already showing the git view: the same button switches back to the listing.
+  if (bodyEl.querySelector('.git-view')) {
+    void loadRoot();
+    return;
+  }
+
+  clearDirTracking();
+  bodyEl.innerHTML = '';
+
+  showGitView({
+    container: bodyEl,
+    dir: displayedPath,
+    modelName: currentModelName ?? undefined,
+    onClose: () => {
+      void loadRoot();
+    },
+  });
 }
 
 /** Resolve and render the current working directory listing. */
@@ -2930,14 +2853,21 @@ function openMiscMenu(): void {
 
   // appendChild MOVES the existing buttons into the panel: no duplicates, and
   // every listener plus the .disabled flag set by updateActionButtons survives.
-  // The group holds Copy, Paste and Delete, the DESTRUCTIVE action LAST so it is
-  // the furthest from the two harmless ones. All three are the very elements the
-  // toolbar owns, which is what keeps updateActionButtons in charge: it decides
-  // when Copy needs a selection, when Paste has something to paste and when
-  // Delete is allowed. Delete keeps showing its own confirmation dialog - it is
-  // only its PLACEMENT that changed, never its behaviour.
+  // The group holds Copy, Paste, Rename and Delete, the DESTRUCTIVE action LAST
+  // so it is the furthest from the harmless ones. All of them are the very
+  // elements the toolbar owns, which is what keeps updateActionButtons in
+  // charge: it decides when Copy needs a selection, when Paste has something to
+  // paste and when Rename or Delete are allowed. Delete keeps showing its own
+  // confirmation dialog - it is only its PLACEMENT that changed, never its
+  // behaviour. Rename moved here too, so the path row could give its slot to
+  // the git view button.
   if (actionButtons) {
-    for (const btn of [actionButtons.copyFile, actionButtons.paste, actionButtons.deleteEntry]) {
+    for (const btn of [
+      actionButtons.copyFile,
+      actionButtons.paste,
+      actionButtons.rename,
+      actionButtons.deleteEntry,
+    ]) {
       // Pin each button to its own icon-sized box: .files-refresh lets a button
       // grow inside a flex row, which would spread the group apart instead of
       // keeping it tight. Zero margin drops any per-button spacing as well.
@@ -3006,8 +2936,11 @@ export function buildFilesView(ctx: RightTabContext): RightTabInstance {
   const root = document.createElement('div');
   root.className = 'files-card';
 
-  // Remember the card: the right-click context menu is absolutely positioned
-  // against it and removed together with it (see openFileContextMenu).
+  // Remember the card: the '\u2026' (More actions) popup is positioned against
+  // it, so the card is the containing block for that menu. There is no
+  // right-click file menu any more - a selected row carries its own copy / view
+  // / edit buttons. closeFileContextMenu is kept only so the listing teardown
+  // and the dialogs can drop any stale dismissers.
   cardEl = root;
 
   const body = document.createElement('div');
@@ -3066,7 +2999,7 @@ export function buildFilesView(ctx: RightTabContext): RightTabInstance {
   const refreshBtn = document.createElement('button');
   refreshBtn.className = 'files-refresh';
   refreshBtn.textContent = '\u21bb';
-  refreshBtn.title = 'Reload the listing';
+  refreshBtn.title = 'Reload the listing (F5)';
   refreshBtn.addEventListener('click', () => void loadRoot());
   // Place the Refresh button on the SAME row as the path box (to the right of
   // the editable current-dir input), next to the '...' (Change Dir) button,
@@ -3121,17 +3054,14 @@ export function buildFilesView(ctx: RightTabContext): RightTabInstance {
 
   const newFileBtn = makeActionButton(
     // A page with a '+' in its corner.
-    '<path d="M9 1.6H4.3a1 1 0 0 0-1 1v11a1 1 0 0 0 1 1h7.4a1 1 0 0 0 1-1V5.6z"/>' +
-      '<path d="M9 1.6v4h3.7"/>' +
-      '<path d="M8 8.2v3.4M6.3 9.9h3.4"/>',
+    FILE_NEW_ICON_PATH,
     'New file in this directory',
     () => void createEntry('file')
   );
 
   const newFolderBtn = makeActionButton(
     // A folder with a '+' inside.
-    '<path d="M1.6 12.7V3.9a1 1 0 0 1 1-1h3.1l1.4 1.8h6.3a1 1 0 0 1 1 1v6.9a1 1 0 0 1-1 1H2.6a1 1 0 0 1-1-1z"/>' +
-      '<path d="M8 7.3v3.2M6.4 8.9h3.2"/>',
+    FILE_NEW_FOLDER_ICON_PATH,
     'New folder in this directory',
     () => void createEntry('folder')
   );
@@ -3140,9 +3070,7 @@ export function buildFilesView(ctx: RightTabContext): RightTabInstance {
   // so mount = false keeps it detached; openMiscMenu() mounts the SAME element.
   const copyFileBtn = makeActionButton(
     // Two overlapping pages.
-    '<path d="M5.7 1.6h4.1l2.5 2.5v7.3a1 1 0 0 1-1 1H5.7a1 1 0 0 1-1-1V2.6a1 1 0 0 1 1-1z"/>' +
-      '<path d="M9.8 1.6v2.7h2.5"/>' +
-      '<path d="M3.1 4.7v9.1a1 1 0 0 0 1 1h5.9"/>',
+    FILE_COPY_ICON_PATH,
     'Copy the selected file or folder',
     () => void copySelectedEntry(),
     // Lives in the '\u2026' (More actions) popup, not on the path row.
@@ -3159,37 +3087,54 @@ export function buildFilesView(ctx: RightTabContext): RightTabInstance {
   // Disabled until something has been copied (updateActionButtons).
   const pasteBtn = makeActionButton(
     // A clipboard: the clip tab plus the board beneath it.
-    '<path d="M6.1 1.6h3.8v2.2H6.1z"/>' +
-      '<path d="M3.9 3.2H3.1a1 1 0 0 0-1 1v9.2a1 1 0 0 0 1 1h9.8a1 1 0 0 0 1-1V4.2a1 1 0 0 0-1-1h-.8"/>',
+    FILE_PASTE_ICON_PATH,
     'Paste the copied file or folder here',
     () => void pasteClipboard(),
     // Lives in the '\u2026' (More actions) popup, not on the path row.
     false
   );
 
-  // Rename sits immediately right of Paste: it acts on the SELECTED entry and
-  // only changes its name inside the directory it already lives in, so the same
-  // button renames LOCAL and REMOTE entries (the copy/delete fallback covers
-  // ssh:// targets through the cached connection as well). Disabled until
-  // something is selected (updateActionButtons).
+  // Rename lives in the '\u2026' (More actions) popup now, next to Copy and
+  // Paste: it acts on the SELECTED entry and only changes its name inside the
+  // directory it already lives in, so the same button renames LOCAL and REMOTE
+  // entries (the copy/delete fallback covers ssh:// targets through the cached
+  // connection as well). Disabled until something is selected
+  // (updateActionButtons). mount = false keeps it detached; openMiscMenu()
+  // mounts the SAME element, so its pencil icon, its handler and the disabled
+  // state are all unchanged. Its former slot on the path row is taken by the
+  // git button below.
   const renameBtn = makeActionButton(
     // A pencil: the classic rename affordance.
-    '<path d="M10.6 2.2l3.2 3.2-8.1 8.1-3.9.7.7-3.9z"/>' +
-      '<path d="M9.2 3.6l3.2 3.2"/>',
+    FILE_RENAME_ICON_PATH,
     'Rename the selected file or folder',
-    () => void renameSelectedEntry()
+    () => void renameSelectedEntry(),
+    // Lives in the '\u2026' (More actions) popup, not on the path row.
+    false
   );
 
-  // Delete also lives in the '\u2026' (More actions) popup now, AFTER Copy and
-  // Paste, so the path row stops at Rename and the '\u2026' button. mount = false
+  // Git view button: it takes the slot Rename used to occupy on the path row.
+  // It is a SWITCH - one click swaps the LISTING for the git view of the current
+  // directory, another click brings the listing back - and it never changes
+  // directory or selection. The view reports the changed files of the repository
+  // it finds (see src/gitView.ts). The button is always enabled, like Refresh:
+  // the view itself explains when git is missing or the directory is not a
+  // repository.
+  makeActionButton(
+    // A branch: two dots on a fork, the usual git affordance.
+    FILE_GIT_VIEW_ICON_PATH,
+    'Toggle the git view of this directory',
+    () => toggleGitView()
+  );
+
+  // Delete also lives in the '\u2026' (More actions) popup now, AFTER Copy,
+  // Paste and Rename, so the path row stops at the git button and the '\u2026'
+  // button. mount = false
   // keeps it detached; openMiscMenu() mounts the SAME element, so its bin icon,
   // its deleteSelectedEntry handler and the disabled state updateActionButtons
   // gives it are all unchanged - including the confirmation prompt it shows.
   const deleteBtn = makeActionButton(
     // A bin with a lid.
-    '<path d="M2.4 4.3h11.2"/>' +
-      '<path d="M5.3 4.3V2.9a1 1 0 0 1 1-1h3.5a1 1 0 0 1 1 1v1.4"/>' +
-      '<path d="M3.9 4.3l.7 9a1 1 0 0 0 1 1h4.9a1 1 0 0 0 1-1l.7-9"/>',
+    FILE_DELETE_ICON_PATH,
     'Delete the selected file or folder',
     () => void deleteSelectedEntry(),
     // Lives in the '\u2026' (More actions) popup, not on the path row.
@@ -3211,9 +3156,7 @@ export function buildFilesView(ctx: RightTabContext): RightTabInstance {
   // filled dots on the 16x16 viewBox, their radius matching the 1.4 stroke
   // weight of the line icons, spaced evenly so the ellipsis reads as one glyph.
   const miscBtn = makeActionButton(
-    '<circle cx="3.2" cy="8" r="1.35" fill="currentColor" stroke="none"/>' +
-      '<circle cx="8" cy="8" r="1.35" fill="currentColor" stroke="none"/>' +
-      '<circle cx="12.8" cy="8" r="1.35" fill="currentColor" stroke="none"/>',
+    FILE_MORE_ACTIONS_ICON_PATH,
     'More actions: copy, paste and delete',
     () => openMiscMenu()
   );
@@ -3284,9 +3227,9 @@ export function buildFilesView(ctx: RightTabContext): RightTabInstance {
     root.focus();
   };
   const onCardKeydown = (ev: KeyboardEvent): void => {
-    if (!(ev.ctrlKey || ev.metaKey) || ev.altKey) return;
     const target = ev.target as HTMLElement | null;
-    // Never hijack copy/paste while the user is editing text (path box, etc.).
+    // Never hijack a shortcut while the user is editing text (path box, etc.):
+    // the native editing keys and behaviour must keep working there.
     if (
       target &&
       (target.tagName === 'INPUT' ||
@@ -3295,6 +3238,38 @@ export function buildFilesView(ctx: RightTabContext): RightTabInstance {
     ) {
       return;
     }
+
+    // F5 reloads the listing, exactly like the Refresh button on the path row.
+    // preventDefault is essential here: without it Electron reloads the WHOLE
+    // window, throwing the tab away instead of just re-listing the directory.
+    if (ev.key === 'F5') {
+      ev.preventDefault();
+      void loadRoot();
+      return;
+    }
+
+    // F12 renames the SELECTED entry, exactly like the Rename button. Main may
+    // also bind F12 to DevTools, so swallow the default before handling it.
+    if (ev.key === 'F2') {
+      if (!selectedEntry) return;
+      ev.preventDefault();
+      void renameSelectedEntry();
+      return;
+    }
+
+    // The Delete key removes the SELECTED entry, exactly like the Delete button
+    // - deleteSelectedEntry still asks for confirmation, so a press never
+    // removes anything silently. Only a bare Delete (no Ctrl/Alt/Meta) is taken,
+    // leaving those combinations to the rest of the app.
+    if (ev.key === 'Delete' && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+      if (!selectedEntry) return;
+      ev.preventDefault();
+      void deleteSelectedEntry();
+      return;
+    }
+
+    // ---- Ctrl/Cmd + C / V clipboard shortcuts ----
+    if (!(ev.ctrlKey || ev.metaKey) || ev.altKey) return;
     const key = ev.key.toLowerCase();
     if (key === 'c') {
       if (!selectedEntry) return;

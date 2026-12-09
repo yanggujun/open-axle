@@ -511,6 +511,55 @@
   font-weight: bold;
 }
 
+/* Action strip on the highlighted row (src/filesTab.ts buildRowActions). It
+   holds the copy-path / view / edit icon buttons and sits at the RIGHT edge of
+   the row: margin-left:auto pushes it past the name, which itself is a flex
+   child that would otherwise take the whole width. Hidden until the row is
+   selected, so only ONE set of actions is ever on screen. */
+.files-row-actions {
+  flex: 0 0 auto;
+  display: none;
+  align-items: center;
+  gap: 2px;
+  margin-left: auto;
+  padding-left: 6px;
+}
+
+/* The strip appears together with the highlight (see markSelected). */
+.files-item.selected .files-row-actions {
+  display: inline-flex;
+}
+
+/* One icon button. The icon itself is an inline SVG whose stroke is
+   currentColor, so `color` here is what tints it: grey at rest, accent on
+   hover, matching the .files-item.selected palette above. */
+.files-row-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  background: none;
+  border: none;
+  border-radius: 4px;
+  color: #9e9e9e;
+  cursor: pointer;
+}
+
+.files-row-action:hover {
+  color: #4fc3f7;
+  background-color: rgba(79, 195, 247, 0.22);
+}
+
+/* The SVG fills its button exactly; display:block removes the inline baseline
+   descender space that would otherwise shift the icon a few pixels. */
+.files-row-action > svg {
+  display: block;
+  width: 14px;
+  height: 14px;
+}
+
 /* Drag-and-drop MOVE (src/filesTab.ts). A row being dragged is dimmed so the
    row under the pointer - the destination - reads as the active one. */
 .files-item.dragging {
@@ -546,7 +595,7 @@
 }
 
 /* Per-file-type icon box. filesTab.ts sets innerHTML from
-   getFileIcon() in src/fileIcons.ts, which returns an inline SVG document
+   getFileIcon() in src/icons.ts, which returns an inline SVG document
    (16x16 viewBox). The box is a fixed square so folder and file rows line up
    regardless of the icon's own drawing, and no font is involved any more. */
 .files-item-icon {
@@ -1343,13 +1392,13 @@
 }
 
 /* Per-file-type mark on a tab, built by src/viewSpace.ts from the SAME artwork
-   the right-dock Files tab paints on its rows (src/fileIcons.ts), so a file is
+   the right-dock Files tab paints on its rows (src/icons.ts), so a file is
    recognisable by the icon it had in the tree it was opened from.
 
    A FIXED 16x16 flex item that can neither grow nor shrink: that is what keeps
    it from competing with the label for width, so .view-space-tab's max-width
    and the label's ellipsis behave exactly as before. The 16x16 size also
-   matches the box fileIcons.ts was tuned for - labelIcon() sets
+   matches the box icons.ts was tuned for - labelIcon() sets
    preserveAspectRatio="none" precisely so its letterforms stretch across a
    16x16 box - which is why the mark lands on the tab as it does on a row. */
 .view-space-tab-icon {

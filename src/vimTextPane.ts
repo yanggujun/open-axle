@@ -70,6 +70,16 @@ import type { SaveController } from './surfaceCommon';
 // working - in plain text - when Monaco or the file's language is unavailable.
 import { guessLanguageId, isHighlightAvailable, tokenizeLines } from './vimHighlight';
 import type { HighlightToken } from './vimHighlight';
+// Maximize / restore artwork for the dialog header. Every SVG icon in the app
+// lives in src/icons.ts, and these are the PATH arrays rather than finished
+// markup: src/fileEditor.ts builds its own <svg> from the same two constants,
+// so the vim dialog draws the identical mark instead of a lookalike.
+import { MAXIMIZE_PATHS, RESTORE_PATHS } from './icons';
+
+// The vim logo artwork now lives with every other SVG icon in src/icons.ts;
+// it is re-exported here so existing importers of this module keep working.
+import { VIM_LOGO_SVG } from './icons';
+export { VIM_LOGO_SVG };
 
 /** What a save callback must resolve with (mirrors FileEditorSaveResult). */
 export interface VimTextPaneSaveResult {
@@ -80,36 +90,6 @@ export interface VimTextPaneSaveResult {
 // ---------------------------------------------------------------------------
 // Vim logo
 // ---------------------------------------------------------------------------
-
-/**
- * The Vim logo as trusted static markup, embedded here on purpose.
- *
- * It is the mark the view-space header shows on its vim toggle: the single bold
- * serif 'V' of the Vim logo, white with a dark outline and a subtle vertical
- * gradient - the original letterform, and the only part of the full logo that
- * stays legible at the 20px the header renders it at. An earlier version drew
- * the whole mark (green diamonds behind the V plus an italic 'im'); at button
- * size the diamonds and that tiny text collapsed into noise.
- *
- * WHY EMBEDDED: webpack.renderer.config.ts declares rules for .ts/.tsx and .css
- * only, so an `import logo from './icons/vim.svg'` would not build; and keeping
- * the artwork in this module means the whole vim surface ships as one unit (no
- * extra asset to locate, copy or miss).
- */
-export const VIM_LOGO_SVG = [
-  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"',
-  ' role="presentation" focusable="false" aria-hidden="true">',
-  '<defs><linearGradient id="view-space-vim-white" x1="0" y1="0" x2="0" y2="1">',
-  '<stop offset="0" stop-color="#ffffff"/>',
-  '<stop offset="1" stop-color="#d6d6d6"/>',
-  '</linearGradient></defs>',
-  '<text x="16" y="26.4" text-anchor="middle"',
-  ' font-family="Georgia, \'Times New Roman\', Times, serif"',
-  ' font-weight="700" font-size="27"',
-  ' fill="url(#view-space-vim-white)" stroke="#111111" stroke-width="1.15"',
-  ' paint-order="stroke" stroke-linejoin="round">V</text>',
-  '</svg>'
-].join('');
 
 /**
  * Build the vim logo element.
@@ -457,6 +437,13 @@ export function openVimTextPane(options: VimTextPaneOptions): VimTextPaneHandle 
   const highlightOn = languageId.length > 0 && isHighlightAvailable();
 
   let disposed = false;
+  // Maximize / restore state for the FLOATING dialog's header toggle. The vim
+  // pane used to insert only a flexible spacer here, so toggling a view-space
+  // tab into the modal dialog in vim mode silently lost the maximize control
+  // the Monaco dialog offers. `maxBtn` is null for an embedded pane, which
+  // mounts no header at all, and the flag only ever matters while it exists.
+  let maximized = false;
+  let maxBtn: HTMLButtonElement | null = null;
   let statusMsg = '';
   // The dirty flag, the baseline, the in-flight save state and the discard
   // prompt all live in the shared createSaveController (src/surfaceCommon.ts),
@@ -537,14 +524,64 @@ export function openVimTextPane(options: VimTextPaneOptions): VimTextPaneHandle 
   const dirtyDot: HTMLSpanElement | null = embedded ? null : chrome.dirtyDot;
   const pathBox = chrome.pathBox;
 
+  // Maximize / restore artwork, built rather than imported as markup so the
+  // mark is the SAME one src/fileEditor.ts draws: same namespace, same 14x14
+  // box, same 1.5 stroke and the same path data out of src/icons.ts. The two
+  // dialogs used to each carry their own glyph while claiming to be the same
+  // control, and they did not match.
+  const SVG_NS = 'http://www.w3.org/2000/svg';
+
+  const buildIcon = (paths: readonly string[]): SVGSVGElement => {
+    const svg = document.createElementNS(SVG_NS, 'svg');
+    svg.setAttribute('viewBox', '0 0 16 16');
+    svg.setAttribute('width', '14');
+    svg.setAttribute('height', '14');
+    svg.setAttribute('aria-hidden', 'true');
+    svg.setAttribute('focusable', 'false');
+    for (const d of paths) {
+      const path = document.createElementNS(SVG_NS, 'path');
+      path.setAttribute('d', d);
+      path.setAttribute('fill', 'none');
+      path.setAttribute('stroke', 'currentColor');
+      path.setAttribute('stroke-width', '1.5');
+      path.setAttribute('stroke-linecap', 'round');
+      path.setAttribute('stroke-linejoin', 'round');
+      svg.appendChild(path);
+    }
+    return svg;
+  };
+
   // Mount the header only when NOT embedded: an embedded pane's tab already
-  // shows the file name, so a title bar would spend a row repeating it. The
-  // vim-specific flexible spacer pushes the ✕ against the right edge.
+  // shows the file name, so a title bar would spend a row repeating it.
   if (!embedded) {
     const header = chrome.header;
-    const spacer = document.createElement('span');
-    spacer.className = 'vim-pane-spacer';
-    header.insertBefore(spacer, closeButton);
+    // Maximize / restore toggle, the SAME control the Monaco dialog puts in its
+    // header (src/fileEditor.ts). Without it, toggling a text tab into the
+    // modal dialog while vim view was on produced a window whose header simply
+    // lacked the button the plain dialog shows.
+    //
+    // The two dialogs share the `file-editor` root class, so
+    // `.file-editor.maximized` in src/workingDir.css already owns the pinned
+    // geometry and `.file-editor-max` already owns the button - no new rule is
+    // needed.
+    const maxButton = document.createElement('button');
+    maxButton.className = 'file-editor-max';
+    maxButton.type = 'button';
+    maxButton.title = 'Maximize to screen';
+    maxButton.setAttribute('aria-label', 'Maximize to screen');
+    maxButton.setAttribute('aria-pressed', 'false');
+    maxButton.appendChild(buildIcon(MAXIMIZE_PATHS));
+    maxButton.addEventListener('click', toggleMaximize);
+    // Published for toggleMaximize and for dispose(), which both guard on it.
+    maxBtn = maxButton;
+
+    // Order is now identical to the Monaco header: title -> dirty dot -> max ->
+    // close. The flexible spacer that used to sit between the last control and
+    // the close button is GONE: `.file-editor-title` is already the row's
+    // grower (flex: 1 1 auto), so a second grower only split the free space
+    // with it and parked the max button in the middle of the row instead of
+    // beside the close button where the plain dialog shows it.
+    header.insertBefore(maxButton, closeButton);
     closeButton.addEventListener('click', () => requestClose());
     dialog.appendChild(header);
   }
@@ -1547,6 +1584,43 @@ export function openVimTextPane(options: VimTextPaneOptions): VimTextPaneHandle 
   // save round trip). Nothing in this file joins lines or touches the baseline
   // any more; every caller goes through `saves?.performSave()`.
 
+  /**
+   * Pin the floating dialog to the work area and back.
+   *
+   * The geometry belongs to the stylesheet (.file-editor.maximized in
+   * src/workingDir.css, the SAME rule the Monaco dialog uses), so this handler
+   * only flips the class and keeps the button describing what a click does
+   * next. The two steps afterwards are what the Monaco side gets for free from
+   * `automaticLayout: true`: this pane derives its visible row count from the
+   * scroller's height and paints every row itself, so it has to re-measure and
+   * repaint when the box changes size - otherwise a maximized buffer would keep
+   * the row count of the 55vh window it grew out of.
+   *
+   * A FUNCTION declaration, not a const arrow: the header's click listener is
+   * registered far above this point and relies on hoisting, exactly as
+   * src/fileEditor.ts wires its own toggle.
+   */
+  function toggleMaximize(): void {
+    if (disposed) {
+      return;
+    }
+    maximized = !maximized;
+    dialog.classList.toggle('maximized', maximized);
+    if (maxBtn) {
+      // Rebuilt, not innerHTML-swapped: the initial mark is an <svg> element
+      // assembled by buildIcon, so the restore state has to be assembled the
+      // same way or the two states would differ in more than their paths.
+      maxBtn.textContent = '';
+      maxBtn.appendChild(buildIcon(maximized ? RESTORE_PATHS : MAXIMIZE_PATHS));
+      const label = maximized ? 'Restore size' : 'Maximize to screen';
+      maxBtn.title = label;
+      maxBtn.setAttribute('aria-label', label);
+      maxBtn.setAttribute('aria-pressed', maximized ? 'true' : 'false');
+    }
+    syncWindowHeight();
+    renderLines();
+  }
+
   /** Dispose the pane, detach it and tell the host exactly once. */
   const dispose = (): void => {
     if (disposed) return;
@@ -1561,6 +1635,14 @@ export function openVimTextPane(options: VimTextPaneOptions): VimTextPaneHandle 
     // went on. Removing it from `surface` would quietly do nothing and leave a
     // click handler repainting a disposed pane.
     scroller.removeEventListener('click', onClick);
+    // The header's maximize toggle is wired only for the floating dialog, so
+    // it is detached on the same guard that decided to build it. Removing a
+    // listener that was never added is a no-op anyway, but leaving the button
+    // out of the teardown would keep pointing at a removed dialog.
+    if (maxBtn) {
+      maxBtn.removeEventListener('click', toggleMaximize);
+      maxBtn = null;
+    }
     // The path box owns a debounce timer, a document-level click listener and
     // an open dropdown; disposing the pane has to take all of that with it or a
     // toggled-away tab would leave a live search field behind.

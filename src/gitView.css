@@ -1,0 +1,760 @@
+/* gitView.css
+ *
+ * Styles for the Files tab's git view (see src/gitView.ts). The palette mirrors
+ * workingDir.css so the view looks like the listing it replaces: dark surfaces
+ * (#1a1a1a body, #2d2d30 chrome), #444 borders, #e0e0e0 text and the app accent
+ * #4fc3f7 for the interactive elements.
+ */
+
+.git-view {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  gap: 6px;
+}
+
+/* ---- Header: back, title, branch, refresh ---- */
+.git-view-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+  padding: 2px 0;
+}
+
+.git-view-back {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  background: none;
+  border: 1px solid #444;
+  border-radius: 4px;
+  color: #e0e0e0;
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.git-view-back:hover {
+  border-color: #4fc3f7;
+  color: #4fc3f7;
+  background-color: rgba(79, 195, 247, 0.12);
+}
+
+/* The icon is an inline SVG whose stroke is currentColor, so `color` above is
+   what tints it. display:block removes the inline baseline descender space that
+   would otherwise push the arrow a few pixels off centre. */
+.git-view-back > svg {
+  display: block;
+  width: 14px;
+  height: 14px;
+}
+
+/* Current branch: a compact accent pill, hidden when it is unknown. */
+.git-view-branch {
+  display: inline-block;
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 1px 8px;
+  border-radius: 10px;
+  background-color: rgba(79, 195, 247, 0.18);
+  color: #4fc3f7;
+  font-size: 12px;
+  line-height: 16px;
+}
+
+/* The header's right-hand actions sit together as one group: History first,
+   then Refresh. The group - not the Refresh button - carries the auto margin,
+   so the two stay glued to each other on the right edge. */
+.git-view-head-actions {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.git-view-refresh {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  background: none;
+  border: 1px solid #444;
+  border-radius: 4px;
+  color: #e0e0e0;
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.git-view-refresh:hover {
+  border-color: #4fc3f7;
+  color: #4fc3f7;
+  background-color: rgba(79, 195, 247, 0.12);
+}
+
+/* History: same box as Refresh, with an OPEN state that keeps the accent while
+   the pane below is showing - so the button reads as a toggle, not a command. */
+.git-view-history-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  background: none;
+  border: 1px solid #444;
+  border-radius: 4px;
+  color: #e0e0e0;
+  cursor: pointer;
+}
+
+.git-view-history-btn > svg {
+  display: block;
+  width: 14px;
+  height: 14px;
+}
+
+.git-view-history-btn:hover {
+  border-color: #4fc3f7;
+  color: #4fc3f7;
+  background-color: rgba(79, 195, 247, 0.12);
+}
+
+.git-view-history-btn.active {
+  border-color: #4fc3f7;
+  color: #4fc3f7;
+  background-color: rgba(79, 195, 247, 0.18);
+}
+
+/* ---- History pane ----
+   A grab bar and a log pane UNDER the changed-file list. The bar is the drag
+   handle: its height in the pane is driven by --git-view-hist-h (set on the
+   root by the pointer drag in gitView.ts), which defaults here so the pane has
+   a sensible size the first time it opens. */
+.git-view-splitter {
+  flex: 0 0 auto;
+  position: relative;
+  height: 6px;
+  cursor: row-resize;
+  border-radius: 3px;
+  background-color: #333;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+/* The grip: a short centred line, so the bar reads as draggable rather than as
+   a plain divider. */
+.git-view-splitter::after {
+  content: '';
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 40px;
+  height: 2px;
+  margin: -1px 0 0 -20px;
+  border-radius: 1px;
+  background-color: #555;
+}
+
+.git-view-splitter:hover,
+.git-view-splitter.git-view-splitter-active {
+  background-color: rgba(79, 195, 247, 0.18);
+}
+
+.git-view-splitter:hover::after,
+.git-view-splitter.git-view-splitter-active::after {
+  background-color: #4fc3f7;
+}
+
+.git-view-history {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  height: var(--git-view-hist-h, 260px);
+  overflow: hidden;
+  background-color: #1a1a1a;
+  border: 1px solid #444;
+  border-radius: 6px;
+  box-sizing: border-box;
+}
+
+.git-view-history-head {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+  border-bottom: 1px solid #444;
+  background-color: #2d2d30;
+}
+
+.git-view-history-title {
+  color: #9e9e9e;
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+/* The branch the log belongs to: the same accent pill the header uses for the
+   current branch, so the pane is self-explanatory once scrolled. */
+.git-view-history-branch {
+  display: inline-block;
+  max-width: 50%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 1px 8px;
+  border-radius: 10px;
+  background-color: rgba(79, 195, 247, 0.18);
+  color: #4fc3f7;
+  font-size: 11px;
+  line-height: 15px;
+}
+
+.git-view-history-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 4px 6px;
+}
+
+/* One commit: hash, subject, an optional branch tag, then the author/date meta
+   on a second line. The hash is tabular so the column lines up. */
+.git-view-log-row {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  grid-template-areas:
+    'hash subject branch'
+    'hash meta    meta';
+  column-gap: 8px;
+  padding: 3px 6px;
+  border-radius: 4px;
+}
+
+.git-view-log-row:hover {
+  background-color: rgba(79, 195, 247, 0.08);
+}
+
+.git-view-log-hash {
+  grid-area: hash;
+  color: #4fc3f7;
+  font-family: Consolas, 'Courier New', monospace;
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.git-view-log-subject {
+  grid-area: subject;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #e0e0e0;
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.git-view-log-meta {
+  grid-area: meta;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #9e9e9e;
+  font-size: 11px;
+  line-height: 14px;
+}
+
+.git-view-log-branch {
+  grid-area: branch;
+  justify-self: end;
+  padding: 0 6px;
+  border-radius: 8px;
+  background-color: #333;
+  color: #9e9e9e;
+  font-size: 10px;
+  line-height: 14px;
+}
+
+/* The boundary between what the branch did itself and what it inherited from
+   the branch it forked from - a dashed rule carrying the parent's name. */
+.git-view-log-fork {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 6px 2px;
+  color: #9e9e9e;
+  font-size: 10px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.git-view-log-fork::before,
+.git-view-log-fork::after {
+  content: '';
+  flex: 1 1 auto;
+  height: 1px;
+  background-color: #444;
+}
+
+/* A log row is clickable: it expands the files the commit changed. The pointer
+   and a hover tint say so, and an open row keeps the tint while expanded. */
+.git-view-log-row {
+  cursor: pointer;
+}
+
+.git-view-log-row.git-view-log-open {
+  background-color: rgba(79, 195, 247, 0.12);
+}
+
+/* The files one commit changed, nested under its row. A left inset plus a
+   vertical rule ties them visually to the commit they belong to. */
+.git-view-commit-files {
+  margin: 0 0 4px 12px;
+  padding: 2px 0 2px 10px;
+  border-left: 1px solid #444;
+}
+
+.git-view-commit-files.hidden {
+  display: none;
+}
+
+/* One file listed under a commit: the same badge + name pair the changed-file
+   list uses, so the two surfaces read identically. */
+.git-view-commit-file {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.git-view-commit-file:hover {
+  background-color: rgba(79, 195, 247, 0.12);
+}
+
+.git-view-commit-file .git-view-path {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ---- List of changed files ---- */
+.git-view-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  background-color: #1a1a1a;
+  border: 1px solid #444;
+  border-radius: 6px;
+  padding: 6px;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.git-view-hint {
+  color: #9e9e9e;
+  font-size: 13px;
+  line-height: 1.5;
+  padding: 4px 6px;
+}
+
+/* ---- Repository TREE (repos found one level down) ----
+   Each repository is one node whose changed files hang underneath it, mirroring
+   the Files tab's own folder rows so the two lists read the same way. */
+.git-view-tree {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 2px 6px;
+}
+
+.git-view-tree-node {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+/* One repository row: caret, name, branch pill. Clicking toggles its children. */
+.git-view-repo-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.git-view-repo-row:hover {
+  background-color: #2f2f33;
+}
+
+/* Disclosure caret, drawn as a triangle glyph exactly like the files tree. */
+.git-view-caret {
+  flex: 0 0 auto;
+  width: 12px;
+  font-size: 12px;
+  color: #888;
+  text-align: center;
+}
+
+/* The name is sized by its CONTENT, not stretched: the branch pill that follows
+   belongs right after the folder name ("src  main"), not pushed to the far edge
+   of the row. `min-width: 0` keeps a long name ellipsizable and `flex-shrink: 1`
+   lets it give way when the name and the pill together exceed the row width. */
+.git-view-repo-name {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #e0e0e0;
+  font-weight: bold;
+  font-size: 14px;
+}
+
+/* The branch pill inside a node row: smaller than the header one, since it sits
+   beside the repository name. */
+.git-view-branch-node {
+  font-size: 11px;
+  line-height: 14px;
+  padding: 0 6px;
+}
+
+/* Changed files of one repository: indented behind a guide line, so the nesting
+   is visible without extra markers. */
+.git-view-repo-children {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-left: 16px;
+  border-left: 1px solid #333;
+  padding-left: 4px;
+}
+
+/* ---- One status group ---- */
+.git-view-section {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.git-view-section-title {
+  color: #9e9e9e;
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  padding: 2px 6px;
+}
+
+/* A changed file: the porcelain status badge followed by its path. */
+.git-view-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  font-size: 14px;
+  line-height: 20px;
+}
+
+.git-view-row:hover {
+  background-color: #2f2f33;
+}
+
+.git-view-badge {
+  flex: 0 0 auto;
+  min-width: 22px;
+  text-align: center;
+  padding: 0 4px;
+  border-radius: 3px;
+  font-size: 11px;
+  font-weight: bold;
+  line-height: 16px;
+  background-color: #37373a;
+  color: #e0e0e0;
+}
+
+/* Colour per kind, so a change set is scannable at a glance. */
+.git-view-badge-modified {
+  background-color: rgba(255, 193, 7, 0.18);
+  color: #ffc107;
+}
+
+.git-view-badge-added {
+  background-color: rgba(102, 187, 106, 0.18);
+  color: #66bb6a;
+}
+
+.git-view-badge-deleted {
+  background-color: rgba(239, 83, 80, 0.18);
+  color: #ef5350;
+}
+
+.git-view-badge-renamed {
+  background-color: rgba(79, 195, 247, 0.18);
+  color: #4fc3f7;
+}
+
+.git-view-badge-untracked {
+  background-color: rgba(158, 158, 158, 0.2);
+  color: #bdbdbd;
+}
+
+.git-view-path {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #e0e0e0;
+}
+
+/* ---- Selection ----
+   Every list item - a changed file AND a repository folder - can be clicked to
+   highlight it (see the delegated click listener in src/gitView.ts). The cursor
+   says so, and the accent tint marks the one selected row. Declared AFTER the
+   :hover rules so the highlight survives the pointer resting on the row, and
+   with two classes so it outranks the single-class hover background. */
+.git-view-row,
+.git-view-repo-row {
+  cursor: pointer;
+}
+
+.git-view-row.git-view-selected,
+.git-view-repo-row.git-view-selected {
+  background-color: rgba(79, 195, 247, 0.18);
+}
+
+/* ---- Selected row action: view the whole-file diff ----
+   The highlighted changed-file row grows ONE icon button at its right edge,
+   mirroring the .files-row-actions strip the Files tab attaches to its own
+   highlighted row: a borderless icon (grey at rest, accent on hover) that reads
+   as part of the row rather than a separate control. The row's own click still
+   selects; this button is the action that belongs to the selection. */
+.git-view-row-view {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  background: none;
+  border: none;
+  border-radius: 3px;
+  color: #9e9e9e;
+  cursor: pointer;
+}
+
+.git-view-row-view:hover:not(:disabled) {
+  color: #4fc3f7;
+  background-color: rgba(79, 195, 247, 0.16);
+}
+
+.git-view-row-view:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+/* The icon is an inline SVG whose stroke is currentColor, so `color` above is
+   what tints it; display:block drops the inline baseline gap that would
+   otherwise push the glyph off centre. */
+.git-view-row-view > svg {
+  display: block;
+  width: 14px;
+  height: 14px;
+}
+
+/* ---- Whole-file diff overlay ----
+   A modal layer over the application, matching the other dialogs: a dimming
+   backdrop and a centred dark panel. The side-by-side grid INSIDE the body is
+   drawn and styled by src/diffView.ts (diffView.css), so a file diff looks
+   exactly like the diff of a chat message's change. */
+.git-view-diff-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background-color: rgba(0, 0, 0, 0.55);
+}
+
+.git-view-diff-dialog {
+  display: flex;
+  flex-direction: column;
+  width: min(1100px, 92vw);
+  height: min(760px, 88vh);
+  min-height: 0;
+  background-color: #1e1e1e;
+  border: 1px solid #444;
+  border-radius: 8px;
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.6);
+  overflow: hidden;
+}
+
+/* Header: the file name on the left, the close button on the right. */
+.git-view-diff-head {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  background-color: #2d2d30;
+  border-bottom: 1px solid #444;
+}
+
+.git-view-diff-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #e0e0e0;
+  font-size: 14px;
+  font-weight: bold;
+}
+
+.git-view-diff-close {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  background: none;
+  border: 1px solid #444;
+  border-radius: 4px;
+  color: #e0e0e0;
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.git-view-diff-close:hover {
+  border-color: #4fc3f7;
+  color: #4fc3f7;
+  background-color: rgba(79, 195, 247, 0.12);
+}
+
+/* The body is the diff's own container: it scrolls, so a long file never
+   stretches the dialog past the viewport. */
+.git-view-diff-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  padding: 10px;
+  box-sizing: border-box;
+}
+
+/* The diff grid is styled for the chat log, where it caps itself at two thirds
+   of the viewport and scrolls INSIDE that box. In this dialog the BODY is the
+   scroller (the grid must be able to grow with the whole file), so that cap and
+   its nested scrollbar are lifted: otherwise the scroll that opens the view on
+   the first change moves an outer box while the grid keeps its own scroll
+   position, and the change stays hidden below the fold. */
+.git-view-diff-body .diff-grid {
+  max-height: none;
+  overflow: visible;
+}
+
+/* ---- Diff navigation: first / prev / next / last ----
+   The whole-file diff head carries a small navigation strip that jumps between
+   the file's change hunks. It reuses the SAME arrow glyphs as the left-column
+   chat log's floating jump buttons, so the two surfaces read identically. The
+   buttons mirror the header's close button (#444 border, #4fc3f7 accent on
+   hover); the counter between the pairs reads like the search box's n/total. */
+.git-view-diff-nav {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.git-view-diff-navbtn {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  background: none;
+  border: 1px solid #444;
+  border-radius: 4px;
+  color: #e0e0e0;
+  cursor: pointer;
+}
+
+.git-view-diff-navbtn:hover:not(:disabled) {
+  border-color: #4fc3f7;
+  color: #4fc3f7;
+  background-color: rgba(79, 195, 247, 0.12);
+}
+
+.git-view-diff-navbtn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+/* The two glyph families ship at different intrinsic sizes (UP/DOWN carry a
+   24 unit viewBox at 26px, the SCROLL chevrons only a 16 unit viewBox), so the
+   box is forced here: every arrow is drawn at the same 14px, the size the rest
+   of the git view's icons use. display:block drops the inline baseline gap that
+   would otherwise push a glyph off centre. */
+.git-view-diff-navbtn > svg {
+  display: block;
+  width: 14px;
+  height: 14px;
+}
+
+/* 'n/total' match counter; a fixed min-width keeps the arrows from shifting as
+   the digit count changes between one hunk and ten. */
+.git-view-diff-counter {
+  flex: 0 0 auto;
+  min-width: 3.5ch;
+  text-align: center;
+  font-size: 12px;
+  line-height: 1;
+  color: #9e9e9e;
+  font-variant-numeric: tabular-nums;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+/* ---- Maximized diff ----
+   The header's maximize button toggles this modifier so the diff fills almost
+   the whole viewport - a whole-file diff is read in long vertical runs, and
+   every pixel of width shows more of the side-by-side pair. The base dialog
+   sizes itself with min(), so both dimensions are overridden outright rather
+   than left to compete; the body keeps its own scroll (it is the scroller, the
+   grid inside is not), which is asserted here only to stay explicit. */
+.git-view-diff-dialog--maximized {
+  width: calc(100vw - 48px);
+  height: calc(100vh - 48px);
+  max-width: none;
+  max-height: none;
+}
+
+.git-view-diff-dialog--maximized .git-view-diff-body {
+  max-height: none;
+  overflow: auto;
+}

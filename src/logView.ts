@@ -25,6 +25,7 @@
 import type { RightTabContext, RightTabInstance } from './rightWorkspace';
 
 /** The dock tab id used to open this view. */
+import { LOG_WHOLE_BTN_SVG } from './icons';
 export const LOGS_TAB_ID = 'logs';
 
 /** Payload pushed from the main process on the 'axle:logData' channel. */
@@ -408,16 +409,7 @@ export function buildLogView(ctx: RightTabContext): RightTabInstance {
   // currentColor so the hover/disabled colours below still apply. Static
   // markup, so innerHTML is safe; aria-label + title keep it discoverable now
   // that it no longer renders a text label.
-  wholeBtn.innerHTML =
-    '<svg class="log-whole-btn-icon" viewBox="0 0 16 16" width="16" height="16" ' +
-    'aria-hidden="true" focusable="false">' +
-    '<path d="M4 1.75h5L12.25 5v9.25H4z" fill="none" stroke="currentColor" ' +
-    'stroke-width="1.2" stroke-linejoin="round"/>' +
-    '<path d="M9 1.75V5h3.25" fill="none" stroke="currentColor" ' +
-    'stroke-width="1.2" stroke-linejoin="round"/>' +
-    '<path d="M6 8h4M6 10h4M6 12h2.5" stroke="currentColor" stroke-width="1.2" ' +
-    'stroke-linecap="round"/>' +
-    '</svg>';
+  wholeBtn.innerHTML = LOG_WHOLE_BTN_SVG;
   wholeBtn.title = 'Show whole log (this viewing only)';
   wholeBtn.setAttribute('aria-label', 'Show whole log');
   wholeBtn.addEventListener('click', () => showWholeLogContent());

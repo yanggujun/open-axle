@@ -46,6 +46,7 @@ import {
 } from './attachment';
 import { renderDiffInto } from './diffView';
 
+import { UP_ARROW_SVG, DOWN_ARROW_SVG, DOUBLE_UP_ARROW_SVG, SEND_ARROW_SVG, STOP_SVG, ICON_SKILLS, ICON_RELOAD, ICON_CLEAR, SCROLL_FIRST_ARROW_SVG, SCROLL_LAST_ARROW_SVG } from './icons';
 /**
  * Destination for a 'Save' action taken from the chat log or an image preview:
  * the folder pointed at by the HIGHLIGHT in the Files tab, expressed the way the
@@ -798,68 +799,6 @@ function attachPersistableActions(
 }
 
 /**
- * Up-arrow glyph of the floating 'jump to an earlier user message' button in
- * the bottom-right corner of the chat window. Inlined as SVG so the button
- * needs no external asset and stays crisp at any size.
- */
-const UP_ARROW_SVG =
-  '<svg viewBox="0 0 24 24" width="26" height="26" aria-hidden="true" focusable="false">' +
-  '<path d="M12 4.6 L12 19.4" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" fill="none"/>' +
-  '<path d="M5.2 11.2 L12 4.6 L18.8 11.2" stroke="currentColor" stroke-width="2.4" ' +
-  'stroke-linecap="round" stroke-linejoin="round" fill="none"/>' +
-  '</svg>';
-
-/**
- * Down-arrow glyph of the second floating jump button. It is the exact mirror
- * of UP_ARROW_SVG (same 26px box, same 2.4 stroke) so the pair reads as one
- * control; the two buttons walk the user's messages in opposite directions.
- */
-const DOWN_ARROW_SVG =
-  '<svg viewBox="0 0 24 24" width="26" height="26" aria-hidden="true" focusable="false">' +
-  '<path d="M12 4.6 L12 19.4" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" fill="none"/>' +
-  '<path d="M5.2 12.8 L12 19.4 L18.8 12.8" stroke="currentColor" stroke-width="2.4" ' +
-  'stroke-linecap="round" stroke-linejoin="round" fill="none"/>' +
-  '</svg>';
-
-/**
- * Double-chevron glyph of the chat input's tool-bar toggle: two stacked
- * upward chevrons, i.e. 'expand the toolbar upwards'. It sits at the LEFT of
- * the chat input box and is the only part of the tool row visible while the
- * toolbar is collapsed (which is the default). CSS flips it 180deg while the
- * toolbar is open so the same button then reads as 'collapse'.
- */
-const DOUBLE_UP_ARROW_SVG =
-  '<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false" ' +
-  'fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">' +
-  '<path d="M6 13 L12 7 L18 13"/>' +
-  '<path d="M6 18 L12 12 L18 18"/>' +
-  '</svg>';
-
-/**
- * The Send button's two glyphs: a paper-plane for 'send' and a filled square
- * for 'stop'.
- *
- * Both are drawn with `currentColor`, so the button's own colour rules
- * (.send-btn, .send-btn:disabled, .send-btn.stop-mode in styles.css) still
- * decide the tint - the icons carry no colour of their own. The button used to
- * spell out 'Send' / 'Stop', which made it as wide as the word and unable to
- * keep a one-line height; a square icon button can, which is what lets it line
- * up with the text box no matter how tall the box grows.
- */
-const SEND_ARROW_SVG =
-  '<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" focusable="false" ' +
-  'fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">' +
-  '<path d="M4 12 L20 4 L14 20 L11.5 13.5 Z"/>' +
-  '<path d="M11.5 13.5 L20 4"/>' +
-  '</svg>';
-
-const STOP_SVG =
-  '<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" focusable="false" ' +
-  'fill="currentColor" stroke="none">' +
-  '<rect x="7" y="7" width="10" height="10" rx="1.5"/>' +
-  '</svg>';
-
-/**
  * Put the Send button into its sending or stopping state.
  *
  * MODULE SCOPE on purpose: the state broadcast is handled outside
@@ -876,49 +815,6 @@ function applySendButtonMode(btn: HTMLButtonElement, running: boolean): void {
   btn.title = label;
   btn.setAttribute('aria-label', label);
 }
-
-/**
- * Inline SVG glyphs of the chat-input tool buttons. The text labels these
- * buttons used to carry ('Get Skills', 'Reload', 'Clear') moved into their
- * tooltips so the chat input keeps a single compact icon row. They use
- * `currentColor` so the CSS hover / disabled colours apply to the strokes.
- */
-const ICON_SKILLS =
-  '<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false" ' +
-  'fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">' +
-  '<path d="M4 5.5 A1.5 1.5 0 0 1 5.5 4 H11 v16 H5.5 A1.5 1.5 0 0 1 4 18.5 Z"/>' +
-  '<path d="M20 5.5 A1.5 1.5 0 0 0 18.5 4 H13 v16 h5.5 A1.5 1.5 0 0 0 20 18.5 Z"/>' +
-  '</svg>';
-
-const ICON_RELOAD =
-  '<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false" ' +
-  'fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">' +
-  '<path d="M20 12 A8 8 0 1 1 17.4 6.2"/>' +
-  '<path d="M20 4 V9 H15"/>' +
-  '</svg>';
-
-// A BROOM, not a bin: the button CLEARS the log by sweeping it away, and the
-// sweeping metaphor is what the row's neighbours already use (a reload arrow, a
-// skills book). Drawn to the same conventions as the glyphs above - 24x24
-// viewBox rendered at 16px, fill:none, stroke currentColor at 1.8 with round
-// caps - so hover and disabled colours come from CSS like every other icon.
-//
-// The HEAD is deliberately large and fanned, filling most of the box: an earlier
-// version drew a slim parallelogram in the lower-left third, which at 16px read
-// as a pen rather than a broom. Here the head runs from a narrow cuff (top edge
-// ~5 units wide) down to a wide sweep (~8.5 units, bottom-left corner at 2,16),
-// the CUFF overshoots the head on both sides so the binding is unmistakable, and
-// three separators divide the bristles.
-const ICON_CLEAR =
-  '<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false" ' +
-  'fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">' +
-  '<path d="M21 3 L12.3 11.7"/>' +
-  '<path d="M9.6 9.6 L14.4 14.4"/>' +
-  '<path d="M10.2 10.2 L13.8 13.8 L8 22 L2 16 Z"/>' +
-  '<path d="M10.9 10.9 L3.2 17.2"/>' +
-  '<path d="M12 12 L5 19"/>' +
-  '<path d="M13.1 13.1 L6.8 20.8"/>' +
-  '</svg>';
 
 /**
  * The chat messages written by the user, OLDEST first. User image messages
@@ -1270,12 +1166,16 @@ function attachShrinkButtonTo(log: HTMLElement, userMsg: HTMLElement): void {
     // collapse were hidden by foldTailIntoCollapsedBlock, so they never entered
     // collapsedEls; without this second pass they would stay hidden after the
     // note is gone, leaving bubbles the user cannot reach.
+    // The sweep starts AT the user message now, because the user message is
+    // hidden together with its group: leaving the green bubble on screen while
+    // its replies were folded away was exactly the reported bug. Only a
+    // user message BEYOND this one ends the sweep.
     const sweep = Array.from(log.children) as HTMLElement[];
     const from = sweep.indexOf(userMsg);
     if (from >= 0) {
-      for (let i = from + 1; i < sweep.length; i++) {
+      for (let i = from; i < sweep.length; i++) {
         const el = sweep[i];
-        if (el.classList.contains('message') && el.classList.contains('user')) break;
+        if (i > from && el.classList.contains('message') && el.classList.contains('user')) break;
         el.classList.remove('msg-collapsed');
       }
     }
@@ -1295,33 +1195,52 @@ function attachShrinkButtonTo(log: HTMLElement, userMsg: HTMLElement): void {
     // Collect the sibling messages that follow this user message, stopping at
     // the NEXT user message (there is none for the newest one, so in that case
     // everything after it is part of the block).
-    const collected: HTMLElement[] = [];
+    // The group that folds is the user message AND its replies: folding only
+    // the replies left the green bubble behind, which made the collapsed turn
+    // look like the user's own message was the whole conversation.
+    const replies: HTMLElement[] = [];
     for (let i = start + 1; i < children.length; i++) {
       const el = children[i];
       if (el.classList.contains('message') && el.classList.contains('user')) break;
       if (el.classList.contains('msg-collapsed-note')) continue;
-      if (el.classList.contains('message')) collected.push(el);
+      if (el.classList.contains('message')) replies.push(el);
     }
-    if (collected.length === 0) return; // Nothing to collapse.
 
+    const collected: HTMLElement[] = [userMsg].concat(replies);
     collapsedEls = collected;
     for (const el of collected) el.classList.add('msg-collapsed');
 
-    // The note makes the hidden replies discoverable and expands them again on
-    // a click, so nothing can be lost behind a collapsed block.
+    // The note makes the hidden group discoverable and expands it again on a
+    // click, so nothing can be lost behind a collapsed block.
+    //
+    // It also takes the USER message's place, so it is built the same way: the
+    // user's own opening line first (the larger line) and how the turn ENDED
+    // underneath it (the smaller one). One glance then answers both 'what did I
+    // ask' and 'how did it finish' without expanding anything.
     note = document.createElement('div');
     note.className = 'msg-collapsed-note';
-    // The note carries the block's LAST message instead of a bare count, so a
-    // folded turn still shows how it ended. collapsedLabelFor falls back to the
-    // count when no bubble in the block carries text, which keeps image-only or
-    // empty blocks meaningful.
-    note.textContent = collapsedLabelFor(collected);
+
+    const head = document.createElement('div');
+    head.className = 'msg-collapsed-user';
+    head.textContent = firstLineOfMessage(userMsg) || 'Message';
+    note.appendChild(head);
+
+    const tailText = replies.length > 0 ? collapsedLabelFor(replies) : '';
+    if (tailText) {
+      const tail = document.createElement('div');
+      tail.className = 'msg-collapsed-last';
+      tail.textContent = tailText;
+      note.appendChild(tail);
+    }
+
     note.title = 'Click to show the collapsed messages';
     note.addEventListener('click', () => expand());
+    // AFTER the user message, which is now hidden: the note inherits the slot
+    // the green bubble used to occupy instead of opening a new one below it.
     userMsg.insertAdjacentElement('afterend', note);
 
     btn.textContent = '+';
-    btn.title = 'Show the collapsed replies';
+    btn.title = 'Show the collapsed messages';
   };
 
   btn.addEventListener('click', (e: MouseEvent) => {
@@ -1343,6 +1262,30 @@ function summarizeMessageText(msgDiv: HTMLElement, maxLen = 160): string {
   const body = msgDiv.querySelector(':scope > .message-body') as HTMLElement | null;
   const raw = (body ? body.textContent : msgDiv.textContent) ?? '';
   const oneLine = raw.replace(/\s+/g, ' ').trim();
+  if (oneLine.length <= maxLen) {
+    return oneLine;
+  }
+  return oneLine.slice(0, maxLen - 1).trimEnd() + '\u2026';
+}
+
+/**
+ * FIRST LINE of a message bubble's text, length-clipped.
+ *
+ * The collapse note stands in for the whole turn, and the user's own words are
+ * what identifies it - but only their opening line. A pasted stack trace or a
+ * multi-paragraph request would otherwise push the closing message off the
+ * note, so everything from the first line break on is dropped. Real line breaks
+ * are what split here, not the visual wrapping, so a soft-wrapped paragraph
+ * keeps its whole text and only a genuinely multi-line message is truncated.
+ */
+function firstLineOfMessage(msgDiv: HTMLElement, maxLen = 160): string {
+  const body = msgDiv.querySelector(':scope > .message-body') as HTMLElement | null;
+  const raw = (body ? body.textContent : msgDiv.textContent) ?? '';
+  const firstLine = raw
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find((line) => line.length > 0) ?? '';
+  const oneLine = firstLine.replace(/\s+/g, ' ').trim();
   if (oneLine.length <= maxLen) {
     return oneLine;
   }
@@ -1460,6 +1403,7 @@ function buildWorkspace(model: ModelConfig): Workspace {
   // no longer appended/shown here.
   //
   // The standalone 'Stop' button was REMOVED from the controls bar. Stopping
+
   // the running task loop is now handled by the Send button, which turns into
   // 'Stop' (light orange) for the duration of the loop (see handleResponse).
 
@@ -1512,24 +1456,14 @@ function buildWorkspace(model: ModelConfig): Workspace {
   scrollToFirstMsgBtn.type = 'button';
   scrollToFirstMsgBtn.className = 'chat-log-scroll-btn chat-log-scroll-btn-first hidden';
   scrollToFirstMsgBtn.title = 'Jump to the first message';
-  scrollToFirstMsgBtn.innerHTML =
-    '<svg viewBox=\"0 0 16 16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.6\"' +
-    ' stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\">' +
-    '<path d=\"M4 13 L8 9 L12 13\"/>' +
-    '<path d=\"M4 8 L8 4 L12 8\"/>' +
-    '</svg>';
+  scrollToFirstMsgBtn.innerHTML = SCROLL_FIRST_ARROW_SVG;
   chatLogWrap.appendChild(scrollToFirstMsgBtn);
 
   const scrollToLastMsgBtn = document.createElement('button');
   scrollToLastMsgBtn.type = 'button';
   scrollToLastMsgBtn.className = 'chat-log-scroll-btn chat-log-scroll-btn-last hidden';
   scrollToLastMsgBtn.title = 'Jump to the last message';
-  scrollToLastMsgBtn.innerHTML =
-    '<svg viewBox=\"0 0 16 16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.6\"' +
-    ' stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\">' +
-    '<path d=\"M4 3 L8 7 L12 3\"/>' +
-    '<path d=\"M4 8 L8 12 L12 8\"/>' +
-    '</svg>';
+  scrollToLastMsgBtn.innerHTML = SCROLL_LAST_ARROW_SVG;
   chatLogWrap.appendChild(scrollToLastMsgBtn);
 
   panel.appendChild(chatLogWrap);
@@ -1724,6 +1658,18 @@ function buildWorkspace(model: ModelConfig): Workspace {
   // A window resize changes the ceiling, so the box is re-measured (and
   // re-capped) when the window changes size.
   window.addEventListener('resize', autoGrowInput);
+
+  // Remember where the caret sits, so a path copied in from the Files tab lands
+  // AT that spot (see the setFilesInsertToChatHandler registration). This has to
+  // be tracked here: clicking a Files-tab row blurs the text box, and a blurred
+  // textarea reports 0/0 - useless for deciding where to insert. Every event
+  // that can move the caret records it, so the last real position is known even
+  // while the box is not focused.
+  for (const evt of ['keyup', 'click', 'input', 'mouseup', 'select', 'blur'] as const) {
+    messageInput.addEventListener(evt, () => {
+      rememberChatCaret(messageInput);
+    });
+  }
 
   const btnSend = document.createElement('button');
   // Tag the Send button with a dedicated class. Its disabled appearance is
@@ -2127,7 +2073,19 @@ function handleResponse(data: AxleBroadcast): void {
       attachShrinkButton(ws.chatLog);
       attachDeleteButtons(ws.chatLog);
 
-      // Deliberately NOT collapsed here. A turn that just finished stays
+      // A LONG conversation is the one exception to 'stay expanded': past the
+      // threshold below the flat log stops being readable, so every block is
+      // folded at once - the turn that just finished included. Each note still
+      // names what was asked and how its turn ended, so nothing is lost.
+      // The agent reports the turn count of the latest conversation in
+      // `misc.turns` as a STRING (see agent.ts), hence the numeric conversion
+      // before the comparison.
+      const turns = Number(data.misc?.turns ?? '');
+      if (Number.isFinite(turns) && turns > 10) {
+        collapseAllReplies(ws.chatLog);
+      }
+
+      // Otherwise deliberately NOT collapsed: a turn that just finished stays
       // expanded so its answer is readable; the fold happens when the NEXT turn
       // starts running (see the `running` branch above). Collapsing on
       // completion would hide the very answer the user is waiting for.
@@ -3276,6 +3234,25 @@ async function reopenModel(name: string): Promise<void> {
 // ---- '+ Add' menu icons ----
 
 /** SVG namespace used by every inline menu icon. */
+/**
+ * Last caret position per chat text box, keyed by the textarea itself.
+ *
+ * A BLURRED textarea reports selectionStart/selectionEnd as 0/0, which cannot be
+ * told apart from a caret at the very start of the text. Clicking a Files-tab
+ * row blurs the chat box, so the row's copy button can never read the live
+ * selection; the position is therefore remembered while the box still has focus
+ * (see the listeners in buildWorkspace) and reused when the path is inserted.
+ */
+const chatCaretPositions = new WeakMap<HTMLTextAreaElement, number>();
+
+/** Record the caret position of `el`, so it survives the box losing focus. */
+function rememberChatCaret(el: HTMLTextAreaElement): void {
+  const pos = el.selectionStart;
+  if (typeof pos === 'number') {
+    chatCaretPositions.set(el, pos);
+  }
+}
+
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
 /** One drawing primitive of an inline icon. */
@@ -3579,30 +3556,83 @@ function setupRightWorkspace(): void {
   // box; it verifies the typed directory and applies it to the active model.
   setFilesSetDirHandler((p: string) => applyTypedDir(p));
 
-  // Register the 'insert into chat' handler invoked when a FILE row in the
-  // Files tab is DOUBLE-CLICKED: append the file's name to the chat box of the
-  // model currently in focus (inserting a separating space when it already has
-  // text), then focus the box and move the caret to the end so typing can
-  // continue seamlessly. No-op when no model is active.
+  // Register the 'insert into chat' handler invoked by a highlighted Files-tab
+  // row's copy button: insert the entry's path into the chat box of the model
+  // currently in focus AT THE CARET (not appended at the end), then focus the
+  // box and leave the caret right after the inserted text so typing continues
+  // seamlessly. A separating space is added on either side only when the text
+  // around the caret does not already provide one. No-op when no model is
+  // active.
   setFilesInsertToChatHandler((fileName: string) => {
-    if (!fileName) return;
+    if (!fileName) {
+      return;
+    }
     const modelName = currentModelName;
-    if (!modelName) return;
+    if (!modelName) {
+      return;
+    }
     const ws = workspaceMap.get(modelName);
-    if (!ws) return;
+    if (!ws) {
+      return;
+    }
 
     const input = ws.messageInput;
-    const sep = input.value && !/\s$/.test(input.value) ? ' ' : '';
-    input.value = input.value + sep + fileName;
+    const value = input.value;
+    // Where the path lands. While the box HAS focus the live selection is the
+    // truth; but it loses focus BEFORE this handler runs (clicking a Files row
+    // blurs it) and a BLURRED textarea reports 0/0, which cannot be told apart
+    // from a caret at the very start. Reading 0/0 as 'no caret' and falling
+    // back to the end is what made the path always land at the end. The last
+    // real position is therefore remembered while the box still had focus
+    // (rememberChatCaret, wired to the textarea's own events in buildWorkspace)
+    // and reused here; only a box that never held a caret uses the end.
+    let start: number;
+    let end: number;
+    if (document.activeElement === input) {
+      start = input.selectionStart ?? value.length;
+      end = input.selectionEnd ?? value.length;
+    } else {
+      const remembered = chatCaretPositions.get(input);
+      start = typeof remembered === 'number' ? remembered : value.length;
+      end = start;
+    }
+    // Clamp against a value that changed while the box was unfocused, so a
+    // remembered position can never point past the text.
+    if (start > value.length) {
+      start = value.length;
+    }
+    if (end > value.length) {
+      end = value.length;
+    }
+    if (end < start) {
+      end = start;
+    }
 
-    // Focus the chat box and place the caret at the end of the inserted text.
+    const before = value.slice(0, start);
+    const after = value.slice(end);
+    const lead = before && !/\s$/.test(before) ? ' ' : '';
+    const trail = after && !/^\s/.test(after) ? ' ' : '';
+    const insertion = lead + fileName + trail;
+
+    input.value = before + insertion + after;
+
+    // Focus the chat box and place the caret right after the inserted path, so
+    // the next keystroke continues the sentence instead of jumping elsewhere.
     input.focus();
-    const end = input.value.length;
+    const caret = start + insertion.length;
     try {
-      input.setSelectionRange(end, end);
+      input.setSelectionRange(caret, caret);
     } catch {
       /* setSelectionRange is unsupported for some input types; ignore. */
     }
+    // Keep the stored position in step with the caret just placed: the next copy
+    // then inserts right after THIS path instead of reusing the stale pre-insert
+    // position.
+    rememberChatCaret(input);
+    // A programmatic .value write fires no 'input' event, so anything listening
+    // for it (the auto-growing textarea) would keep the old height. Dispatch it
+    // so the box relayouts exactly as it does while typing.
+    input.dispatchEvent(new Event('input', { bubbles: true }));
   });
 
   // Register the built-in tab TYPES (idempotent: re-registering just replaces

@@ -923,8 +923,11 @@ export class VimView {
     return [keys[i], i + 1];
   }
 
-  private normalizeKey(name: string): string | null {
-    const lower = name.toLowerCase();
+  /**
+   * The plain token for one BARE `<...>` name - the name with its modifier
+   * prefixes already stripped - or null when the name is unknown.
+   */
+  private baseKeyToken(lower: string): string | null {
     switch (lower) {
       case 'esc': return '\x1b';
       case 'cr': case 'enter': case 'return': return '\r';
@@ -947,12 +950,121 @@ export class VimView {
       case 'home': return '<Home>';
       case 'end': return '<End>';
       default:
-        if (lower.startsWith('c-') && lower.length === 3) {
-          const c = lower.charAt(2);
-          if (c >= 'a' && c <= 'z') return String.fromCharCode(c.charCodeAt(0) - 96);
+        // One bare printable character stands for itself, so `<lt>`-style
+        // names and every single letter stay usable in a mapping.
+        if (lower.length === 1) {
+          return lower;
         }
         return null;
     }
+  }
+
+  /**
+   * Resolve one `<...>` name to the token the engine consumes, honouring the
+   * |key-notation| modifier prefixes `C-`, `S-` and `A-`/`M-` in any order and
+   * any combination (`<C-S-x>`, `<S-C-x>`, `<C-S-Left>`, ...). Returns null for
+   * a name the engine cannot represent, so the caller keeps the raw text.
+   */
+  private normalizeKey(name: string): string | null {
+    const parts = this.splitModifiers(name);
+    if (!parts) {
+      return null;
+    }
+    // Alt chords are not delivered by the host (src/vimTextPane.ts drops a
+    // plain Alt press) and the engine has no table for them, so a mapping
+    // written as <A-x> stays inert instead of firing on the bare 'x'.
+    if (parts.alt) {
+      return null;
+    }
+    const base = this.baseKeyToken(parts.rest);
+    if (base === null) {
+      return null;
+    }
+    if (parts.ctrl) {
+      // Ctrl folds the case: <C-S-x> IS <C-x>, exactly as Vim reads them.
+      return this.controlByte(base);
+    }
+    if (parts.shift) {
+      return this.shiftToken(base);
+    }
+    return base;
+  }
+
+  /**
+   * Split the modifier prefixes off one `<...>` name. Returns null when a
+   * prefix is not one Vim defines, or when nothing is left to modify.
+   */
+  private splitModifiers(
+    name: string
+  ): { ctrl: boolean; shift: boolean; alt: boolean; rest: string } | null {
+    let rest = name;
+    let ctrl = false;
+    let shift = false;
+    let alt = false;
+    while (rest.length >= 2 && rest.charAt(1) === '-') {
+      const prefix = rest.charAt(0).toLowerCase();
+      if (prefix === 'c') {
+        ctrl = true;
+      } else if (prefix === 's') {
+        shift = true;
+      } else if (prefix === 'a' || prefix === 'm') {
+        alt = true;
+      } else {
+        // 't-' (terminal) and the other exotic prefixes are not supported.
+        return null;
+      }
+      rest = rest.slice(2);
+    }
+    if (rest.length === 0) {
+      return null;
+    }
+    return { ctrl: ctrl, shift: shift, alt: alt, rest: rest.toLowerCase() };
+  }
+
+  /** The byte a Ctrl chord produces, or null when `base` has no Ctrl form. */
+  private controlByte(base: string): string | null {
+    if (base.length === 1) {
+      const c = base.toLowerCase();
+      if (c >= 'a' && c <= 'z') {
+        return String.fromCharCode(c.charCodeAt(0) - 96);
+      }
+      // Vim's own control characters that are typed with a Ctrl chord.
+      switch (base) {
+        case '[': return '\x1b';
+        case '\\': return '\x1c';
+        case ']': return '\x1d';
+        case '^': return '\x1e';
+        case '_': return '\x1f';
+        case '?': return '\x7f';
+        default: break;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * The token a special key produces while Shift is held. A letter keeps Vim's
+   * rule - <S-a> IS 'A' - so only the named keys need a token of their own.
+   */
+  private shiftToken(base: string): string | null {
+    if (base.length === 1) {
+      return base.toUpperCase();
+    }
+    if (base.charAt(0) === '<' && base.charAt(base.length - 1) === '>') {
+      return '<S-' + base.slice(1, -1) + '>';
+    }
+    return null;
+  }
+
+  /**
+   * The unshifted twin of a `<S-...>` token, or null when `ch` is not one. Used
+   * as the fallback for a shifted key that has no mapping of its own.
+   */
+  private unshiftToken(ch: string): string | null {
+    if (!ch.startsWith('<S-') || !ch.endsWith('>')) {
+      return null;
+    }
+    return '<' + ch.slice(3, -1) + '>';
   }
 
   private feedOneKey(ch: string): void {
@@ -2770,6 +2882,59 @@ export class VimView {
   }
 
   /**
+   * Search for the KEYWORD under the cursor - Vim's `*` (forward) and `#`
+   * (backward), |star|.
+   *
+   * The keyword is the run of |'iskeyword'| characters the cursor sits on, and
+   * the pattern is wrapped in the `\<` / `\>` word boundaries so `*` on "the"
+   * does NOT stop inside "other" - which is the whole point of the command.
+   *
+   * `lastSearch` is set BEFORE searching, the same way doSearch() does it, so a
+   * following n/N continues the KEYWORD search instead of whatever `/` last
+   * used. A `[count]` repeats the search, matching |n|.
+   *
+   * The pattern is compiled by searchFrom() like any other, and the word itself
+   * needs no escaping there: a keyword only ever holds [A-Za-z0-9_], none of
+   * which is magic at any of Vim's magic levels.
+   */
+  private searchKeyword(forward: boolean, count: number): void {
+    const line = this.cursor.line;
+    const text = this.lines[line] || '';
+    const isKeyword = (ch: string): boolean => /[A-Za-z0-9_]/.test(ch);
+
+    let start = this.cursor.col;
+    // The cursor may sit one past the last character in normal mode, and it may
+    // sit on a blank or a punctuation mark: Vim answers both with E348 rather
+    // than searching for nothing.
+    if (start >= text.length || !isKeyword(text.charAt(start))) {
+      this.lastMessage = 'E348: No string under cursor';
+      this.cancelPending();
+      this.changed();
+      return;
+    }
+
+    while (start > 0 && isKeyword(text.charAt(start - 1))) {
+      start -= 1;
+    }
+    let end = this.cursor.col;
+    while (end < text.length && isKeyword(text.charAt(end))) {
+      end += 1;
+    }
+
+    const word = text.slice(start, end);
+    const pattern = '\\<' + word + '\\>';
+
+    this.lastSearch = { pattern: pattern, forward: forward };
+    this.lastMessage = '';
+    const n = Math.max(1, count);
+    for (let i = 0; i < n; i++) {
+      this.searchFrom(pattern, forward);
+    }
+    this.cancelPending();
+    this.changed();
+  }
+
+  /**
    * Search for `pattern`, applying a |search-offset| when the match is found.
    *
    * 'wrapscan' decides whether the search continues from the other end. When
@@ -3235,6 +3400,21 @@ export class VimView {
       case 'N': {
         const n = this.takeCount();
         this.repeatSearch(n, true);
+        return;
+      }
+
+      // '*' / '#' search for the KEYWORD under the cursor (|star|). They are
+      // Shift+8 and Shift+3 on a US layout, so this is what makes Shift work
+      // for them: the pane hands over the already-shifted character ('*' or
+      // '#') and the engine simply had no case for either.
+      //
+      // The count repeats the search like n does, and lastSearch is set so a
+      // later n/N continues the keyword search instead of the previous / one -
+      // exactly Vim's behaviour.
+      case '*':
+      case '#': {
+        const n = this.takeCount();
+        this.searchKeyword(ch === '*', n);
         return;
       }
       case '\x01': this.adjustNumber(1, this.takeCount()); return;

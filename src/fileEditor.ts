@@ -21,6 +21,10 @@ import * as monaco from 'monaco-editor';
 // toggling VIM VIEW cannot shift the window by a pixel.
 import { buildDialogChrome, createSaveController } from './surfaceCommon';
 import type { PathBoxHandle } from './pathBox';
+// Maximize / restore artwork. The path data lives in src/icons.ts with every
+// other icon in the app, so this dialog and the vim pane (src/vimTextPane.ts)
+// draw the SAME glyph - they used to each carry their own copy and drifted.
+import { MAXIMIZE_PATHS, RESTORE_PATHS } from './icons';
 
 /** What a save callback must resolve with. */
 export interface FileEditorSaveResult {
@@ -238,10 +242,11 @@ export function openFileEditor(options: FileEditorOptions): FileEditorHandle {
   // keeps them in step with the hover colour set in workingDir.css. This is the
   // same control src/imageViewer.ts puts in its header.
   const SVG_NS = 'http://www.w3.org/2000/svg';
-  const ICON_MAXIMIZE = ['M2.5 6V2.5H6', 'M10 2.5h3.5V6', 'M13.5 10v3.5H10', 'M6 13.5H2.5V10'];
-  const ICON_RESTORE = ['M5.5 5.5h8v8h-8z', 'M10.5 10.5v3h-8v-8h3'];
 
-  const buildIcon = (paths: string[]): SVGSVGElement => {
+  // The path data is imported (src/icons.ts) so the vim pane can draw the very
+  // same mark instead of a lookalike: readonly because it is shared, never
+  // mutated here.
+  const buildIcon = (paths: readonly string[]): SVGSVGElement => {
     const svg = document.createElementNS(SVG_NS, 'svg');
     svg.setAttribute('viewBox', '0 0 16 16');
     svg.setAttribute('width', '14');
@@ -615,7 +620,7 @@ export function openFileEditor(options: FileEditorOptions): FileEditorHandle {
     }
 
     maxBtn.textContent = '';
-    maxBtn.appendChild(buildIcon(maximized ? ICON_RESTORE : ICON_MAXIMIZE));
+    maxBtn.appendChild(buildIcon(maximized ? RESTORE_PATHS : MAXIMIZE_PATHS));
     const label = maximized ? 'Restore size' : 'Maximize to screen';
     maxBtn.title = label;
     maxBtn.setAttribute('aria-label', label);
@@ -658,7 +663,7 @@ export function openFileEditor(options: FileEditorOptions): FileEditorHandle {
   // to drag and must not steal Escape from the surrounding window, so those
   // listeners are attached for the floating dialog alone.
   if (!embedded) {
-    maxBtn.appendChild(buildIcon(ICON_MAXIMIZE));
+    maxBtn.appendChild(buildIcon(MAXIMIZE_PATHS));
     maxBtn.title = 'Maximize to screen';
     maxBtn.setAttribute('aria-label', 'Maximize to screen');
     maxBtn.setAttribute('aria-pressed', 'false');

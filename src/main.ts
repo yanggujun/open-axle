@@ -893,6 +893,840 @@ function registerIpc(): void {
     }
   });
 
+  // ---- Git view support ------------------------------------------------
+  //
+  // The Files tab can switch to a 'git view' listing the changed files of the
+  // working directory. Everything git-related runs HERE: the renderer is
+  // sandboxed and cannot spawn processes. The three questions are kept apart -
+  // is git installed, is this directory a repository, what changed - because the
+  // UI answers them one at a time and shows a different message for each.
+
+  /**
+   * Run one git command in `cwd`. Resolves a verdict instead of throwing, so a
+   * missing binary and a failed command are ordinary results the UI can report.
+   */
+  const runGit = (
+    args: string[],
+    cwd: string
+  ): Promise<{ ok: boolean; stdout: string; stderr: string }> =>
+    new Promise((resolve) => {
+      execFile(
+        'git',
+        args,
+        { cwd, timeout: 8000, windowsHide: true, maxBuffer: 10 * 1024 * 1024 },
+        (error, stdout, stderr) => {
+          if (error) {
+            resolve({ ok: false, stdout: stdout ?? '', stderr: (stderr || error.message) ?? '' });
+            return;
+          }
+          resolve({ ok: true, stdout: stdout ?? '', stderr: stderr ?? '' });
+        }
+      );
+    });
+
+  // Quote one word for a POSIX shell, exactly like the other remote command
+  // builders in this file: wrap in single quotes and close/reopen around every
+  // embedded quote. Every word of a remote git command goes through it, so a
+  // path containing spaces, quotes or a leading '-' cannot change the command.
+  const quoteGitWord = (word: string): string => "'" + word.replace(/'/g, "'\\''") + "'";
+
+  /**
+   * Run one git command in `cwd` over an existing SSH session.
+   *
+   * The remote side is Linux-like, so the command is a POSIX one-liner built
+   * from quoted words: `cd <cwd> && git <args>`. Resolves a verdict instead of
+   * throwing, so 'git is not installed on the server' and 'the directory is
+   * missing' are ordinary results the UI reports.
+   */
+  const runRemoteGit = async (
+    target: SshTarget,
+    args: string[],
+    cwd: string
+  ): Promise<{ ok: boolean; stdout: string; stderr: string }> => {
+    const parts: string[] = [];
+    parts.push('cd ' + quoteGitWord(cwd || '.') + ' &&');
+    parts.push('git');
+    for (const arg of args) {
+      parts.push(quoteGitWord(arg));
+    }
+    try {
+      const stdout = await sshExec(target, parts.join(' '));
+      return { ok: true, stdout: stdout ?? '', stderr: '' };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      return { ok: false, stdout: '', stderr: message };
+    }
+  };
+
+  /**
+   * Resolve a remote directory to its ABSOLUTE POSIX path.
+   *
+   * `git rev-parse --show-toplevel` and `find` report absolute paths, and the
+   * repository paths returned to the UI have to be stable ones, so the login
+   * directory ('~' or an empty path) is expanded once, on the server, before any
+   * other command runs. Returns null when the directory cannot be entered.
+   */
+  const resolveRemoteDir = async (target: SshTarget, dir: string): Promise<string | null> => {
+    try {
+      const stdout = await sshExec(target, 'cd ' + quoteGitWord(dir || '.') + ' && pwd');
+      const lines = stdout.split(/\r?\n/).filter((line) => line.trim().length > 0);
+      return lines.length > 0 ? lines[lines.length - 1].trim() : null;
+    } catch {
+      return null;
+    }
+  };
+
+  /**
+   * Probe git on a REMOTE directory, mirroring the local probe.
+   *
+   * The questions and the returned contract are identical to the local case -
+   * is git installed, is this directory inside a repository, which IMMEDIATE
+   * sub-directories are repositories - so the view needs no special case. Paths
+   * are returned with the ssh:// scheme so a later gitStatus call is routed back
+   * over SSH instead of being mistaken for a local path.
+   */
+  const remoteGitScan = async (
+    serverName: string,
+    remotePath: string,
+    modelName?: string
+  ): Promise<Record<string, unknown>> => {
+    const resolved = resolveRemoteTarget(serverName, modelName);
+    if (resolved.error || !resolved.target) {
+      // SSH itself is unusable: this is the ONLY remaining 'remote' dead end.
+      return {
+        ok: false,
+        installed: false,
+        kind: 'none' as const,
+        reason: 'remote' as const,
+        dir: 'ssh://' + serverName + remotePath,
+      };
+    }
+    const target = resolved.target;
+    const prefix = 'ssh://' + serverName;
+
+    const absDir = await resolveRemoteDir(target, remotePath);
+    if (!absDir) {
+      return { ok: false, installed: false, kind: 'none' as const, reason: 'remote' as const, dir: prefix + remotePath };
+    }
+
+    const version = await runRemoteGit(target, ['--version'], absDir);
+    if (!version.ok) {
+      return { ok: true, installed: false, kind: 'none' as const, dir: prefix + absDir, repos: [] };
+    }
+
+    const top = await runRemoteGit(target, ['rev-parse', '--show-toplevel'], absDir);
+    if (top.ok && top.stdout.trim()) {
+      return {
+        ok: true,
+        installed: true,
+        kind: 'repo' as const,
+        dir: prefix + absDir,
+        repoRoot: prefix + top.stdout.trim(),
+        repos: [],
+      };
+    }
+
+    // Not a repository itself: probe the IMMEDIATE sub-directories only, exactly
+    // like the local scan. `find -mindepth 2 -maxdepth 2` matches entries two
+    // levels below the directory - that is <dir>/<sub>/.git and nothing deeper -
+    // and matches both the directory form (a normal repository) and the file
+    // form (a worktree or submodule), so neither is silently skipped.
+    const repos: { name: string; path: string }[] = [];
+    try {
+      const stdout = await sshExec(
+        target,
+        'cd ' + quoteGitWord(absDir) + ' && find . -mindepth 2 -maxdepth 2 -name .git'
+      );
+      for (const rawLine of stdout.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line) {
+          continue;
+        }
+        // './dirA/.git' -> 'dirA'
+        const rel = line.replace(/^\.\//, '').replace(/\/\.git$/, '');
+        if (!rel || rel.indexOf('/') >= 0) {
+          continue;
+        }
+        repos.push({ name: rel, path: prefix + absDir + '/' + rel });
+      }
+    } catch (error) {
+      console.error('[axle] Failed to scan for remote git repositories:', error);
+    }
+    repos.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
+
+    return {
+      ok: true,
+      installed: true,
+      kind: repos.length > 0 ? ('subrepos' as const) : ('none' as const),
+      dir: prefix + absDir,
+      repos,
+    };
+  };
+
+  /**
+   * Probe git availability and repository membership for a directory.
+   *
+   * The probe order is the one the UI narrates: `git --version` first (git may
+   * simply not be installed, on any of the three platforms), then
+   * `rev-parse --show-toplevel`, which answers BOTH 'this directory is a
+   * repository' and 'this directory lives inside one' in a single call.
+   *
+   * When neither holds, only the IMMEDIATE sub-directories are probed for a
+   * `.git` entry - the second level, never deeper - so a large tree cannot turn
+   * this into a full filesystem walk.
+   *
+   * Resolves { ok, installed, kind, dir, repoRoot, repos } where `kind` is
+   * 'repo' (dir is inside a repository), 'subrepos' (dir holds repositories)
+   * or 'none'. A remote (ssh://) working directory reports { reason: 'remote' }
+   * because there is no local filesystem to inspect.
+   */
+  ipcMain.handle('axle:gitScan', async (_e, dir?: string, modelName?: string) => {
+    let target = dir || '';
+    if (!target) {
+      try {
+        const cfg = new LlmConfig();
+        target = (modelName ? cfg.getWorkingDir(modelName) : undefined) ?? process.cwd();
+      } catch {
+        target = process.cwd();
+      }
+    }
+
+    let localPath = target;
+    try {
+      const parsed = parsePath(target);
+      if (parsed.kind === 'remote') {
+        // Remote (ssh://) working directory: the whole probe runs ON THE SERVER
+        // through remoteGitScan, which reaches the host via sshExec - the SAME
+        // cached SSH connection the Files tab browses with (remote.ts keeps one
+        // client per buildSshCacheKey and only opens a new channel per command,
+        // so a git call costs no new connection). Nothing local is inspected.
+        return remoteGitScan(parsed.serverName || '', parsed.path || '', modelName);
+      }
+      localPath = parsed.path;
+    } catch {
+      localPath = target;
+    }
+
+    const version = await runGit(['--version'], localPath);
+    if (!version.ok) {
+      return { ok: true, installed: false, kind: 'none' as const, dir: localPath, repos: [] };
+    }
+
+    const top = await runGit(['rev-parse', '--show-toplevel'], localPath);
+    if (top.ok && top.stdout.trim()) {
+      return {
+        ok: true,
+        installed: true,
+        kind: 'repo' as const,
+        dir: localPath,
+        repoRoot: top.stdout.trim(),
+        repos: [],
+      };
+    }
+
+    // Not a repository itself: probe the IMMEDIATE sub-directories only.
+    const repos: { name: string; path: string }[] = [];
+    try {
+      const entries = fs.readdirSync(localPath, { withFileTypes: true });
+      for (const entry of entries) {
+        if (!entry.isDirectory()) {
+          continue;
+        }
+        const sub = path.join(localPath, entry.name);
+        if (fs.existsSync(path.join(sub, '.git'))) {
+          repos.push({ name: entry.name, path: sub });
+        }
+      }
+    } catch (error) {
+      console.error('[axle] Failed to scan for git repositories:', error);
+    }
+    repos.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
+
+    return {
+      ok: true,
+      installed: true,
+      kind: repos.length > 0 ? ('subrepos' as const) : ('none' as const),
+      dir: localPath,
+      repos,
+    };
+  });
+
+  /**
+   * Read the changed files of a repository.
+   *
+   * `git status --porcelain=v1 -uall` is used rather than a human-readable
+   * listing because its fixed 'XY <path>' layout is parseable: the two leading
+   * columns are the index and worktree states, and a rename reports
+   * 'old -> new', so only the NEW name is kept. `-uall` lists every untracked
+   * file individually instead of collapsing a new directory into one entry.
+   *
+   * Resolves { ok, branch, repoRoot, changes } with one { path, status } row per
+   * changed file, or { ok: false, error } when git refuses to report.
+   */
+  /**
+   * Parse `git status --porcelain=v1` output into change rows.
+   *
+   * Shared by the LOCAL and the REMOTE branch so both report changes in exactly
+   * the same shape: the two leading columns are the index and worktree states,
+   * and a rename reports 'old -> new', so only the NEW name is kept. Anything
+   * shorter than 'XY <path>' is not a file row and is skipped.
+   *
+   * The parser only reads git's stdout, so it is path-agnostic and is reused
+   * verbatim for output collected over SSH.
+   */
+  const parsePorcelain = (stdout: string): { path: string; status: string }[] => {
+    const changes: { path: string; status: string }[] = [];
+    for (const line of stdout.split('\n')) {
+      const trimmed = line.replace(/\r$/, '');
+      // A porcelain line is 'XY <path>' - anything shorter is not a file row.
+      if (trimmed.length < 4) {
+        continue;
+      }
+      const code = trimmed.slice(0, 2);
+      let filePath = trimmed.slice(3);
+      const arrow = filePath.lastIndexOf(' -> ');
+      if (arrow >= 0) {
+        filePath = filePath.slice(arrow + 4);
+      }
+      changes.push({ path: filePath, status: code.trim() || '??' });
+    }
+    return changes;
+  };
+
+  ipcMain.handle('axle:gitStatus', async (_e, repoDir: string, modelName?: string) => {
+    if (!repoDir) {
+      return { ok: false, error: 'No repository directory was given.' };
+    }
+
+    // Split ssh:// targets off FIRST: they are read on the server, over the same
+    // cached SSH connection the Files tab browses with (sshExec keeps one client
+    // per buildSshCacheKey and only opens a new channel per command), and their
+    // output runs through the very same porcelain parser below.
+    let remoteServer = '';
+    let remotePath = '';
+    try {
+      const parsed = parsePath(repoDir);
+      if (parsed.kind === 'remote') {
+        remoteServer = parsed.serverName || '';
+        remotePath = parsed.path || '';
+      }
+    } catch {
+      // Unparseable input is treated as a local path below.
+    }
+
+    if (remoteServer) {
+      const resolved = resolveRemoteTarget(remoteServer, modelName);
+      if (resolved.error || !resolved.target) {
+        return { ok: false, branch: '', error: resolved.error || 'Unknown remote server' };
+      }
+      const target = resolved.target;
+
+      const absDir = await resolveRemoteDir(target, remotePath);
+      if (!absDir) {
+        return {
+          ok: false,
+          branch: '',
+          error: 'Cannot enter ' + remotePath + ' on ' + remoteServer + '.',
+        };
+      }
+
+      const remoteBranch = await runRemoteGit(target, ['rev-parse', '--abbrev-ref', 'HEAD'], absDir);
+      const branch = remoteBranch.ok ? remoteBranch.stdout.trim() : '';
+
+      const remoteStatus = await runRemoteGit(target, ['status', '--porcelain=v1', '-uall'], absDir);
+      if (!remoteStatus.ok) {
+        return { ok: false, branch, error: remoteStatus.stderr.trim() || 'git status failed.' };
+      }
+
+      return {
+        ok: true,
+        branch,
+        repoRoot: 'ssh://' + remoteServer + absDir,
+        changes: parsePorcelain(remoteStatus.stdout),
+      };
+    }
+
+    const branchResult = await runGit(['rev-parse', '--abbrev-ref', 'HEAD'], repoDir);
+    const branch = branchResult.ok ? branchResult.stdout.trim() : '';
+
+    const status = await runGit(['status', '--porcelain=v1', '-uall'], repoDir);
+    if (!status.ok) {
+      return { ok: false, branch, error: status.stderr.trim() || 'git status failed.' };
+    }
+
+    return { ok: true, branch, repoRoot: repoDir, changes: parsePorcelain(status.stdout) };
+  });
+
+  /**
+   * Read the history of the current branch for the git view's History pane.
+   *
+   * The story is told in TWO halves, meeting at a real git FORK POINT:
+   * - the current branch's own commits, from `merge-base HEAD <parent>` down to
+   *   HEAD, i.e. everything done since the branch was created;
+   * - the parent branch's commits up to that same fork point, i.e. the history
+   *   the branch inherited before it existed.
+   *
+   * The parent is the branch's configured upstream when there is one, else the
+   * first of main/master/develop/trunk that exists - the conventional trunk it
+   * was most likely cut from. When none of that resolves (a repository with a
+   * single branch, say), the pane still shows the plain log of HEAD rather than
+   * nothing at all.
+   *
+   * A remote (ssh://) repository is read ON THE SERVER over the same cached SSH
+   * connection gitStatus uses; both runners are folded into one helper so the
+   * logic below is written once.
+   */
+  ipcMain.handle('axle:gitLog', async (_e, repoDir: string, modelName?: string) => {
+    if (!repoDir) {
+      return { ok: false, error: 'No repository directory was given.' };
+    }
+
+    let remoteServer = '';
+    let remotePath = '';
+    try {
+      const parsed = parsePath(repoDir);
+      if (parsed.kind === 'remote') {
+        remoteServer = parsed.serverName || '';
+        remotePath = parsed.path || '';
+      }
+    } catch {
+      // Unparseable input is treated as a local path below.
+    }
+
+    /** Run git either locally or on the server, with one result shape. */
+    let run = (args: string[]): Promise<{ ok: boolean; stdout: string; stderr: string }> =>
+      runGit(args, repoDir);
+
+    if (remoteServer) {
+      const resolved = resolveRemoteTarget(remoteServer, modelName);
+      if (resolved.error || !resolved.target) {
+        return { ok: false, error: resolved.error || 'Unknown remote server' };
+      }
+      const target = resolved.target;
+
+      const absDir = await resolveRemoteDir(target, remotePath);
+      if (!absDir) {
+        return { ok: false, error: 'Cannot enter ' + remotePath + ' on ' + remoteServer + '.' };
+      }
+
+      run = (args: string[]) => runRemoteGit(target, args, absDir);
+    }
+
+    const branchResult = await run(['rev-parse', '--abbrev-ref', 'HEAD']);
+    const branch = branchResult.ok ? branchResult.stdout.trim() : '';
+
+    // Field and record separators the commit subject can never contain, so a
+    // subject with pipes or dashes still parses correctly.
+    const LOG_FORMAT = '--pretty=format:%H%x1f%h%x1f%an%x1f%aI%x1f%s%x1e';
+
+    /** Turn a raw log into commit rows, tagging each with its `own` verdict. */
+    const parseLog = (stdout: string, own: boolean): {
+      hash: string;
+      shortHash: string;
+      author: string;
+      date: string;
+      subject: string;
+      own: boolean;
+      branch: string;
+    }[] => {
+      const rows: {
+        hash: string;
+        shortHash: string;
+        author: string;
+        date: string;
+        subject: string;
+        own: boolean;
+        branch: string;
+      }[] = [];
+      for (const record of stdout.split('\u001e')) {
+        const text = record.replace(/^\r?\n/, '');
+        if (!text) {
+          continue;
+        }
+        const parts = text.split('\u001f');
+        if (parts.length < 5) {
+          continue;
+        }
+        rows.push({
+          hash: parts[0],
+          shortHash: parts[1],
+          author: parts[2],
+          date: parts[3],
+          subject: parts[4],
+          own,
+          branch: own ? branch : '',
+        });
+      }
+      return rows;
+    };
+
+    // Candidate parents, best first: the configured upstream, then the trunk
+    // names a branch is conventionally cut from.
+    const candidates: string[] = [];
+    if (branch && branch !== 'HEAD') {
+      const upstream = await run(['config', '--get', 'branch.' + branch + '.merge']);
+      const configured = upstream.ok ? upstream.stdout.trim() : '';
+      if (configured) {
+        candidates.push(configured.replace(/^refs\/heads\//, ''));
+      }
+    }
+    // Each trunk name is tried as a local branch and then as a remote-tracking
+    // ref: a fresh clone often carries the parent only as 'origin/main', and
+    // without that fallback the pane would show a plain log on a branch that
+    // evidently HAS a parent.
+    for (const name of ['main', 'master', 'develop', 'trunk']) {
+      candidates.push(name);
+      candidates.push('origin/' + name);
+    }
+
+    let parent = '';
+    let forkPoint = '';
+    for (const candidate of candidates) {
+      if (!candidate || candidate === branch) {
+        continue;
+      }
+      // A candidate only counts when it RESOLVES. Requiring a non-empty sha
+      // as well as ok covers the remote runner, whose shell reports a missing
+      // ref as a failed command - and covers a caller that resolves emptily.
+      const exists = await run(['rev-parse', '--verify', '--quiet', candidate]);
+      if (!exists.ok || !exists.stdout.trim()) {
+        continue;
+      }
+      const base = await run(['merge-base', 'HEAD', candidate]);
+      const baseSha = base.ok ? base.stdout.trim() : '';
+      if (!baseSha) {
+        continue;
+      }
+      // A fork point equal to the parent's own tip is the NORMAL case - a
+      // branch cut from a trunk that has not moved since - so it is accepted,
+      // not skipped: the commit at the fork point is simply the newest of the
+      // inherited rows.
+      parent = candidate;
+      forkPoint = baseSha;
+      break;
+    }
+
+    if (!parent || !forkPoint) {
+      const plain = await run(['log', '-n', '80', LOG_FORMAT, 'HEAD']);
+      if (!plain.ok) {
+        return { ok: false, branch, error: plain.stderr.trim() || 'git log failed.' };
+      }
+      return { ok: true, branch, commits: parseLog(plain.stdout, true) };
+    }
+
+    const own = await run(['log', '-n', '200', LOG_FORMAT, forkPoint + '..HEAD']);
+    if (!own.ok) {
+      return { ok: false, branch, parent, error: own.stderr.trim() || 'git log failed.' };
+    }
+
+    const inherited = await run(['log', '-n', '50', LOG_FORMAT, forkPoint]);
+    const inheritedRows = inherited.ok
+      ? parseLog(inherited.stdout, false).map((row) => ({ ...row, branch: parent }))
+      : [];
+
+    return {
+      ok: true,
+      branch,
+      parent,
+      forkPoint,
+      commits: parseLog(own.stdout, true).concat(inheritedRows),
+    };
+  });
+
+  /**
+   * Read BOTH versions of one changed file, for the git view's whole-file diff.
+   *
+   * The two sides are the HEAD blob ('before') and the working-tree file
+   * ('after'). Either may legitimately be MISSING - an untracked or newly added
+   * file has no HEAD version, a deleted one has no working-tree version - so a
+   * failed read on ONE side yields an empty text instead of an error: an absent
+   * side is exactly what an addition and a deletion look like in a diff.
+   *
+   * Binary content is refused (a NUL byte decides, the same test the editor's
+   * byte sniff uses) and so is a side larger than MAX_DIFF_BYTES, because the
+   * renderer's diff is quadratic in the worst case and a huge file would freeze
+   * the tab. A remote (ssh://) repository reads both sides ON THE SERVER over
+   * the same cached SSH connection gitStatus uses.
+   *
+   * Resolves { ok, before, after } or { ok: false, error }.
+   */
+  ipcMain.handle('axle:gitFileDiff', async (_e, repoDir: string, filePath: string, modelName?: string) => {
+    if (!repoDir || !filePath) {
+      return { ok: false, error: 'A repository directory and a file path are required.' };
+    }
+
+    // git reports repo-relative paths. Normalize the separators so one helper
+    // serves Windows ('\\') and a POSIX server ('/'), and drop a leading './'
+    // that the remote scan can leave behind.
+    const rel = filePath.replace(/\\/g, '/').replace(/^\.\//, '');
+    // The path is joined to the repository root below, so an escaping path is
+    // refused here rather than resolved: '..' would step outside the repository.
+    if (!rel || rel === '..' || rel.startsWith('../') || rel.indexOf('/../') >= 0) {
+      return { ok: false, error: 'The file is outside the repository.' };
+    }
+
+    const MAX_DIFF_BYTES = 2 * 1024 * 1024;
+
+    /** Refuse a side the renderer must never try to diff. */
+    const verdictOf = (before: string, after: string): { ok: boolean; error?: string; binary?: boolean } => {
+      if (before.indexOf('\u0000') >= 0 || after.indexOf('\u0000') >= 0) {
+        return { ok: false, binary: true, error: 'This file is binary, so it has no text diff.' };
+      }
+      if (before.length > MAX_DIFF_BYTES || after.length > MAX_DIFF_BYTES) {
+        return { ok: false, error: 'This file is too large to diff (over 2 MB).' };
+      }
+      return { ok: true };
+    };
+
+    // Split ssh:// targets off FIRST: their two sides are read on the server,
+    // exactly like gitStatus does, so nothing local is inspected.
+    let remoteServer = '';
+    let remotePath = '';
+    try {
+      const parsed = parsePath(repoDir);
+      if (parsed.kind === 'remote') {
+        remoteServer = parsed.serverName || '';
+        remotePath = parsed.path || '';
+      }
+    } catch {
+      // Unparseable input is treated as a local path below.
+    }
+
+    if (remoteServer) {
+      const resolved = resolveRemoteTarget(remoteServer, modelName);
+      if (resolved.error || !resolved.target) {
+        return { ok: false, error: resolved.error || 'Unknown remote server' };
+      }
+      const target = resolved.target;
+
+      const absDir = await resolveRemoteDir(target, remotePath);
+      if (!absDir) {
+        return { ok: false, error: 'Cannot enter ' + remotePath + ' on ' + remoteServer + '.' };
+      }
+
+      // 'before' comes from git so a failed lookup (an untracked file) simply
+      // leaves it empty; 'after' is a plain cat of the working-tree file.
+      const remoteBefore = await runRemoteGit(target, ['show', 'HEAD:' + rel], absDir);
+      const beforeText = remoteBefore.ok ? remoteBefore.stdout : '';
+
+      let afterText = '';
+      try {
+        afterText = await sshExec(target, 'cd ' + quoteGitWord(absDir) + ' && cat ' + quoteGitWord(rel));
+      } catch {
+        afterText = '';
+      }
+
+      const verdict = verdictOf(beforeText, afterText);
+      if (!verdict.ok) {
+        return { ok: false, binary: verdict.binary, error: verdict.error };
+      }
+      return { ok: true, before: beforeText, after: afterText };
+    }
+
+    const beforeResult = await runGit(['show', 'HEAD:' + rel], repoDir);
+    const beforeText = beforeResult.ok ? beforeResult.stdout : '';
+
+    let afterText = '';
+    let afterBinary = false;
+    try {
+      const bytes = fs.readFileSync(path.join(repoDir, rel));
+      if (bytes.length > MAX_DIFF_BYTES) {
+        return { ok: false, error: 'This file is too large to diff (over 2 MB).' };
+      }
+      // Tested on the BYTES, before any decoding: a binary buffer's toString()
+      // has already lost the information a text diff would need.
+      if (bytes.indexOf(0) >= 0) {
+        afterBinary = true;
+      }
+      afterText = afterBinary ? '' : bytes.toString('utf8');
+    } catch {
+      // No working-tree file: this is a deletion, and an empty side says so.
+      afterText = '';
+    }
+
+    if (afterBinary) {
+      return { ok: false, binary: true, error: 'This file is binary, so it has no text diff.' };
+    }
+
+    const verdict = verdictOf(beforeText, afterText);
+    if (!verdict.ok) {
+      return { ok: false, binary: verdict.binary, error: verdict.error };
+    }
+
+    return { ok: true, before: beforeText, after: afterText };
+  });
+
+  /**
+   * Parse `git show --name-status` output into commit file rows.
+   *
+   * Each line is `<status>\t<path>` for a one-path change or
+   * `<status>\t<old>\t<new>` for a rename/copy (the status may carry a score,
+   * e.g. 'R100'). The path the reader cares about is always the LAST field, so
+   * a rename reports its NEW name - exactly how parsePorcelain treats a working
+   * tree rename. The status is trimmed of its score to the bare letter so the
+   * pane can reuse the same badge colours as the changed-file list.
+   */
+  const parseNameStatus = (stdout: string): { path: string; status: string }[] => {
+    const files: { path: string; status: string }[] = [];
+    for (const line of stdout.split('\n')) {
+      const trimmed = line.replace(/\r$/, '');
+      if (!trimmed) {
+        continue;
+      }
+      const parts = trimmed.split('\t');
+      if (parts.length < 2) {
+        continue;
+      }
+      const code = parts[0].trim();
+      const letter = code.charAt(0) || '?';
+      const filePath = parts[parts.length - 1];
+      if (!filePath) {
+        continue;
+      }
+      files.push({ path: filePath, status: letter });
+    }
+    return files;
+  };
+
+  /**
+   * List the files ONE commit changed, for the git view's History pane.
+   *
+   * `git show --name-status --pretty=format:` prints only the changed files of
+   * the commit (the empty pretty format suppresses the commit header and the
+   * diff body). A remote (ssh://) repository is read ON THE SERVER over the same
+   * cached SSH connection gitStatus uses, and its output runs through the very
+   * same name-status parser, so both worlds report identical rows.
+   *
+   * Resolves { ok, files } or { ok: false, error }.
+   */
+  ipcMain.handle('axle:gitCommitFiles', async (_e, repoDir: string, commit: string, modelName?: string) => {
+    if (!repoDir || !commit) {
+      return { ok: false, error: 'A repository directory and a commit are required.' };
+    }
+
+    let remoteServer = '';
+    let remotePath = '';
+    try {
+      const parsed = parsePath(repoDir);
+      if (parsed.kind === 'remote') {
+        remoteServer = parsed.serverName || '';
+        remotePath = parsed.path || '';
+      }
+    } catch {
+      // Unparseable input is treated as a local path below.
+    }
+
+    if (remoteServer) {
+      const resolved = resolveRemoteTarget(remoteServer, modelName);
+      if (resolved.error || !resolved.target) {
+        return { ok: false, error: resolved.error || 'Unknown remote server' };
+      }
+      const target = resolved.target;
+
+      const absDir = await resolveRemoteDir(target, remotePath);
+      if (!absDir) {
+        return { ok: false, error: 'Cannot enter ' + remotePath + ' on ' + remoteServer + '.' };
+      }
+
+      const shown = await runRemoteGit(
+        target,
+        ['show', '--name-status', '--pretty=format:', commit],
+        absDir
+      );
+      if (!shown.ok) {
+        return { ok: false, error: shown.stderr.trim() || 'git show failed.' };
+      }
+      return { ok: true, files: parseNameStatus(shown.stdout) };
+    }
+
+    const shown = await runGit(['show', '--name-status', '--pretty=format:', commit], repoDir);
+    if (!shown.ok) {
+      return { ok: false, error: shown.stderr.trim() || 'git show failed.' };
+    }
+    return { ok: true, files: parseNameStatus(shown.stdout) };
+  });
+
+  /**
+   * Read BOTH versions of one file at a single COMMIT, for the History pane's
+   * whole-file diff of a file listed under a commit.
+   *
+   * Unlike gitFileDiff (HEAD against the working tree) this compares the commit
+   * against its FIRST PARENT: `before` is `<commit>^:<path>` and `after` is
+   * `<commit>:<path>`. A root commit has no parent, and an added or deleted file
+   * has no counterpart on one side, so a failed read there simply yields an
+   * empty text - an absent side is exactly what an addition and a deletion look
+   * like in a diff, not an error. Binary content and oversized sides are refused
+   * for the same reasons as gitFileDiff.
+   *
+   * Resolves { ok, before, after } or { ok: false, error }.
+   */
+  ipcMain.handle(
+    'axle:gitCommitFileDiff',
+    async (_e, repoDir: string, commit: string, filePath: string, modelName?: string) => {
+      if (!repoDir || !commit || !filePath) {
+        return { ok: false, error: 'A repository directory, a commit and a file path are required.' };
+      }
+
+      const rel = filePath.replace(/\\/g, '/').replace(/^\.\//, '');
+      if (!rel || rel === '..' || rel.startsWith('../') || rel.indexOf('/../') >= 0) {
+        return { ok: false, error: 'The file is outside the repository.' };
+      }
+
+      const MAX_DIFF_BYTES = 2 * 1024 * 1024;
+
+      let remoteServer = '';
+      let remotePath = '';
+      try {
+        const parsed = parsePath(repoDir);
+        if (parsed.kind === 'remote') {
+          remoteServer = parsed.serverName || '';
+          remotePath = parsed.path || '';
+        }
+      } catch {
+        // Unparseable input is treated as a local path below.
+      }
+
+      if (remoteServer) {
+        const resolved = resolveRemoteTarget(remoteServer, modelName);
+        if (resolved.error || !resolved.target) {
+          return { ok: false, error: resolved.error || 'Unknown remote server' };
+        }
+        const target = resolved.target;
+
+        const absDir = await resolveRemoteDir(target, remotePath);
+        if (!absDir) {
+          return { ok: false, error: 'Cannot enter ' + remotePath + ' on ' + remoteServer + '.' };
+        }
+
+        const remoteBefore = await runRemoteGit(target, ['show', commit + '^:' + rel], absDir);
+        const beforeText = remoteBefore.ok ? remoteBefore.stdout : '';
+        const remoteAfter = await runRemoteGit(target, ['show', commit + ':' + rel], absDir);
+        const afterText = remoteAfter.ok ? remoteAfter.stdout : '';
+
+        if (beforeText.indexOf('\u0000') >= 0 || afterText.indexOf('\u0000') >= 0) {
+          return { ok: false, binary: true, error: 'This file is binary, so it has no text diff.' };
+        }
+        if (beforeText.length > MAX_DIFF_BYTES || afterText.length > MAX_DIFF_BYTES) {
+          return { ok: false, error: 'This file is too large to diff (over 2 MB).' };
+        }
+        return { ok: true, before: beforeText, after: afterText };
+      }
+
+      const beforeResult = await runGit(['show', commit + '^:' + rel], repoDir);
+      const beforeText = beforeResult.ok ? beforeResult.stdout : '';
+      const afterResult = await runGit(['show', commit + ':' + rel], repoDir);
+      const afterText = afterResult.ok ? afterResult.stdout : '';
+
+      if (beforeText.indexOf('\u0000') >= 0 || afterText.indexOf('\u0000') >= 0) {
+        return { ok: false, binary: true, error: 'This file is binary, so it has no text diff.' };
+      }
+      if (beforeText.length > MAX_DIFF_BYTES || afterText.length > MAX_DIFF_BYTES) {
+        return { ok: false, error: 'This file is too large to diff (over 2 MB).' };
+      }
+      return { ok: true, before: beforeText, after: afterText };
+    }
+  );
+
   // Read the persisted working directory for a model.
   ipcMain.handle('axle:getWorkingDir', (_e, modelName: string) => {
     try {

@@ -408,29 +408,24 @@ export class AxleAgent {
       const reason = err instanceof Error ? err.message : String(err);
       logger.log(`[${this.name}]: Task loop failed: ${reason}`);
       this.conduit.sendMessage(msgId, `Task failed: ${reason}`, 'md', undefined, this.session);
-    } finally {
-      // Runs on EVERY exit path: normal completion, user-requested stop, and a
-      // thrown error. Snapshot the stop flag before clearing it so the epilogue
-      // below can still tell a user stop apart from a natural finish, then tell
-      // the UI the loop is no longer running (this disables the Stop button).
-      stoppedByUser = this._stopRequested;
-      this._stopRequested = false;
-      const idleSignal: Protocol = { id: '', message: 'idle', content: '', format: '', signal: 'state', misc: {}};
-      this.conduit.send(idleSignal)
     }
+    stoppedByUser = this._stopRequested;
+    this._stopRequested = false;
+    // How many turns the user just went through: the LAST conversation of the
+    // active session is the one this loop appended to, because appendRequest
+    // and appendResponse always target the latest conversation. A session
+    // without a conversation yet reports 0 instead of throwing.
+    const conversations = this.session ? this.session.conversations : [];
+    const latest = conversations[conversations.length - 1];
+    const turns = latest ? latest.turns.length : 0;
 
     // Only announce completion when the loop actually finished on its own.
     if (!stoppedByUser) {
-      // How many turns the user just went through: the LAST conversation of the
-      // active session is the one this loop appended to, because appendRequest
-      // and appendResponse always target the latest conversation. A session
-      // without a conversation yet reports 0 instead of throwing.
-      const conversations = this.session ? this.session.conversations : [];
-      const latest = conversations[conversations.length - 1];
-      const turns = latest ? latest.turns.length : 0;
       logger.log(`[${this.name}]: The requested task is completed.`);
       this.conduit.sendMessage(msgId, `Conversation is completed in ${turns} turns.`);
     }
+    const idleSignal: Protocol = { id: '', message: 'idle', content: '', format: '', signal: 'state', misc: {'turns': `${turns}`}};
+    this.conduit.send(idleSignal);
     userInput = '';
     msgId = '';
     followup = true;

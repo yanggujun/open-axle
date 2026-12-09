@@ -1,4 +1,5 @@
 import './attachment.css';
+import { ATTACHMENT_CLIP_SVG, PREV_RESP_ARROW_SVG } from './icons';
 
 /**
  * Pasted-image attachments for chat boxes.
@@ -361,11 +362,7 @@ export function createAttachmentState(): { state: AttachmentState; button: HTMLB
   // The button is an ICON button (paperclip) so it lines up with the other
   // chat-input tool icons; the count of pending images is shown as a small
   // badge in its top-right corner instead of in the label text.
-  btn.innerHTML =
-    '<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false" ' +
-    'fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">' +
-    '<path d="M20.4 11.6 L12.3 19.7 A5 5 0 0 1 5.2 12.6 L13.9 3.9 A3.4 3.4 0 0 1 18.7 8.7 L10.4 17 A1.8 1.8 0 0 1 7.8 14.4 L15.6 6.6"/>' +
-    '</svg>';
+  btn.innerHTML = ATTACHMENT_CLIP_SVG;
 
   const badge = document.createElement('span');
   badge.className = 'attachment-badge hidden';
@@ -828,12 +825,7 @@ export function createPrevRespIdState(options?: { enabled?: boolean }): {
   btn.title = 'Set a previous response id';
 
   // Reply-arrow glyph: reads as 'continue from an earlier response'.
-  btn.innerHTML =
-    '<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false" ' +
-    'fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">' +
-    '<polyline points="9 14 4 9 9 4"/>' +
-    '<path d="M4 9h9.5a5.5 5.5 0 0 1 0 11H12"/>' +
-    '</svg>';
+  btn.innerHTML = PREV_RESP_ARROW_SVG;
 
   const dot = document.createElement('span');
   dot.className = 'prev-resp-dot hidden';

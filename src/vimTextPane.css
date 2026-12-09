@@ -441,9 +441,14 @@
 /* ==========================================================================
    DIALOG CHROME EXTRAS
    ========================================================================== */
-.vim-pane-spacer {
-  flex: 1 1 auto;
-}
+/* `.vim-pane-spacer` used to live here: a `flex: 1 1 auto` filler the pane
+   inserted between its last header control and the close button, back when the
+   max toggle had to be pushed left of it. `.file-editor-title` ALREADY grows
+   (flex: 1 1 auto), so the second grower only split the free space with it and
+   parked the max button in the middle of the row - which is why the vim dialog
+   did not put the button where the Monaco dialog puts it. Both surfaces now
+   build the identical row (title -> dirty dot -> max -> close) and nothing
+   emits this class, so the rule is gone rather than silenced. */
 
 /* `.vim-pane-footer` used to live here: the bottom strip that held the pane's
    Save button. Both went together (see the note in src/vimTextPane.ts) - an

@@ -49,7 +49,7 @@ import { openVimTextPane, buildVimLogoSvg } from './vimTextPane';
 // glance by the SAME mark the file carries in the tree it was opened from,
 // instead of only by its name. getFileIcon() returns a plain SVG document
 // string resolved per file name and then per extension, with its own fallback.
-import { getFileIcon } from './fileIcons';
+import { getFileIcon } from './icons';
 
 // ---------------------------------------------------------------------------
 // Renderer bridge used by the file path box
@@ -821,14 +821,14 @@ function createTabShell(entry: ViewSpaceEntry, readOnly: boolean): ViewTab {
   tabEl.title = entry.filePath;
 
   // The file-type mark, from the SAME artwork the right-dock Files tab paints
-  // on its rows (src/fileIcons.ts), so a tab is recognisable by the icon it had
+  // on its rows (src/icons.ts), so a tab is recognisable by the icon it had
   // in the tree it was opened from. It is a fixed 16px flex item, so it neither
   // competes with the label for width nor affects the label's ellipsis; the
   // unsaved-changes dot is a ::before on the LABEL, so it still lands between
   // this icon and the file name.
   //
   // innerHTML is safe and is how src/filesTab.ts injects the same strings:
-  // getFileIcon() returns trusted static SVG built inside fileIcons.ts and never
+  // getFileIcon() returns trusted static SVG built inside icons.ts and never
   // interpolates the file name into the markup.
   const iconEl = document.createElement('span');
   iconEl.className = 'view-space-tab-icon';

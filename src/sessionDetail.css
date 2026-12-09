@@ -154,6 +154,49 @@
 }
 
 /* ------------------------------------------------------------------ */
+/* Header steppers: search matches + previous / next session            */
+/* ------------------------------------------------------------------ */
+/* Two groups of arrow buttons sit in the header, and they swapped     */
+/* places: the MATCH steppers live here, in a group LEFT of the search */
+/* box, while the SESSION steppers (.session-detail-nav-btn) moved     */
+/* INSIDE that box, after the input and its counter.                   */
+.session-detail-nav {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+}
+
+/* Same footprint as the search steppers, so the header reads as one set. */
+.session-detail-nav-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid #444;
+  border-radius: 5px;
+  background: none;
+  color: #9e9e9e;
+  line-height: 1;
+  cursor: pointer;
+  transition: color 0.12s ease, background-color 0.12s ease, border-color 0.12s ease;
+}
+
+.session-detail-nav-btn:hover:not(:disabled) {
+  color: #ffffff;
+  background-color: #37373a;
+  border-color: #4fc3f7;
+}
+
+/* At either end of the list the button has nowhere to step to. */
+.session-detail-nav-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+/* ------------------------------------------------------------------ */
 /* Close button                                                        */
 /* ------------------------------------------------------------------ */
 .session-detail-close {

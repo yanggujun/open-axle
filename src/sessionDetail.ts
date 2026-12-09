@@ -22,6 +22,12 @@
  * chrome), reports 'n/total' and steps through the matches with Enter, the
  * arrow buttons or Shift+Enter, scrolling the active one into view.
  *
+ * Navigating: the header's up/down buttons step to the PREVIOUS (newer) and
+ * NEXT (older) session of the ordered list the dialog was opened with - the
+ * rows the Sessions list is showing. Stepping re-opens the dialog on the
+ * neighbour, so only one modal is ever on screen. Without such a list (or when
+ * the open session is not in it) both buttons are disabled.
+ *
  * Collapsing: each conversation bar carries a chevron that folds its turns
  * away, and the header carries a session-wide button that folds every
  * conversation at once - and unfolds them all once everything is folded.
@@ -36,6 +42,7 @@ import { actionTipRows, attachHoverTip, hideHoverTip } from './hoverTip';
 import { attachTurnDetailButton } from './turnDetail';
 
 /** Bridge methods used by this dialog (subset of window.axle). */
+import { CHEVRON_UP_SVG, CHEVRON_DOWN_SVG, CHEVRON_RIGHT_SVG, CHEVRON_ALL_UP_SVG, CHEVRON_ALL_DOWN_SVG } from './icons';
 export interface SessionDetailBridge {
   /**
    * Read one stored session by id (pure read, no flush). `fromFile` names the
@@ -46,6 +53,22 @@ export interface SessionDetailBridge {
     sessionId: string,
     fromFile?: string
   ): Promise<{ ok: boolean; session?: StoredSession; error?: string }>;
+}
+
+/**
+ * One session the header's up/down buttons can step to.
+ *
+ * The list is the ORDERED set of sessions the dialog was opened from (the
+ * rows the 'Sessions' list is showing, newest first), so stepping down walks
+ * towards older sessions and stepping up walks back towards newer ones.
+ */
+export interface SessionDetailEntry {
+  /** Id of the session to read. */
+  sessionId: string;
+  /** Store the session was listed from, so an archive stays readable. */
+  fromFile?: string;
+  /** Row description, shown under the title while the read is in flight. */
+  description?: string;
 }
 
 /** What the dialog needs to open. */
@@ -60,6 +83,12 @@ export interface SessionDetailOptions {
   fromFile?: string;
   /** Row description, shown under the title while the read is in flight. */
   description?: string;
+  /**
+   * Ordered sessions the header's up/down buttons step through. When it is
+   * omitted (or the id is not in it) the buttons are disabled, so the dialog
+   * still opens as before for a caller that has no list to walk.
+   */
+  sessions?: SessionDetailEntry[];
 }
 
 /**
@@ -110,30 +139,6 @@ function messageText(protocol: StoredProtocol): string {
   return '';
 }
 
-/** Chevron shown on a fold control whose section is EXPANDED (click folds it). */
-const CHEVRON_DOWN_SVG =
-  '<svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true" focusable="false">' +
-  '<path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.6" ' +
-  'stroke-linecap="round" stroke-linejoin="round"/></svg>';
-
-/** Chevron shown on a fold control whose section is COLLAPSED (click unfolds it). */
-const CHEVRON_RIGHT_SVG =
-  '<svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true" focusable="false">' +
-  '<path d="M6 4l4 4-4 4" fill="none" stroke="currentColor" stroke-width="1.6" ' +
-  'stroke-linecap="round" stroke-linejoin="round"/></svg>';
-
-/** Double chevron pointing up: the session-wide 'collapse all' state. */
-const CHEVRON_ALL_UP_SVG =
-  '<svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true" focusable="false">' +
-  '<path d="M4 7l4-4 4 4M4 12l4-4 4 4" fill="none" stroke="currentColor" ' +
-  'stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
-
-/** Double chevron pointing down: the session-wide 'expand all' state. */
-const CHEVRON_ALL_DOWN_SVG =
-  '<svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true" focusable="false">' +
-  '<path d="M4 4l4 4 4-4M4 9l4 4 4-4" fill="none" stroke="currentColor" ' +
-  'stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
-
 /** One rendered conversation together with the elements that fold it. */
 interface ConversationSection {
   /** The conversation's <section>, so the folded class can be toggled. */
@@ -144,7 +149,7 @@ interface ConversationSection {
   toggle: HTMLButtonElement;
   /** Conversation id, used in the button's accessible label. */
   cvsId: string;
-  /** True while the conversation's turns are folded away. */
+  /** Whether the conversation is currently folded. */
   collapsed: boolean;
 }
 
@@ -203,7 +208,7 @@ export function openSessionDetail(options: SessionDetailOptions): void {
   // One dialog at a time: the previous one owns a document-level key handler.
   closeSessionDetail();
 
-  const { bridge, modelName, sessionId, fromFile, description } = options;
+  const { bridge, modelName, sessionId, fromFile, description, sessions } = options;
 
   // Remember where the focus was, so closing puts it back instead of dropping
   // the user at the top of the document.
@@ -243,7 +248,60 @@ export function openSessionDetail(options: SessionDetailOptions): void {
   titleWrap.appendChild(subtitle);
   header.appendChild(titleWrap);
 
+  // ------------------------------------------------- session navigation
+  // The up/down buttons step through the ORDERED list the dialog was opened
+  // from - the rows the Sessions list is showing, newest first - so 'up' walks
+  // towards newer sessions and 'down' towards older ones. The list is optional:
+  // without it, or when the open session is not in it, both buttons stay
+  // disabled and the dialog behaves exactly as before.
+  const sessionList = sessions ?? [];
+  const currentIndex = sessionList.findIndex((entry) => entry.sessionId === sessionId);
+
+  // Re-open the dialog on a neighbouring session. Opening replaces the current
+  // dialog (openSessionDetail closes it first), so only one modal is on screen;
+  // the same ordered list travels along, which keeps stepping working.
+  const stepTo = (index: number): void => {
+    const entry = sessionList[index];
+    if (!entry) {
+      return;
+    }
+    openSessionDetail({
+      ...options,
+      sessionId: entry.sessionId,
+      fromFile: entry.fromFile,
+      description: entry.description,
+      sessions: sessionList,
+    });
+  };
+
+  const prevSessionBtn = document.createElement('button');
+  prevSessionBtn.type = 'button';
+  prevSessionBtn.className = 'session-detail-nav-btn';
+  prevSessionBtn.title = 'Previous session (newer)';
+  prevSessionBtn.setAttribute('aria-label', 'Previous session');
+  setButtonIcon(prevSessionBtn, CHEVRON_UP_SVG);
+  prevSessionBtn.disabled = currentIndex <= 0;
+  prevSessionBtn.addEventListener('click', () => stepTo(currentIndex - 1));
+
+  const nextSessionBtn = document.createElement('button');
+  nextSessionBtn.type = 'button';
+  nextSessionBtn.className = 'session-detail-nav-btn';
+  nextSessionBtn.title = 'Next session (older)';
+  nextSessionBtn.setAttribute('aria-label', 'Next session');
+  setButtonIcon(nextSessionBtn, CHEVRON_DOWN_SVG);
+  nextSessionBtn.disabled = currentIndex < 0 || currentIndex >= sessionList.length - 1;
+  nextSessionBtn.addEventListener('click', () => stepTo(currentIndex + 1));
+
+  // The buttons are appended by the search block below, which places them
+  // INSIDE the search box now.
+
   // ---------------------------------------------------------------- search
+  // The SEARCH steppers now sit in their own group LEFT of the search box
+  // (where the session steppers used to be), so the header reads: search
+  // arrows, the box with its counter, then the session arrows.
+  const searchNavWrap = document.createElement('div');
+  searchNavWrap.className = 'session-detail-nav';
+
   const searchWrap = document.createElement('div');
   searchWrap.className = 'session-detail-search';
 
@@ -271,10 +329,17 @@ export function openSessionDetail(options: SessionDetailOptions): void {
   nextBtn.setAttribute('aria-label', 'Next match');
   nextBtn.textContent = '\u25BC';
 
+  // Search arrows LEFT of the box, in their own group.
+  searchNavWrap.appendChild(prevBtn);
+  searchNavWrap.appendChild(nextBtn);
+  header.appendChild(searchNavWrap);
+
+  // The box and its counter, followed by the SESSION arrows that used to sit
+  // left of the box.
   searchWrap.appendChild(searchInput);
   searchWrap.appendChild(searchCount);
-  searchWrap.appendChild(prevBtn);
-  searchWrap.appendChild(nextBtn);
+  searchWrap.appendChild(prevSessionBtn);
+  searchWrap.appendChild(nextSessionBtn);
   header.appendChild(searchWrap);
 
   // ------------------------------------------------------------ collapse all

@@ -2232,18 +2232,46 @@ pre {
   display: none !important;
 }
 
-/* One-line placeholder that replaces a collapsed reply block and expands it
-   again on a click, so nothing stays hidden behind the toggle. */
+/* Placeholder that replaces a collapsed message GROUP and expands it again on
+   a click, so nothing stays hidden behind the toggle.
+
+   It sits on the RIGHT (align-self: flex-end), in the slot the user's own green
+   bubble used to occupy, because the group that folds now includes that bubble.
+   The two lines under it carry different sizes: the user's opening line is the
+   larger, brighter one (it is what identifies the turn) and the closing message
+   is the smaller, dimmer one underneath. */
 .msg-collapsed-note {
-  align-self: flex-start;
+  align-self: flex-end;
+  text-align: right;
+  max-width: 72%;
   padding: 6px 10px;
-  font-size: 12px;
-  color: #9aa7b8;
   background: rgba(255, 255, 255, 0.05);
   border: 1px dashed #4a5568;
   border-radius: 6px;
   cursor: pointer;
   user-select: none;
+}
+
+/* The user's first line: the larger of the two. */
+.msg-collapsed-user {
+  font-size: 14px;
+  line-height: 1.35;
+  color: #e6edf3;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* How the turn ended: smaller and dimmer, and never taller than one line. */
+.msg-collapsed-last {
+  margin-top: 2px;
+  font-size: 11px;
+  line-height: 1.35;
+  color: #9aa7b8;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .msg-collapsed-note:hover {
