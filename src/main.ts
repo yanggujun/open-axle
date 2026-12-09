@@ -1,4 +1,4 @@
-import { app, BrowserWindow, ipcMain, dialog, clipboard, ClipboardItem } from 'electron';
+import { app, BrowserWindow, Menu, ipcMain, dialog, clipboard, ClipboardItem } from 'electron';
 import * as fs from 'fs';
 import * as path from 'path';
 import { AxleAgent } from './core/agent';
@@ -108,10 +108,37 @@ function stopAllDirWatchers(): void {
 const agents = new Map<string, AxleAgent>();
 
 function createWindow(): void {
+  // ---- Custom window chrome ----
+  // The OS title bar and the application menu are both removed, so the window
+  // is a plain content frame drawn entirely by the app. A window without a
+  // title bar can only be MOVED through a declared drag region, which is why
+  // the tab-bar rules at the end of src/styles.css mark the header strips as
+  // draggable and opt every interactive child back out.
+  //
+  // 'hidden' drops the native title bar on every platform while KEEPING the
+  // window controls: on Windows and Linux they are painted by the Window
+  // Controls Overlay (titleBarOverlay, tinted to match the tab bar), and on
+  // macOS 'hiddenInset' keeps its traffic lights inset over our own header.
+  // Nothing has to be reimplemented, and double-click-to-maximize still works.
+  //
+  // autoHideMenuBar is the belt to the menu removal's braces (see the
+  // setApplicationMenu call in whenReady): if a menu is ever set again, the
+  // bar stays hidden unless the user holds Alt.
+  const chrome: Electron.BrowserWindowConstructorOptions = {
+    titleBarStyle: process.platform === 'darwin' ? 'hiddenInset' : 'hidden',
+  };
+  if (process.platform !== 'darwin') {
+    // Height matches the model tab bar so the overlay buttons sit level with
+    // the tabs; the colour matches the bar's #252526 background.
+    chrome.titleBarOverlay = { color: '#252526', symbolColor: '#cccccc', height: 38 };
+  }
+
   win = new BrowserWindow({
     width: 1000,
     height: 720,
     title: 'Open Axle',
+    ...chrome,
+    autoHideMenuBar: true,
     // Runtime window icon (taskbar + title bar on Windows, window icon on
     // Linux). On macOS the Dock icon is set separately in whenReady().
     icon: getAppIconPath(),
@@ -120,6 +147,22 @@ function createWindow(): void {
       nodeIntegration: false,
       preload: MAIN_WINDOW_PRELOAD_WEBPACK_ENTRY,
     },
+  });
+
+  // The chrome differs per platform - traffic lights on macOS, an overlay on
+  // Windows/Linux - so the renderer is told which one to lay out for. The class
+  // lands on <html>, and the platform-specific insets in src/styles.css key off
+  // it; without it a header would reserve space for controls that are not there
+  // (or fail to reserve space for controls that are).
+  win.webContents.on('did-finish-load', () => {
+    const platformClass = 'platform-' + process.platform;
+    win?.webContents
+      .executeJavaScript(
+        'document.documentElement.classList.add(' + JSON.stringify(platformClass) + ')'
+      )
+      .catch(() => {
+        /* a reloaded page simply gets the class again on the next load */
+      });
   });
 
   win.loadURL(MAIN_WINDOW_WEBPACK_ENTRY);
@@ -3727,6 +3770,30 @@ app.whenReady().then(() => {
     } catch (error) {
       console.warn('[axle] Failed to set the Dock icon:', error);
     }
+  }
+
+  // ---- Remove the application menu bar ----
+  // The default Electron menu (File / Edit / View / Window / Help) is what put
+  // the strip at the top of the window. It is dropped here so no menu bar is
+  // ever drawn -- except where dropping it would take real functionality with
+  // it:
+  //
+  //   - macOS keeps a MINIMAL menu. Its menu bar lives at the top of the
+  //     SCREEN and cannot be hidden, and the app/edit/view roles are what carry
+  //     Cmd+Q, Cmd+H, Cmd+C/Cmd+V and the window commands; removing them would
+  //     leave the app with no Quit shortcut at all.
+  //   - Windows/Linux in DEVELOPMENT keep only the View role, so Reload and
+  //     Toggle DevTools stay reachable while autoHideMenuBar (set in
+  //     createWindow) keeps the strip itself invisible -- Alt reveals it.
+  //   - Windows/Linux when PACKAGED have no menu at all.
+  if (process.platform === 'darwin') {
+    Menu.setApplicationMenu(
+      Menu.buildFromTemplate([{ role: 'appMenu' }, { role: 'editMenu' }, { role: 'viewMenu' }])
+    );
+  } else if (app.isPackaged) {
+    Menu.setApplicationMenu(null);
+  } else {
+    Menu.setApplicationMenu(Menu.buildFromTemplate([{ role: 'viewMenu' }]));
   }
 
   createWindow();

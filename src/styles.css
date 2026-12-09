@@ -412,18 +412,29 @@ h1 {
    reads as an app tile the height of a tab.
 
    If the tabs ever grow taller (a larger font or more padding), bump this one
-   width to match. It never takes a click or a drag, so the collapse control
-   and the tabs stay the only interactive things in the header. */
+   width to match.
+
+   The icon ACCEPTS THE POINTER, for exactly one reason: a native `title`
+   tooltip cannot fire on an element that ignores the pointer, and the icon
+   carries title="Open Axle" (set in renderTabs) so hovering it names the app
+   the way the tabs and the add button name themselves. Clicking it still does
+   nothing -- it has no click handler -- and it stays in the no-drag group, so
+   it can never be dragged as an element.
+
+   The one visible consequence is that a press-and-drag that starts exactly on
+   this square no longer moves the window; dragging anywhere else on the model
+   tab bar (or on the dock header) still does. */
 .tab-bar .tabbar-app-icon {
   flex: 0 0 auto;
   align-self: stretch;
-  width: 36px;
+  width: 30px;
   height: auto;
   object-fit: contain;
   display: block;
   margin-right: 6px;
   user-select: none;
-  pointer-events: none;
+  cursor: default;
+  pointer-events: auto;
   -webkit-user-drag: none;
 }
 
@@ -602,6 +613,13 @@ h1 {
   flex: 0 0 auto;
   min-width: 0;
   overflow: hidden;
+  /* Containing block for the dock's collapse button, so it can be positioned
+     with the SAME top/right values as the collapsed-state extend button
+     (.right-expand, which is position: fixed against the viewport). Without
+     this the two buttons are positioned by different mechanisms -- one against
+     the viewport, one by the flex layout -- and they drift apart even when
+     their declared widths and heights match. */
+  position: relative;
 }
 
 /* The tab strip inside the header: a horizontal row of tabs that flexes to
@@ -1250,7 +1268,7 @@ pre {
   /* A small floating button at the far-right TOP corner of the window (the
      same spot the in-tab-bar collapse button occupies), NOT a vertical bar. */
   position: fixed;
-  top: 6px;
+  top: 4px;
   right: 6px;
   width: 28px;
   height: 28px;
@@ -1265,6 +1283,57 @@ pre {
   cursor: pointer;
   z-index: 50;
   transition: background-color 0.12s ease, color 0.12s ease;
+  /* This button is position: fixed, so it floats over whatever lies beneath --
+     and since the custom window chrome landed, that is the model tab bar, whose
+     `-webkit-app-region: drag` region SWALLOWS mousedown. Without this opt-out
+     the button drew correctly but could not be clicked at all. */
+  -webkit-app-region: no-drag;
+}
+
+/* Window Controls Overlay clearance (Windows / Linux only).
+
+   createWindow() in src/main.ts builds the window with titleBarStyle: 'hidden',
+   so the OS title bar is gone -- but the OS still paints its minimize /
+   maximize / close buttons as an OVERLAY in the top-right corner of the window
+   (roughly 138x38px, tinted #252526 by titleBarOverlay).
+
+   The collapsed dock's extend button is `position: fixed; right: 6px; top: 6px`
+   -- exactly the top-right corner -- so it landed UNDER the native close
+   button: the two overlapped and neither was comfortably clickable. Because the
+   button is positioned with `right:`, the fix is a `right:` offset: shifting it
+   by the overlay's width puts it just LEFT of the native controls while keeping
+   it on the same top line. 148px = 140px overlay + 8px breathing room.
+
+   The offset is PER PLATFORM because the overlay is not the same width
+   everywhere. Windows draws the full trio (minimize / maximize / close, about
+   138px), so the button clears all three at 148px. Linux draws a SINGLE close
+   button (about 36-48px), so 148px parked the button far away from it AND over
+   the model tab bar -- which is a drag region, and a drag region swallows
+   mousedown, so the button stopped responding to clicks entirely. Linux
+   In particular Linux' overlay is a single close button of roughly 24-30px,
+   ending about 36px from the window edge -- so the extend button's right edge
+   sits at 42px, immediately beside it with a small gap. `right:` measures to
+   the button's RIGHT edge, which is why the value is not the button's width:
+   raise this one number (48px) if it ever overlaps the close button by a
+   pixel, lower it (36px) if a gap still shows.
+
+   macOS needs no offset at all: its traffic lights sit at the TOP LEFT and are
+   cleared by the .platform-darwin .tab-bar inset.
+
+   These rules must out-specify `#right-workspace.collapsed .right-expand`,
+   hence the id in both selectors. `-webkit-app-region: no-drag` is repeated
+   here (and set on the base rule) so that no drag region lying underneath the
+   floating button can ever eat its clicks again. */
+.platform-win32 #right-workspace.collapsed .right-expand,
+.platform-win32 .right-workspace.collapsed .right-expand {
+  right: 148px;
+  -webkit-app-region: no-drag;
+}
+
+.platform-linux #right-workspace.collapsed .right-expand,
+.platform-linux .right-workspace.collapsed .right-expand {
+  right: 42px;
+  -webkit-app-region: no-drag;
 }
 
 #right-workspace.collapsed .right-expand:hover,
@@ -1279,10 +1348,37 @@ pre {
    close action. */
 .right-dock-collapse {
   flex: 0 0 auto;
-  align-self: center;
-  margin: 0 2px;
-  width: 24px;
-  height: 24px;
+  /* Matched to the collapsed-state extend button (.right-expand) so the control
+     does not jump or change shape when the dock toggles.
+
+     `.right-expand` is a 28x28 fixed box, pinned at top: 6px and 28px tall.
+     This button is positioned below with the very same values against the same
+     origin -- the header spends 6px on padding-top and an absolute `top: 6px`
+     measures from the header's padding box -- so the two boxes now span the
+     identical 6-34px band. (An earlier 24px, align-self: center box sat ~10px
+     lower, which is exactly why the two looked misaligned.)
+
+     `padding: 0` is not cosmetic: with NO padding declared the browser applied
+     the default button padding (~1px 6px), which enlarged the box past its
+     declared size and pushed the chevron glyph off-centre.
+
+     It is ABSOLUTELY POSITIONED with the very same values as .right-expand:
+     top: 6px, right: 6px, width: 28px, height: 28px, padding: 0 (plus the same
+     per-platform right overrides). That is the only way the two controls can
+     truly share one spot -- a fixed box measured against the viewport and a
+     flex child measured by the row are positioned by different rules, so they
+     drifted apart however carefully their sizes were matched.
+
+     `.right-dock-header` is `position: relative`, which makes it the containing
+     block for this button, and its padding-right still reserves the overlay's
+     width so the dock tabs cannot slide underneath it. */
+  position: absolute;
+  top: 4px;
+  right: 6px;
+  margin: 0;
+  width: 28px;
+  height: 28px;
+  padding: 0;
   line-height: 1;
   border: none;
   border-radius: 4px;
@@ -2638,4 +2734,108 @@ pre {
   font-weight: 500;
   letter-spacing: 0.02em;
   color: #4fc3f7;
+}
+
+/* ============================================================
+   Custom window chrome
+   ------------------------------------------------------------
+   createWindow() in src/main.ts builds the window with
+   titleBarStyle: 'hidden' (and autoHideMenuBar), so the OS title bar and the
+   application menu bar are gone and the app's own header strips are the top of
+   the window. A window without a title bar can only be MOVED through a
+   declared drag region, so the two header strips below are marked draggable.
+
+   Every interactive thing inside them is then opted back out with no-drag:
+   without that, a mousedown on a tab or a button would start a window drag
+   instead of firing the click, and the whole strip would go dead.
+   ============================================================ */
+
+/* The header strips move the window. Text inside them is not selectable while
+   dragging, so a stray drag cannot leave a blue selection behind. */
+.tab-bar,
+.right-dock-header {
+  -webkit-app-region: drag;
+  user-select: none;
+}
+
+/* Everything clickable inside those strips keeps its normal behaviour: tabs,
+   the add-tab button, the dock tabs, the collapse button, the app icon. */
+.tab-bar .tab-button,
+.tab-bar button,
+.tab-bar .tabbar-app-icon,
+.right-dock-header .right-tab,
+.right-dock-header .right-tabs,
+.right-dock-header .right-dock-collapse,
+.right-dock-header button {
+  -webkit-app-region: no-drag;
+}
+
+/* Room for the native window controls, which are still drawn by the OS.
+
+   Windows / Linux use the Window Controls Overlay: the minimize / maximize /
+   close buttons are painted at the TOP RIGHT of the window, i.e. over the dock
+   header, so the header reserves space for them and its own collapse button
+   slides in to the left instead of hiding beneath them.
+
+   macOS with titleBarStyle: 'hiddenInset' keeps its traffic lights at the TOP
+   LEFT, over the model tab bar, so that strip reserves the space on its left.
+   The two insets are mutually exclusive because a window is only ever one
+   platform. */
+/* Overlay clearance for the dock header.
+
+   Two DIFFERENT things are handled here, and they no longer depend on each
+   other:
+
+   1. The dock's collapse button (.right-dock-collapse) is ABSOLUTELY
+      POSITIONED against `.right-dock-header` (which declares position:
+      relative) with the very same values as the collapsed-state extend button
+      (.right-expand): top: 6px, right: 6px, width: 28px, height: 28px,
+      padding: 0 -- plus the matching per-platform `right` overrides just
+      below (148px on Windows, 42px on Linux). That is what makes the two
+      controls occupy one identical box, so toggling the dock does not move
+      it.
+
+   2. The `padding-right` below positions NO button. It only reserves the
+      overlay's width inside the header so the dock TABS stop before the
+      native window controls instead of running underneath them.
+
+   Values: Windows keeps 146px of padding for its min/max/close trio; Linux
+   needs just 40px for its single close button.
+
+   Vertically the two boxes coincide exactly: .right-expand is pinned at
+   top: 6px and 28px tall, and .right-dock-collapse is ABSOLUTELY POSITIONED
+   against this header at the same top: 6px with the same 28px height, so both
+   span the identical 6-34px band below the window top.
+
+   macOS keeps no padding at all -- its traffic lights sit at the TOP LEFT and
+   are cleared by the .platform-darwin .tab-bar inset instead. */
+.platform-win32 .right-dock-header {
+  padding-right: 146px;
+}
+
+.platform-linux .right-dock-header {
+  padding-right: 40px;
+}
+
+/* The collapse button's right offsets, IDENTICAL to the extend button's above.
+
+   No inset correction is needed: `.right-dock-header` is the containing block
+   (position: relative) and its right edge sits flush with the window's right
+   edge -- the dock declares only a `border-left`, and neither #right-workspace
+   nor .right-dock-inner carries horizontal padding -- so an absolute `right`
+   here measures from the same line a fixed `right` would on .right-expand.
+
+   The two buttons are never on screen at once (.right-dock-inner is
+   display: none !important while collapsed), so matching values are exactly
+   what makes the control look stationary when the dock is toggled. */
+.platform-win32 .right-dock-collapse {
+  right: 148px;
+}
+
+.platform-linux .right-dock-collapse {
+  right: 42px;
+}
+
+.platform-darwin .tab-bar {
+  padding-left: 84px;
 }

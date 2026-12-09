@@ -3089,6 +3089,13 @@ function renderTabs(): void {
   appIcon.width = 18;
   appIcon.height = 18;
   appIcon.draggable = false;
+  // Hovering the icon names the app, exactly as the tabs and the add button do
+  // with their own `title` ('Edit this LLM configuration', 'Close tab', 'Add or
+  // reopen an LLM'). A native title only fires when the element ACCEPTS THE
+  // POINTER, which is why the .tabbar-app-icon rule in src/styles.css no longer
+  // sets `pointer-events: none`: with it the hover fell through to the tab
+  // bar's drag region and no tooltip ever appeared.
+  appIcon.title = 'Open Axle';
   tabBar.prepend(appIcon);
 
   for (const model of models) {
