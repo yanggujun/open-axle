@@ -145,6 +145,9 @@ function createWindow(): void {
     webPreferences: {
       contextIsolation: true,
       nodeIntegration: false,
+      // Enable the <webview> tag so the Files tab can render an HTML file in an
+      // embedded Chromium view (see src/htmlPreview.ts).
+      webviewTag: true,
       preload: MAIN_WINDOW_PRELOAD_WEBPACK_ENTRY,
     },
   });

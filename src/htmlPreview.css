@@ -1,0 +1,167 @@
+/* htmlPreview.css
+ *
+ * Styles for the modal HTML preview opened by the Files tab's row 'View' action
+ * on a .html/.htm file (see src/htmlPreview.ts). The palette mirrors the other
+ * dialogs in the app (src/workingDir.css): a dimming backdrop and a centred
+ * dark panel - #252526 card, #2d2d30 chrome, #444 borders, #e0e0e0 text and the
+ * #4fc3f7 accent. It shares the 10000 stacking level so it always covers the
+ * dock and every popup beneath it.
+ */
+
+/* Full-screen modal backdrop. */
+.html-preview-overlay {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(0, 0, 0, 0.55);
+  z-index: 10000;
+}
+
+/* The dialog card (dark theme, rounded, bordered), sized to most of the view. */
+.html-preview {
+  display: flex;
+  flex-direction: column;
+  width: min(1100px, 92vw);
+  height: min(820px, 90vh);
+  min-width: 480px;
+  min-height: 320px;
+  position: relative;
+  background-color: #252526;
+  color: #e0e0e0;
+  border: 1px solid #444;
+  border-radius: 10px;
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.55);
+  overflow: hidden;
+  font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+  font-size: 14px;
+}
+
+/* Header: the file name on the left, the close button on the right. */
+.html-preview-header {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 14px;
+  background-color: #2d2d30;
+  border-bottom: 1px solid #444;
+}
+
+.html-preview-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-weight: bold;
+  font-size: 15px;
+  color: #4fc3f7;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.html-preview-close {
+  flex: 0 0 auto;
+  width: 28px;
+  height: 28px;
+  line-height: 1;
+  font-size: 18px;
+  background: none;
+  border: none;
+  border-radius: 6px;
+  cursor: pointer;
+  color: #888;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.html-preview-close:hover {
+  color: #fff;
+  background-color: #c62828;
+}
+
+/* Maximize / restore toggle, left of the close button. Same 28x28 hit area as
+   the close button but a NEUTRAL hover: closing discards the dialog, maximizing
+   merely pins it to the work area. Matches .file-editor-max / .image-viewer-max
+   so every dialog shares one header idiom. */
+.html-preview-max {
+  flex: 0 0 auto;
+  width: 28px;
+  height: 28px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  background: none;
+  border: none;
+  border-radius: 6px;
+  cursor: pointer;
+  color: #888;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.html-preview-max:hover {
+  color: #fff;
+  background-color: #3a3a3d;
+}
+
+.html-preview-max:focus-visible {
+  outline: 2px solid #4fc3f7;
+  outline-offset: 1px;
+}
+
+/* The SVG fills the button box; display:block removes the inline baseline gap. */
+.html-preview-max > svg {
+  display: block;
+  width: 14px;
+  height: 14px;
+}
+
+/* Maximized state: pin the dialog to the work area. Width/height stay auto so
+   inset does the stretching; the webview body reflows to fill it. */
+.html-preview.maximized {
+  position: fixed;
+  inset: 8px;
+  width: auto;
+  height: auto;
+  max-width: none;
+  max-height: none;
+  border-radius: 0;
+  box-shadow: none;
+}
+
+/* Full path of the file being previewed. */
+.html-preview-path {
+  flex: 0 0 auto;
+  padding: 6px 14px;
+  font-family: 'Consolas', 'Courier New', monospace;
+  font-size: 12px;
+  color: #9e9e9e;
+  background-color: #1e1e1e;
+  border-bottom: 1px solid #444;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* The body hosts the embedded Chromium view; it must fill the rest. */
+.html-preview-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  position: relative;
+  background-color: #1e1e1e;
+  overflow: hidden;
+}
+
+/* The <webview> element fills the body box exactly. It is an Electron custom
+   element, so `display: flex` gives it a block box the browser can lay out. */
+.html-preview-view {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  width: 100%;
+  height: 100%;
+  border: none;
+  background-color: #ffffff;
+}

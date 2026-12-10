@@ -66,6 +66,7 @@ import { openImageViewer } from './imageViewer';
 // preview, which only .md/.markdown may use.
 import { openInViewSpace, isMarkdownFilePath } from './viewSpace';
 import { showGitView } from './gitView';
+import { openHtmlPreview } from './htmlPreview';
 
 /** The dock tab id used to open this view. */
 export const FILES_TAB_ID = 'files';
@@ -1437,6 +1438,11 @@ async function startEditFile(
  * no matter how the menu was reached. Failures surface through window.alert,
  * exactly like the 'Edit' path.
  */
+/** True when the path names an .html or .htm file (case-insensitive). */
+function isHtmlFilePath(p: string): boolean {
+  return /\.(html|htm)$/i.test(p);
+}
+
 async function startViewFile(
   filePath: string,
   fileName: string,
@@ -1462,6 +1468,18 @@ async function startViewFile(
         window.alert((read && read.error) || 'Unable to read this file.');
         return;
       }
+      // HTML: 'View' on an .html/.htm file renders the page in an embedded
+      // Chromium view inside a MODAL dialog (see src/htmlPreview.ts) instead of
+      // dropping its raw source into a view-space tab. A LOCAL file is loaded
+      // through a file:// URL so sibling assets resolve; a REMOTE (ssh://) file
+      // cannot be reached that way, so its already-read source is passed in and
+      // the modal renders it from a blob: URL. The 'Edit' action is unchanged:
+      // it still opens the source in the Monaco editor.
+      if (isHtmlFilePath(filePath)) {
+        openHtmlPreview({ fileName, filePath, content: read.content });
+        return;
+      }
+
       // MARKDOWN first: a .md file is ALSO a text file (its source stays
       // editable through 'Edit'), so the text branch below would otherwise win
       // and show the raw source. 'View' on a markdown file is asking for the
