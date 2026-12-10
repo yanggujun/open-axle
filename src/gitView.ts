@@ -18,6 +18,7 @@ import type {
   GitCommitFilesResult,
   GitFileDiffResult,
   GitLogResult,
+  GitResetFileResult,
   GitScanResult,
   GitStatusResult,
 } from './preload';
@@ -90,6 +91,18 @@ const ICON_BACK = ['M12.8 8H3.2', 'M7 3.8 2.8 8 7 12.2'];
  */
 const ICON_VIEW = VIEW_ICON_PATHS;
 
+/**
+ * Reset glyph of a selected changed-file row: a counter-clockwise arrow.
+ *
+ * Drawn in the same path-data idiom as ICON_VIEW, so buildIcon supplies the
+ * 16x16 viewBox and the 1.5 currentColor stroke and the button needs no SVG
+ * of its own. The circle stands for 'go back to the committed state' and the
+ * arrowhead at the top right makes the direction explicit, which is what a
+ * reader recognises as undo/revert; the CSS tints it red on hover because the
+ * action throws work away.
+ */
+const ICON_RESET = ['M13 8a5 5 0 1 1-1.6-3.6', 'M13.4 2.6v3.1h-3.1'];
+
 /** The slice of the preload bridge this view needs. */
 interface GitBridge {
   gitScan?: (dir?: string, modelName?: string) => Promise<GitScanResult>;
@@ -102,6 +115,12 @@ interface GitBridge {
     filePath: string,
     modelName?: string
   ) => Promise<GitFileDiffResult>;
+  /** Discard one changed file: delete it when untracked, else restore from HEAD. */
+  gitResetFile?: (
+    repoDir: string,
+    filePath: string,
+    modelName?: string
+  ) => Promise<GitResetFileResult>;
   /** The files one commit changed, for the files listed under a History row. */
   gitCommitFiles?: (
     repoDir: string,
@@ -609,14 +628,18 @@ function openFileDiff(fileName: string, filePath: string, before: string, after:
  * target. Its click is stopped from bubbling for the same reason the Files tab
  * stops its own row buttons - otherwise the press would also re-run selection.
  */
-function attachRowViewAction(row: HTMLElement, modelName?: string): void {
+function attachRowViewAction(
+  row: HTMLElement,
+  modelName: string | undefined,
+  refresh: () => void
+): void {
   // IDEMPOTENT: clicking the already-selected row selects it again, and a
-  // second button would be appended on top of the first. Dropping the previous
-  // one keeps exactly one button per row, so each click hits one target once.
-  const previous = row.querySelector(':scope > .git-view-row-view');
-  if (previous) {
-    previous.remove();
-  }
+  // second pair of buttons would be appended on top of the first. Dropping the
+  // previous ones keeps exactly one of each per row, so every click hits one
+  // target once. Both classes are cleared because the strip now holds TWO
+  // buttons and a stale reset icon must not outlive a re-selection either.
+  const previous = row.querySelectorAll(':scope > .git-view-row-view, :scope > .git-view-row-reset');
+  previous.forEach((stale) => stale.remove());
 
   const repoRoot = row.dataset.repoRoot || '';
   const filePath = row.dataset.filePath || '';
@@ -658,6 +681,58 @@ function attachRowViewAction(row: HTMLElement, modelName?: string): void {
   });
 
   row.appendChild(btn);
+
+  // ---- Reset: discard this file's changes ----
+  // Built AFTER the view button and inserted BEFORE it, so the DOM order - and
+  // with it the left-to-right order in this flex row - is [reset] [view]: the
+  // destructive action sits furthest from the row's edge, where a stray click
+  // is least likely, and the familiar eye keeps the spot it always had.
+  const resetBtn = document.createElement('button');
+  resetBtn.type = 'button';
+  resetBtn.className = 'git-view-row-reset';
+  resetBtn.title = 'Discard the changes to ' + fileName;
+  // A bridge without the reset call (an older preload during development) leaves
+  // the icon visible but inert, which reads better than a button that vanishes.
+  const resetBridge = getBridge();
+  if (!resetBridge || typeof resetBridge.gitResetFile !== 'function') {
+    resetBtn.disabled = true;
+  }
+  resetBtn.appendChild(buildIcon(ICON_RESET));
+  resetBtn.addEventListener('click', (event) => {
+    event.stopPropagation();
+    const bridge = getBridge();
+    if (!bridge || typeof bridge.gitResetFile !== 'function') {
+      window.alert('Git is unavailable: the application bridge is not ready.');
+      return;
+    }
+    // Destructive and not undoable, so it is confirmed by name first: the
+    // reader must see WHICH file is about to lose its changes.
+    const confirmed = window.confirm(
+      'Discard all changes to ' + fileName + '? This cannot be undone.'
+    );
+    if (!confirmed) {
+      return;
+    }
+    resetBtn.disabled = true;
+    void bridge
+      .gitResetFile(repoRoot, filePath, modelName)
+      .then((result) => {
+        resetBtn.disabled = false;
+        if (!result || !result.ok) {
+          window.alert((result && result.error) || 'Discarding the changes failed.');
+          return;
+        }
+        // The file is clean now, so its row no longer describes a change: the
+        // caller re-reads the repository and the row (with this button) goes.
+        refresh();
+      })
+      .catch((err: unknown) => {
+        resetBtn.disabled = false;
+        const message = err instanceof Error ? err.message : String(err);
+        window.alert('Discarding the changes failed: ' + message);
+      });
+  });
+  row.insertBefore(resetBtn, btn);
 }
 
 /**
@@ -812,18 +887,44 @@ export function showGitView(options: GitViewOptions): { refresh: () => void } {
       previous.classList.remove('git-view-selected');
       // The strip belongs to the SELECTION, so it goes with it: leaving it on a
       // deselected row would show an action for a file that is no longer the
-      // one in focus.
-      const strip = previous.querySelector(':scope > .git-view-row-view');
-      if (strip) {
-        strip.remove();
-      }
+      // one in focus. BOTH buttons are cleared - the strip now holds the view
+      // and the reset icons - so deselecting can never strand one of them on a
+      // row that no longer carries an action.
+      previous
+        .querySelectorAll(':scope > .git-view-row-view, :scope > .git-view-row-reset')
+        .forEach((stale) => stale.remove());
     });
     row.classList.add('git-view-selected');
 
     // Only a CHANGED-FILE row can be diffed. A repository row keeps its own
     // click handler (expand/collapse) and gets no action button.
     if (row.classList.contains('git-view-row')) {
-      attachRowViewAction(row, modelName);
+      // The reset button needs a way to re-read the repository once a file has
+      // been discarded, because the row it sits on no longer describes a
+      // change and has to leave the list. TWO containers hold changed-file
+      // rows, and they refresh differently:
+      //
+      //  - a row of the FLAT listing is a direct child of bodyEl, which
+      //    loadStatus refills from scratch, so asking it for the row's own
+      //    repository is the precise refresh (loadStatus is declared further
+      //    down this function; the closure only runs on a click, long after
+      //    that declaration has been evaluated, so there is no temporal-dead-
+      //    zone hazard);
+      //  - a row inside a REPOSITORY TREE NODE lives in that node's private
+      //    children container, filled by loadNode. loadStatus knows nothing
+      //    about it - it would replace the whole body with a flat listing - so
+      //    the discarded row is dropped where it stands instead. That is
+      //    accurate immediately (the file is clean), and the next expand or
+      //    manual Refresh re-reads the node anyway.
+      const rowRepo = row.dataset.repoRoot || activeRepo;
+      const refreshRow = (): void => {
+        if (row.parentElement === bodyEl) {
+          void loadStatus(rowRepo);
+          return;
+        }
+        row.remove();
+      };
+      attachRowViewAction(row, modelName, refreshRow);
     }
   });
 

@@ -582,6 +582,52 @@
   height: 14px;
 }
 
+/* ---- Second row action: reset (discard) the file's changes ----
+   The selected row now carries TWO icon buttons. The reset one is inserted
+   BEFORE the view button in the DOM (row.insertBefore in gitView.ts), so in
+   this flex row it renders to the LEFT of the eye: the destructive control
+   keeps the furthest spot from the row's edge, and the view button holds the
+   position the reader already knows.
+
+   Geometry is copied from .git-view-row-view unchanged - same 20px box, same
+   borderless rest state, same 14px glyph - so the pair reads as ONE strip of
+   actions rather than two unrelated controls. Only the tint differs: the reset
+   icon turns the danger red on hover, because the action throws work away and
+   there is no undo. Its glyph is the counter-clockwise arrow of ICON_RESET in
+   src/gitView.ts, drawn with the same 1.5 currentColor stroke as the eye. */
+.git-view-row-reset {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  background: none;
+  border: none;
+  border-radius: 3px;
+  color: #9e9e9e;
+  cursor: pointer;
+}
+
+.git-view-row-reset:hover:not(:disabled) {
+  color: #ef5350;
+  background-color: rgba(239, 83, 80, 0.16);
+}
+
+/* No bridge (an older preload during development) leaves the button disabled
+   rather than hidden, so the row keeps the same two-icon layout everywhere. */
+.git-view-row-reset:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.git-view-row-reset > svg {
+  display: block;
+  width: 14px;
+  height: 14px;
+}
+
 /* ---- Whole-file diff overlay ----
    A modal layer over the application, matching the other dialogs: a dimming
    backdrop and a centred dark panel. The side-by-side grid INSIDE the body is

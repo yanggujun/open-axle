@@ -110,6 +110,23 @@ export interface GitStatusResult {
 }
 
 /**
+ * Result of DISCARDING one changed file's changes (the git view's reset
+ * action).
+ *
+ * `removed` is true when the file itself was taken off the working tree rather
+ * than restored to its HEAD content - i.e. the file was untracked, or staged
+ * as a new addition, so `git checkout`/`git restore` has no version to bring
+ * back and deleting it is what 'discard' means. A caller that wants to say so
+ * in its UI reads this flag; the list itself never needs it, because either
+ * outcome leaves the file with no changes.
+ */
+export interface GitResetFileResult {
+  ok: boolean;
+  removed?: boolean;
+  error?: string;
+}
+
+/**
  * ONE commit of the branch history shown by the git view's History pane.
  *
  * `own` tells the two halves of the story apart: a commit made ON the current
@@ -499,6 +516,35 @@ const axleApi = {
     modelName?: string
   ): Promise<GitFileDiffResult> =>
     ipcRenderer.invoke('axle:gitFileDiff', repoDir, filePath, modelName),
+
+  /**
+   * DISCARD every change of one changed file, so it leaves the git view's list.
+   *
+   * `repoDir` and `filePath` mean exactly what they mean for gitFileDiff: the
+   * repository the scan reported plus one row's repo-relative `path`. What
+   * happens to the file depends on what kind of change it carries, and the MAIN
+   * process decides that from `git status --porcelain` rather than from the
+   * row's badge, so the outcome cannot drift from git's own verdict:
+   *
+   *  - an UNTRACKED file (or one staged as a new addition) has no committed
+   *    version to go back to, so discarding it DELETES it;
+   *  - any other change (modified, deleted, renamed, staged edits) is restored
+   *    from HEAD, both in the index and in the working tree.
+   *
+   * This is destructive and cannot be undone, so the caller asks the reader to
+   * confirm first (see attachRowViewAction in src/gitView.ts). A workspace path
+   * (ssh://) is reset ON THE SERVER, over the same cached SSH connection the
+   * other git calls use.
+   *
+   * Resolves { ok, removed } - `removed` is true when the file itself was
+   * deleted rather than restored - or { ok: false, error }.
+   */
+  gitResetFile: (
+    repoDir: string,
+    filePath: string,
+    modelName?: string
+  ): Promise<GitResetFileResult> =>
+    ipcRenderer.invoke('axle:gitResetFile', repoDir, filePath, modelName),
 
   /**
    * List the files ONE commit changed, for the git view's History pane.

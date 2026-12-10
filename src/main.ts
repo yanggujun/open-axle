@@ -1600,6 +1600,179 @@ function registerIpc(): void {
   });
 
   /**
+   * DISCARD every change of one file, the git view's per-row RESET action.
+   *
+   * What 'discard' means depends on what kind of change the file carries, and
+   * git itself is asked rather than the row's badge (`git status --porcelain --
+   * <path>`), so the outcome can never drift from git's own verdict:
+   *
+   *  - '??' (untracked) or a staged addition ('A' in the index column) has NO
+   *    committed version to go back to, so the file is DELETED. Restoring it
+   *    would be meaningless and `git checkout` would simply fail.
+   *  - every other change (modified, deleted, renamed, staged edits) is put
+   *    back to its HEAD content in BOTH the index and the working tree, which
+   *    is what a reader means by 'undo my work on this file'.
+   *
+   * A path that leaves the repository is refused here rather than resolved,
+   * exactly as gitFileDiff does, because the path is joined to the root below.
+   * A remote (ssh://) repository is reset ON THE SERVER over the same cached
+   * SSH connection the other git calls use.
+   *
+   * Resolves { ok, removed } or { ok: false, error }.
+   */
+  ipcMain.handle('axle:gitResetFile', async (_e, repoDir: string, filePath: string, modelName?: string) => {
+    if (!repoDir || !filePath) {
+      return { ok: false, error: 'A repository directory and a file path are required.' };
+    }
+
+    // Same normalisation as gitFileDiff: git speaks repo-relative, '/'-separated
+    // paths, and a remote scan can leave a leading './' behind.
+    const rel = filePath.replace(/\\/g, '/').replace(/^\.\//, '');
+    if (!rel || rel === '..' || rel.startsWith('../') || rel.indexOf('/../') >= 0) {
+      return { ok: false, error: 'The file is outside the repository.' };
+    }
+
+    /**
+     * The two porcelain status columns of `rel` ('' when git reports nothing).
+     *
+     * An empty verdict means git sees no change for this path - the file was
+     * already clean, or another process reset it first - which is reported as
+     * success: the reader asked for 'no changes' and that is now true.
+     */
+    const statusCode = (stdout: string): string => {
+      for (const line of stdout.split('\n')) {
+        const trimmed = line.replace(/\r$/, '');
+        if (trimmed.trim().length > 0) {
+          return trimmed.slice(0, 2);
+        }
+      }
+      return '';
+    };
+
+    /**
+     * Whether the change has no HEAD version, i.e. discarding must DELETE it.
+     *
+     * '??' is an untracked file and 'A' in either column is an addition; both
+     * describe content git has never committed, so there is nothing to restore.
+     */
+    const deletesInsteadOfRestores = (code: string): boolean =>
+      code === '??' || code.charAt(0) === 'A' || code.charAt(1) === 'A';
+
+    // Split ssh:// targets off FIRST: their file lives on the server, so no
+    // local path - and no local fs call - is involved.
+    let remoteServer = '';
+    let remotePath = '';
+    try {
+      const parsed = parsePath(repoDir);
+      if (parsed.kind === 'remote') {
+        remoteServer = parsed.serverName || '';
+        remotePath = parsed.path || '';
+      }
+    } catch {
+      // Unparseable input is treated as a local path below.
+    }
+
+    if (remoteServer) {
+      const resolved = resolveRemoteTarget(remoteServer, modelName);
+      if (resolved.error || !resolved.target) {
+        return { ok: false, error: resolved.error || 'Unknown remote server' };
+      }
+      const target = resolved.target;
+
+      const absDir = await resolveRemoteDir(target, remotePath);
+      if (!absDir) {
+        return { ok: false, error: 'Cannot enter ' + remotePath + ' on ' + remoteServer + '.' };
+      }
+
+      const remoteStatus = await runRemoteGit(target, ['status', '--porcelain', '--', rel], absDir);
+      if (!remoteStatus.ok) {
+        return { ok: false, error: remoteStatus.stderr.trim() || 'git status failed.' };
+      }
+      const code = statusCode(remoteStatus.stdout);
+      if (!code) {
+        return { ok: true, removed: false };
+      }
+
+      if (deletesInsteadOfRestores(code)) {
+        try {
+          await sshExec(target, 'cd ' + quoteGitWord(absDir) + ' && rm -f ' + quoteGitWord(rel));
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          return { ok: false, error: message };
+        }
+        return { ok: true, removed: true };
+      }
+
+      // Restore BOTH sides from HEAD. 'restore' needs git 2.23+, so a failure
+      // falls back to the older 'checkout HEAD --' form rather than giving up.
+      const restored = await runRemoteGit(
+        target,
+        ['restore', '--source=HEAD', '--staged', '--worktree', '--', rel],
+        absDir
+      );
+      if (restored.ok) {
+        return { ok: true, removed: false };
+      }
+      const checkedOut = await runRemoteGit(target, ['checkout', 'HEAD', '--', rel], absDir);
+      if (checkedOut.ok) {
+        return { ok: true, removed: false };
+      }
+      return {
+        ok: false,
+        error:
+          checkedOut.stderr.trim() ||
+          restored.stderr.trim() ||
+          'git refused to restore this file.',
+      };
+    }
+
+    const status = await runGit(['status', '--porcelain', '--', rel], repoDir);
+    if (!status.ok) {
+      return { ok: false, error: status.stderr.trim() || 'git status failed.' };
+    }
+    const code = statusCode(status.stdout);
+    if (!code) {
+      return { ok: true, removed: false };
+    }
+
+    if (deletesInsteadOfRestores(code)) {
+      // The path is joined to the repository root here, so containment is
+      // re-checked on the RESOLVED path: the '..' guard above already caught a
+      // relative escape, and this catches a symlinked parent that would step
+      // outside the repository anyway.
+      const rootResolved = path.resolve(repoDir);
+      const fileResolved = path.resolve(rootResolved, rel);
+      if (fileResolved !== rootResolved && !fileResolved.startsWith(rootResolved + path.sep)) {
+        return { ok: false, error: 'The file is outside the repository.' };
+      }
+      try {
+        await fs.promises.rm(fileResolved, { force: true });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        return { ok: false, error: message };
+      }
+      return { ok: true, removed: true };
+    }
+
+    const restored = await runGit(
+      ['restore', '--source=HEAD', '--staged', '--worktree', '--', rel],
+      repoDir
+    );
+    if (restored.ok) {
+      return { ok: true, removed: false };
+    }
+    const checkedOut = await runGit(['checkout', 'HEAD', '--', rel], repoDir);
+    if (checkedOut.ok) {
+      return { ok: true, removed: false };
+    }
+    return {
+      ok: false,
+      error:
+        checkedOut.stderr.trim() || restored.stderr.trim() || 'git refused to restore this file.',
+    };
+  });
+
+  /**
    * Parse `git show --name-status` output into commit file rows.
    *
    * Each line is `<status>\t<path>` for a one-path change or
