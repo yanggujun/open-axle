@@ -800,7 +800,7 @@ export const APP_ICON_SVG =
   '<path d="M9 15 C-6 30-5 47 8 57"/>' +
   '</g>' +
   '</defs>' +
-  '<rect width="800" height="800" rx="176" fill="#f7eee7"/>' +
+  '<rect width="800" height="800" rx="176" fill="#252526"/>' +
   '<circle cx="400" cy="400" r="354" fill="url(#background)" filter="url(#shadow)"/>' +
   '<circle cx="400" cy="400" r="346" fill="none" stroke="#7d2b2d" stroke-width="10"/>' +
   '<circle cx="400" cy="400" r="331" fill="none" stroke="#e6b8a1" stroke-width="8"/>' +
