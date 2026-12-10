@@ -78,8 +78,8 @@ export class JsonParser {
   }
 
   public parse(json: string): any {
-    this.json = json;
-    this.len = json.length;
+    this.json = this._stripFence(json);
+    this.len = this.json.length;
     if (this.len < 1) {
       this.textType = TextType.MALFORMATED_JSON;
       return ;
@@ -101,6 +101,33 @@ export class JsonParser {
         this.textType = TextType.MALFORMATED_JSON;
       }
     }
+  }
+
+  private _stripFence(text: string): string {
+    if (!text) {
+      return text;
+    }
+
+    let result = text;
+
+    const leadingMatch = result.match(/^\s*`{3,}\s*(?:json)?\s*/i);
+    if (!leadingMatch) {
+      return result;
+    }
+
+    const rest = result.slice(leadingMatch[0].length);
+    const trailingMatch = rest.match(/\s*`{3,}\s*$/);
+    if (trailingMatch) {
+      return rest.slice(0, trailingMatch.index as number);
+    }
+
+    // The opening fence is never closed: treat the input as malformed.
+    if (!/`{3,}/.test(rest)) {
+      this.textType = TextType.MALFORMATED_JSON;
+      return '';
+    }
+
+    return rest;
   }
 
   private _parse(): any {

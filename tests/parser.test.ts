@@ -161,3 +161,105 @@ describe('JsonParser', () => {
     expect(parser.getTextType()).toBe(TextType.TRAILING_JSON);
   });
 });
+
+describe('JsonParser', () => {
+  it('Fenced json with triple backticks and json tag', () => {
+    const json = '```json\n{"a":1}\n```';
+    const parser = new JsonParser();
+
+    parser.parse(json);
+
+    expect(parser.getTextType()).toBe(TextType.JSON);
+    expect(parser.getStartPos()).toBe(0);
+    expect(parser.getEndPos()).toBe(7);
+  });
+});
+
+describe('JsonParser', () => {
+  it('Fenced json with four backticks', () => {
+    const json = '````json\n{"a":1}\n````';
+    const parser = new JsonParser();
+
+    parser.parse(json);
+
+    expect(parser.getTextType()).toBe(TextType.JSON);
+    expect(parser.getStartPos()).toBe(0);
+    expect(parser.getEndPos()).toBe(7);
+  });
+});
+
+describe('JsonParser', () => {
+  it('Fenced json opened with three backticks and closed with five', () => {
+    const json = '```json\n{"a":1}\n`````';
+    const parser = new JsonParser();
+
+    parser.parse(json);
+
+    expect(parser.getTextType()).toBe(TextType.JSON);
+    expect(parser.getStartPos()).toBe(0);
+    expect(parser.getEndPos()).toBe(7);
+  });
+});
+
+describe('JsonParser', () => {
+  it('Fenced json without language tag', () => {
+    const json = '```\n{"a":1}\n```';
+    const parser = new JsonParser();
+
+    parser.parse(json);
+
+    expect(parser.getTextType()).toBe(TextType.JSON);
+    expect(parser.getStartPos()).toBe(0);
+    expect(parser.getEndPos()).toBe(7);
+  });
+});
+
+describe('JsonParser', () => {
+  it('Fenced json array', () => {
+    const json = '```json\n[1,2,3]\n```';
+    const parser = new JsonParser();
+
+    parser.parse(json);
+
+    expect(parser.getTextType()).toBe(TextType.JSON);
+    expect(parser.getStartPos()).toBe(0);
+    expect(parser.getEndPos()).toBe(7);
+  });
+});
+
+describe('JsonParser', () => {
+  it('Fenced json surrounded by whitespace', () => {
+    const json = '\n\n  ```json\n{"a":1}\n```  \n';
+    const parser = new JsonParser();
+
+    parser.parse(json);
+
+    expect(parser.getTextType()).toBe(TextType.JSON);
+    expect(parser.getStartPos()).toBe(0);
+    expect(parser.getEndPos()).toBe(7);
+  });
+});
+
+describe('JsonParser', () => {
+  it('Fence opened but never closed is malformed', () => {
+    // The opening ```json has no matching closing fence, so the input is malformed.
+    const json = '```json\n{"a":1}';
+    const parser = new JsonParser();
+
+    parser.parse(json);
+
+    expect(parser.getTextType()).toBe(TextType.MALFORMATED_JSON);
+  });
+});
+
+describe('JsonParser', () => {
+  it('Fence closed with only two backticks is malformed', () => {
+    // A closing fence needs at least three backticks, so `` does not close the block.
+    const json = '```json\n{"a":1}\n``';
+    const parser = new JsonParser();
+
+    parser.parse(json);
+
+    expect(parser.getTextType()).toBe(TextType.MALFORMATED_JSON);
+  });
+});
