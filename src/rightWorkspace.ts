@@ -127,7 +127,40 @@ let emptyEl: HTMLElement | null = null;
 /** Default dock width in px, used until the user resizes it. */
 const DEFAULT_WIDTH = 380;
 /** Minimum dock width in px. */
-const MIN_WIDTH = 240;
+/** Width of the dock's left-edge resize grip (.right-workspace-resizer). */
+const RESIZER_WIDTH = 4;
+
+/** Breathing room kept between that grip and the dock's collapse button. */
+const COLLAPSE_GAP = 8;
+
+/**
+ * Horizontal band the dock must keep clear at its RIGHT edge for its collapse
+ * (minimize) button: the button's `right` offset plus its 28px width, per
+ * platform. Mirrors the `.platform-* .right-dock-collapse` `right` overrides in
+ * src/styles.css (148px win32 / 42px linux / 6px otherwise).
+ */
+function getCollapseBandPx(): number {
+  const body = typeof document !== 'undefined' ? document.body : null;
+  const cl = body ? body.classList : null;
+  if (cl && cl.contains('platform-win32')) {
+    return 148 + 28;
+  }
+  if (cl && cl.contains('platform-linux')) {
+    return 42 + 28;
+  }
+  return 6 + 28;
+}
+
+/**
+ * Minimum dock width in px, and therefore the RIGHT END of the left-edge resize
+ * grip's travel: the collapse-button band plus the grip itself plus a small gap.
+ * Dragging the grip right now stops just LEFT of the collapse button instead of
+ * sliding under it; anything that cannot fit any more (the header tabs) is
+ * clipped and hidden behind the button (see .right-tabs in src/styles.css).
+ * The old flat 240px floor is superseded: it ignored where the button sits, so
+ * its limit bore no relation to the control the grip must stay clear of.
+ */
+const MIN_WIDTH = getCollapseBandPx() + RESIZER_WIDTH + COLLAPSE_GAP;
 /** Absolute upper bound for the dock width in px. The LIVE limit is usually
  *  smaller: the dock may only grow until the LEFT column keeps its minimum
  *  share of the split (see LEFT_MIN_FRACTION). Raised so the dock can be
@@ -578,16 +611,34 @@ export function initRightWorkspace(): void {
     dockInner.insertBefore(header, tabsEl);
     header.appendChild(tabsEl);
 
-    // Header control pinned to the far right of the tab bar: the collapse
-    // (minimize) button, which shrinks the dock to the far-right strip. The
-    // old close (x) button was removed; hiding is no longer offered here.
+    // Header ACTIONS CONTAINER, pinned to the far right of the tab bar.
+    //
+    // Every header control lives INSIDE this one wrapper instead of being a
+    // direct child of the header, for a layout reason: the wrapper is drawn as
+    // a single opaque surface above the tab strip (see .right-dock-actions in
+    // src/styles.css), so a tab that no longer fits disappears ENTIRELY behind
+    // it. With the buttons as loose children, a tab could show BETWEEN them or
+    // through a button's transparent rest background, which is exactly the
+    // overlap this container removes.
+    //
+    // The wrapper is absolutely positioned against .right-dock-header, so the
+    // header's right padding is what reserves its width - the strip therefore
+    // ends just left of the container rather than running underneath it.
+    const actions = document.createElement('div');
+    actions.className = 'right-dock-actions';
+    header.appendChild(actions);
+
+    // The collapse (minimize) button, which shrinks the dock to the far-right
+    // strip. The old close (x) button was removed; hiding is no longer offered
+    // here. It is appended to the ACTIONS CONTAINER (not the header), so it
+    // inherits that container's position and opaque background.
     const collapseBtn = document.createElement('button');
     collapseBtn.className = 'right-dock-collapse';
     collapseBtn.title = 'Minimize panel';
     collapseBtn.setAttribute('aria-label', 'Minimize panel');
     collapseBtn.textContent = '\u00bb';
     collapseBtn.addEventListener('click', () => collapseRightWorkspace());
-    header.appendChild(collapseBtn);
+    actions.appendChild(collapseBtn);
   }
 
   // ---- Far-right EXTEND button (visible only while collapsed) ------------

@@ -607,7 +607,19 @@ h1 {
   flex-direction: row;
   align-items: flex-end;
   gap: 2px;
-  padding: 6px 8px 0 8px;
+  /* 34px on the RIGHT, not the shared 8px: that is exactly the width of the
+     header's actions container (.right-dock-actions below), which holds the
+     collapse button and is pinned to this bar's far right. Reserving its width
+     as padding is what ends the tab strip at the container's LEFT EDGE on
+     EVERY platform, with no dependency on a `.platform-*` class being present.
+     Because the container fills the bar's full height and is opaque, a tab that
+     no longer fits is hidden entirely behind it instead of running under the
+     bar's end or showing between controls.
+
+     The per-platform rules further down ADD the native window-control overlay
+     to this figure (Windows 138+34, Linux 34+34), since those OS buttons are
+     painted over the same end of the bar. */
+  padding: 6px 34px 0 8px;
   background-color: #252526;
   border-bottom: 1px solid #444;
   flex: 0 0 auto;
@@ -624,6 +636,156 @@ h1 {
 
 /* The tab strip inside the header: a horizontal row of tabs that flexes to
    fill the space (so the close button is pinned to the far right). */
+/* ---- Tabs stop at the collapse button --------------------------------
+   The dock's collapse (minimize) button is pinned to the header's far RIGHT
+   and absolutely positioned OVER the bar (see .right-dock-collapse below), so
+   the last `band` of px in every header belongs to that button. These rules
+   keep the tab strip out of it:
+
+   1. The strip CLIPS instead of scrolling, so a tab that no longer fits is
+      hidden BEHIND the button rather than being scrollable underneath it. The
+      id makes this out-specify the `.right-dock-header > .right-tabs` base
+      rule below, which keeps `overflow-x: auto` for the scrolling behaviour.
+   2. macOS reserves the same band the other platforms do. The shared rules
+      further down give win32 146px and linux 40px of right padding, but darwin
+      had nothing, so it fell back to the 8px gutter and its tabs slid under the
+      button. The button spans 6px..34px from the right edge, so 40px clears it.
+
+   Combined with the MIN_WIDTH floor in src/rightWorkspace.ts, dragging the
+   left-edge resizer to its right end parks the grip just LEFT of the button and
+   simply hides whatever tabs no longer fit. */
+#right-workspace .right-dock-header > .right-tabs,
+.right-workspace .right-dock-header > .right-tabs {
+  overflow: hidden;
+}
+
+/* ---- Hard floor on the EXPANDED dock's width -------------------------
+   The stylesheet's own guarantee that the left-edge resizer can never slide
+   under the collapse button: the dock may not become narrower than the button's
+   band (148+28 win32 / 42+28 linux / 6+28 otherwise) plus the 4px grip plus an
+   8px gap. This MIRRORS MIN_WIDTH in src/rightWorkspace.ts, so the drag clamp
+   and the CSS floor agree - change both if either is ever re-tuned.
+
+   `:not(.collapsed)` is essential: the COLLAPSED dock is deliberately 0px wide
+   (see `#right-workspace.collapsed` further down) and a bare `min-width` would
+   override `width: 0` and leave a sliver of dock on screen. */
+#right-workspace:not(.collapsed),
+.right-workspace:not(.collapsed) {
+  min-width: 46px;
+}
+
+.platform-win32 #right-workspace:not(.collapsed),
+.platform-win32 .right-workspace:not(.collapsed) {
+  min-width: 188px;
+}
+
+.platform-linux #right-workspace:not(.collapsed),
+.platform-linux .right-workspace:not(.collapsed) {
+  min-width: 82px;
+}
+
+/* The collapse button is OPAQUE and paints ABOVE the tab strip, so a tab that
+   still reaches its band is genuinely HIDDEN BEHIND the button rather than
+   showing through it. Reserving the band as header padding (see the 40px right
+   padding on .right-dock-header above) already ends the strip just LEFT of the
+   button; the fill is the belt-and-braces half of the same guarantee, and it is
+   what makes a clipped tab read as tucked behind the control instead of
+   stopping a few pixels short of it.
+
+   THE ID IS REQUIRED. The base `.right-dock-collapse` rule further down declares
+   `background: none`, and that rule comes LATER in this sheet, so a plain
+   class-level fill would lose on source order. `#right-workspace ...`
+   (specificity 1,1,0) out-ranks it regardless of order. The hover rule is
+   written with the same id plus `:hover` (1,1,1) so the accent highlight still
+   beats the fill; z-index keeps the button above the strip for anything the
+   strip still reaches. */
+/* ---- Dock header ACTIONS CONTAINER ----------------------------------
+   ONE opaque surface holding every header control (currently the collapse
+   button), pinned to the header's top-right and painted ABOVE the tab strip. It
+   is what makes the overlap clean: when the dock is dragged narrower and the
+   strip can no longer fit every tab, the overflowing tabs are hidden ENTIRELY
+   behind this container - not between two separately positioned buttons, and
+   not showing through a button whose own background is transparent.
+
+   The header reserves the container's width as right padding (40px base, 146px
+   on Windows for its min/max/close trio, 40px on Linux), and .right-tabs clips
+   (overflow: hidden, min-width: 0) - so the strip ends at this container's left
+   edge instead of scrolling underneath it.
+
+   GEOMETRY: absolutely positioned against .right-dock-header (position:
+   relative) and stretched to the FULL HEIGHT of that bar. The offsets measure
+   from the header's padding box, so `top: 0; bottom: 0` spans the whole strip
+   - padding included - and the container reads as a SLOT at the end of the bar
+   instead of a floating square. Its fixed 34px width holds the 28px button with
+   3px of air each side, and its right edge sits FLUSH against the native window
+   controls, so the bar and the OS buttons form one continuous strip with no gap.
+
+   The per-platform `right` values are the native overlay's OWN widths, not the
+   old overlay-plus-breathing-room figures: 138px on Windows (its minimize /
+   maximize / close trio), 34px on Linux (a single close button, which ends
+   about 36px from the edge), 0 on macOS and everywhere else (its traffic lights
+   are at the TOP LEFT, so this bar owns the whole right end). A pixel or two of
+   overlap is deliberate: it tucks the container slightly UNDER the OS buttons,
+   which are painted above the renderer, so no seam can ever show if a platform
+   sizes its overlay a little wider than expected. */
+#right-workspace .right-dock-actions,
+.right-workspace .right-dock-actions {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  right: 0;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  box-sizing: border-box;
+  /* Opaque and in the app's panel colour, so tabs behind it read as hidden. */
+  background-color: #252526;
+  /* The header is a drag region; the controls inside it must stay clickable. */
+  -webkit-app-region: no-drag;
+}
+
+/* Flush against the native window controls: these are the OVERLAY widths
+   themselves, not overlay-plus-breathing-room. Windows draws its minimize /
+   maximize / close trio in roughly the last 138px of the window, so 138px puts
+   this container's right edge exactly on the trio's left edge; Linux draws a
+   single close button ending about 34px from the edge, so 34px does the same
+   there. (The container deliberately tucks a pixel or two UNDER them - see the
+   base rule - so no seam can appear.) */
+.platform-win32 #right-workspace .right-dock-actions,
+.platform-win32 .right-workspace .right-dock-actions {
+  right: 138px;
+}
+
+.platform-linux #right-workspace .right-dock-actions,
+.platform-linux .right-workspace .right-dock-actions {
+  right: 34px;
+}
+
+/* The button is now a plain flex item of the container: its own absolute
+   placement is reset here. THE ID IS REQUIRED - the later
+   `.platform-win32/.platform-linux .right-dock-collapse` rules re-declare
+   `right`, and at equal (0,2,0) specificity they would win on source order and
+   shove the glyph out of the container. The id-scoped selector (1,2,0) beats
+   them regardless of order. */
+#right-workspace .right-dock-actions .right-dock-collapse,
+.right-workspace .right-dock-actions .right-dock-collapse {
+  position: static;
+  top: auto;
+  right: auto;
+  margin: 0;
+  background: none;
+}
+
+/* Hover keeps the accent highlight; id-scoped (1,2,1) so it beats the base
+   `.right-dock-collapse:hover` further down the sheet. */
+#right-workspace .right-dock-actions .right-dock-collapse:hover,
+.right-workspace .right-dock-actions .right-dock-collapse:hover {
+  color: #fff;
+  background-color: #4fc3f7;
+}
+
 .right-dock-header > .right-tabs {
   flex: 1 1 auto;
   display: flex;
@@ -2809,12 +2971,26 @@ pre {
 
    macOS keeps no padding at all -- its traffic lights sit at the TOP LEFT and
    are cleared by the .platform-darwin .tab-bar inset instead. */
+/* Native window-control overlay, PLUS the header's 34px actions container.
+
+   The OS paints its minimize / maximize / close buttons OVER the top-right of
+   the window (the app uses titleBarStyle: 'hidden' with a Window Controls
+   Overlay), and `.right-dock-actions` is pinned FLUSH against them, so this bar
+   has to reserve both things: the overlay's own width - roughly 138px for
+   Windows' min/max/close trio, about 34px for Linux's single close button - and
+   the container's 34px. Hence 172px and 68px.
+
+   Reserving the container as well is what keeps the tab strip ending at the
+   container's LEFT EDGE: a tab that no longer fits is hidden behind that opaque
+   slot instead of sliding under the OS buttons, where it could not be hidden at
+   all. These values supersede the earlier 146px / 40px pair, which predated the
+   container and described a floating button with breathing room. */
 .platform-win32 .right-dock-header {
-  padding-right: 146px;
+  padding-right: 172px;
 }
 
 .platform-linux .right-dock-header {
-  padding-right: 40px;
+  padding-right: 68px;
 }
 
 /* The collapse button's right offsets, IDENTICAL to the extend button's above.
