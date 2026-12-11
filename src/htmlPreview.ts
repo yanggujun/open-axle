@@ -15,6 +15,23 @@
  *
  * Requires `webviewTag: true` in the BrowserWindow webPreferences (see
  * src/main.ts); without it <webview> is inert.
+ *
+ * DELIBERATELY EXCLUDED FROM THE 500 ms REFRESH THREAD.
+ *
+ * src/fileRefresh.ts keeps every open file in step with what is on disk, and it
+ * covers the view-space tabs and the code editor dialogs - but NOT this one,
+ * for three reasons:
+ *
+ *   1. it is not a view-space tab. It is a modal <webview> opened by the Files
+ *      tab, so nothing in src/viewSpace.ts builds it or could register it;
+ *   2. refreshing it would mean RELOADING A DOCUMENT - `view.reload()`, or
+ *      rebuilding the blob: URL a remote preview depends on - which paints a
+ *      visible flash and loses the page's own scroll position and state;
+ *   3. RefreshKind in src/fileRefresh.ts has no 'html' member at all, so the
+ *      ticker cannot reach this dialog even by mistake.
+ *
+ * A page that changed on disk therefore shows its new content the next time it
+ * is opened, which is exactly how a browser behaves with a reopened tab.
  */
 import './htmlPreview.css';
 import { MAXIMIZE_PATHS, RESTORE_PATHS } from './icons';

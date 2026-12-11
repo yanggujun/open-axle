@@ -66,6 +66,22 @@ export interface ImageViewerHandle {
   el: HTMLElement;
   /** Remove the dialog and detach every listener it installed. */
   close: () => void;
+  /**
+   * Swap the picture this dialog is showing, WITHOUT rebuilding it.
+   *
+   * The receiving end of the 500 ms refresh thread (src/fileRefresh.ts): a
+   * picture can be overwritten on disk while a tab is already open on it - a
+   * screenshot an agent task just re-saved, a chart a script regenerated - and
+   * the view must not keep drawing the copy it read when it was opened.
+   *
+   * Only the <img> source is replaced, so the dialog's own state survives: an
+   * embedded preview keeps the space its panel gives it, a floating one keeps
+   * the size and position the user dragged it to, and the existing `load`
+   * handler re-fits the picture on the way in.
+   *
+   * Does nothing once the dialog has been disposed.
+   */
+  updateImage?: (mimeType: string, base64: string) => void;
 }
 
 /**
@@ -623,8 +639,39 @@ export function openImageViewer(options: ImageViewerOptions): ImageViewerHandle 
   // event already fired and layout() would never run — so size it now.
   if (image.complete && image.naturalWidth > 0) layout();
 
+  /**
+   * Adopt new bytes for the SAME file, read back by the refresh thread.
+   *
+   * Only the source of the existing <img> changes: the dialog itself, the path
+   * line, the footer and - for an embedded preview - the space the host panel
+   * gives it all stay exactly as they were. The `load` listener installed above
+   * then runs layout() by itself, so the picture is re-fitted to the box at its
+   * NEW natural size; the extra check below covers the case where a data: URI
+   * decodes synchronously and no `load` event follows.
+   *
+   * A previous decode FAILURE is cleared as well, so a file that was briefly
+   * unreadable (a half-written PNG) stops reporting the error as soon as its
+   * bytes make sense again.
+   */
+  const updateImage = (mimeType: string, base64: string): void => {
+    if (closed) return;
+    const nextSrc = 'data:' + mimeType + ';base64,' + base64;
+    if (image.src === nextSrc) return;
+
+    failed = false;
+    mimeNote.textContent = mimeType;
+    image.src = nextSrc;
+
+    // A data: URI may decode before the `load` listener would run; size it now
+    // in that case so the picture is never left at the previous geometry.
+    if (image.complete && image.naturalWidth > 0) {
+      layout();
+    }
+  };
+
   return {
     el: overlay,
-    close: disposeAll
+    close: disposeAll,
+    updateImage
   };
 }

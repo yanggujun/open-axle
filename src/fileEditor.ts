@@ -25,6 +25,12 @@ import type { PathBoxHandle } from './pathBox';
 // other icon in the app, so this dialog and the vim pane (src/vimTextPane.ts)
 // draw the SAME glyph - they used to each carry their own copy and drifted.
 import { MAXIMIZE_PATHS, RESTORE_PATHS } from './icons';
+// The 500 ms refresh thread (src/fileRefresh.ts). Every editor registers ITSELF,
+// so a file changed on disk - by an agent task, a build or the user's own
+// terminal - reaches this buffer without the host having to wire anything. The
+// view-space tabs and the floating dialogs opened from them are covered by this
+// same registration, because both go through openFileEditor.
+import { registerRefreshTarget } from './fileRefresh';
 
 /** What a save callback must resolve with. */
 export interface FileEditorSaveResult {
@@ -181,7 +187,51 @@ export interface FileEditorHandle {
    * Does nothing once the editor has been disposed.
    */
   markSaved: (content: string) => void;
+  /**
+   * Adopt bytes that were just read BACK FROM DISK for this same file.
+   *
+   * This is the receiving end of the 500 ms refresh thread (src/fileRefresh.ts),
+   * which re-reads every open file so a view cannot go stale while an agent
+   * task, a build or the user's own terminal rewrites it.
+   *
+   * It is deliberately NOT markSaved: that one exists for a save performed by
+   * ANOTHER editor of the same file and is meant to be overridden by whatever
+   * the user has typed since. A disk refresh is the opposite situation - the
+   * file changed underneath a buffer nobody touched - so this call
+   *   - does nothing while the buffer is DIRTY (the user's edits win, and the
+   *     file on disk is not a newer version of what they are writing),
+   *   - does nothing while a save is in flight,
+   *   - does nothing when the bytes are identical (so an untouched file costs
+   *     no repaint and no caret movement),
+   *   - and, when it does fire, replaces the buffer, moves the baseline and
+   *     restores the caret, the selection and the scroll offset, so the file
+   *     simply becomes what is on disk without the view jumping.
+   *
+   * Does nothing once the editor has been disposed.
+   */
+  reloadFromDisk: (content: string) => void;
 }
+
+// ---------------------------------------------------------------------------
+// Live-instance registry for the refresh thread
+// ---------------------------------------------------------------------------
+
+/**
+ * Unsubscribe thunks of every editor currently registered with
+ * src/fileRefresh.ts.
+ *
+ * The registration itself would be enough to RECEIVE updates; this set exists
+ * to TEAR THEM DOWN. disposeAll() has to unsubscribe the exact thunk its own
+ * registration returned, and keeping the set here means the unregistration can
+ * happen even for a dialog nobody holds a handle to - which is the normal case
+ * for the floating dialogs the view space opens (src/viewSpace.ts, openModal):
+ * they are fire-and-forget, so nothing outside this module could ever cancel
+ * their timers.
+ *
+ * Entries are added on open and removed on dispose, so the set stays in step
+ * with the editors that are actually on screen.
+ */
+const editorRefreshThunks = new Set<() => void>();
 
 // The extension -> Monaco language table used to live here. It now has a
 // single home in ./languages, shared with the vim pane (src/vimHighlight.ts),
@@ -436,6 +486,16 @@ export function openFileEditor(options: FileEditorOptions): FileEditorHandle {
   // .file-editor.maximized in workingDir.css).
   let maximized = false;
 
+  /**
+   * Teardown thunk of this instance's registration with the 500 ms refresh
+   * thread (src/fileRefresh.ts), or null while the surface is not registered.
+   *
+   * Kept per instance so disposeAll() can cancel exactly this editor's
+   * subscription. Without it a closed dialog would keep receiving disk reads
+   * twice a second and try to write them into a disposed Monaco model.
+   */
+  let unsubscribeRefresh: (() => void) | null = null;
+
   // ---- Drag to resize ----
   // Minimums mirror .file-editor in workingDir.css so a drag can never shrink
   // the dialog below the size the stylesheet allows. DIALOG_MARGIN keeps that
@@ -496,9 +556,19 @@ export function openFileEditor(options: FileEditorOptions): FileEditorHandle {
     isReadOnly: viewOnly,
     autoClearStatusMs: 1500,
     getText: () => model.getValue(),
-    // A view-only buffer cannot legitimately diverge, so it is never rewritten.
-    setText: (text) => {
-      if (!viewOnly && model.getValue() !== text) model.setValue(text);
+    // Rewrite the buffer only when it actually differs, so adopting an
+    // identical text costs no repaint and does not move the caret.
+    //
+    // The old guard also skipped a VIEW-ONLY dialog. That is no longer wanted:
+    // the read-only dialog is a legitimate destination for the 500 ms refresh
+    // thread (src/fileRefresh.ts), which must be able to show a file that
+    // changed on disk while it is being read. Nothing else can rewrite a
+    // read-only buffer - it has no save path, so the only other caller of
+    // setText, markSaved, is unreachable for it.
+    setText: (text: string) => {
+      if (model.getValue() !== text) {
+        model.setValue(text);
+      }
     },
     setStatus: (text, isError) => setStatus(text, isError),
     // The dirty flag arrives as a PARAMETER, never read back through `saves`:
@@ -555,6 +625,15 @@ export function openFileEditor(options: FileEditorOptions): FileEditorHandle {
     // mode on an outside click) and a debounce timer, so it is disposed with
     // the dialog rather than left attached to a removed element.
     pathBox.dispose();
+    // Leave the 500 ms refresh thread (src/fileRefresh.ts) BEFORE the model is
+    // disposed: a tick that is already in flight must not be handed a buffer
+    // whose Monaco model is gone, and the registration would otherwise outlive
+    // the dialog that asked for it.
+    if (unsubscribeRefresh) {
+      unsubscribeRefresh();
+      editorRefreshThunks.delete(unsubscribeRefresh);
+      unsubscribeRefresh = null;
+    }
     editor.dispose();
     model.dispose();
     overlay.remove();
@@ -822,7 +901,7 @@ export function openFileEditor(options: FileEditorOptions): FileEditorHandle {
   editor.setPosition({ lineNumber: 1, column: 1 });
   editor.focus();
 
-  return {
+  const handle: FileEditorHandle = {
     el: overlay,
     close: requestClose,
     // The dirty flag and the baseline now live in the shared controller, which
@@ -842,6 +921,96 @@ export function openFileEditor(options: FileEditorOptions): FileEditorHandle {
     // it and stops reporting unsaved changes for text that already reached disk.
     // The `closed` guard stays on this side: a stale handle must never touch a
     // disposed Monaco model.
-    markSaved: (content: string) => { if (!closed) saves.markSaved(content); }
+    markSaved: (content: string) => { if (!closed) saves.markSaved(content); },
+    // The receiving end of the 500 ms refresh thread (src/fileRefresh.ts).
+    //
+    // The four guards ARE the contract:
+    //   - a disposed editor has no model left to write into;
+    //   - a save in flight already owns the buffer for this tick;
+    //   - a DIRTY buffer is the user's work, and the bytes on disk are not a
+    //     newer version of it - overwriting here would silently destroy edits;
+    //   - identical bytes mean there is nothing to do, so an untouched file
+    //     costs no repaint and never moves the caret.
+    //
+    // When it does fire the view must not jump, so the caret, the selection and
+    // the scroll offset are captured through Monaco's own view state and put
+    // back afterwards; restoreViewState also clamps them when the new text is
+    // shorter than the old one.
+    //
+    // The buffer and the baseline are moved TOGETHER through the shared
+    // controller's markSaved, rather than setValue followed by setBaseline.
+    // Doing it in two steps would make the dirty check run in between, with the
+    // new text measured against the OLD baseline: the tab would light up its
+    // unsaved marker and drop it again on every external change. markSaved
+    // installs the text as both buffer and baseline in one step, so a refreshed
+    // file stays clean from the first to the last frame.
+    reloadFromDisk: (content: string) => {
+      if (closed) {
+        return;
+      }
+      if (saves.isSaving()) {
+        return;
+      }
+      if (saves.isDirty()) {
+        return;
+      }
+      if (model.getValue() === content) {
+        return;
+      }
+      // Capture where the user is BEFORE the buffer is replaced: setValue()
+      // collapses the selection and resets the scroll offset, and the whole
+      // point of this refresh is that a file changing elsewhere on disk stays
+      // unobtrusive.
+      const selection = editor.getSelection();
+      const position = editor.getPosition();
+      const scrollTop = editor.getScrollTop();
+      const scrollLeft = editor.getScrollLeft();
+
+      // markSaved installs the text as buffer AND baseline in one step, so the
+      // dirty check never runs with the new text measured against the old
+      // baseline (which would flash the unsaved marker for a frame).
+      saves.markSaved(content);
+
+      // The caret and the scroll offset are restored BY HAND rather than
+      // through editor.restoreViewState().
+      //
+      // restoreViewState is the richer call - it walks every editor
+      // CONTRIBUTION on the way in - but it is NOT safe here: the word
+      // highlighter cancels its own debouncer while restoring, which leaves
+      // Monaco holding a rejected `Canceled` promise. Electron reports that as
+      // an unhandled rejection ('Canceled: Canceled', from
+      // WordHighlighter.restore -> Delayer.cancel) on every tick a file keeps
+      // changing, and a try/catch does not help because the error is a promise
+      // rejection, not a throw. The buffer is already correct at this point, so
+      // the explicit pair below is both enough and quiet.
+      if (selection && !selection.isEmpty()) {
+        editor.setSelection(selection);
+      } else if (position) {
+        editor.setPosition(position);
+      }
+      editor.setScrollTop(scrollTop);
+      editor.setScrollLeft(scrollLeft);
+    }
   };
+
+  // Join the 500 ms refresh thread. Registering HERE rather than in a host is
+  // what covers the floating dialogs the view space opens: openModal hands back
+  // no handle, so without this a dialog left open on a file an agent task is
+  // rewriting would keep drawing the copy it was opened with.
+  const unsubscribeRefreshThunk = registerRefreshTarget({
+    filePath: options.filePath,
+    kind: 'text',
+    // Evaluated before every read, so a file the user is editing is not even
+    // re-read while its buffer is dirty or its save is in flight.
+    skip: () => closed || saves.isSaving() || saves.isDirty(),
+    apply: (payload: { content?: string }) => {
+      if (typeof payload.content === 'string') {
+        handle.reloadFromDisk(payload.content);
+      }
+    }
+  });
+  unsubscribeRefresh = unsubscribeRefreshThunk;
+  editorRefreshThunks.add(unsubscribeRefreshThunk);
+
+  return handle;
 }

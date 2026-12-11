@@ -50,6 +50,13 @@ import { openVimTextPane, buildVimLogoSvg } from './vimTextPane';
 // instead of only by its name. getFileIcon() returns a plain SVG document
 // string resolved per file name and then per extension, with its own fallback.
 import { getFileIcon } from './icons';
+// The 500 ms refresh thread (src/fileRefresh.ts). This area owns its LIFETIME -
+// the thread runs only while the area is extended - and it registers the two
+// panels it builds itself (a rendered markdown document and an image viewer).
+// TEXT tabs are NOT registered here: their surface registers itself from inside
+// openFileEditor / openVimTextPane, which is also what covers the floating
+// dialogs opened by openModal.
+import { registerRefreshTarget, setFileRefreshActive } from './fileRefresh';
 
 // ---------------------------------------------------------------------------
 // Renderer bridge used by the file path box
@@ -397,7 +404,36 @@ interface ViewTab {
      * see the Escape listener in ensureDom().
      */
     focus?: () => void;
+    /**
+     * Swap the picture an IMAGE tab is drawing, without remounting the viewer.
+     *
+     * Optional for the same reason getContent and friends are: only the image
+     * viewer implements it, and the text surfaces never will. It is used by the
+     * 500 ms refresh thread (src/fileRefresh.ts) so a picture rewritten on disk
+     * - a screenshot an agent task just saved over, say - appears in the tab
+     * that is already open on it, instead of only the next time it is opened.
+     */
+    updateImage?: (mimeType: string, base64: string) => void;
   } | null;
+  /**
+   * Teardown of this tab's registration with the 500 ms refresh thread
+   * (src/fileRefresh.ts), or undefined while it is not registered.
+   *
+   * Only MARKDOWN and IMAGE tabs own one: a text tab's surface registers
+   * ITSELF from inside openFileEditor / openVimTextPane, so its subscription is
+   * cancelled by that viewer when the tab closes it - registering again here
+   * would make the thread read the same path twice per tick.
+   */
+  unsubscribeRefresh?: () => void;
+  /**
+   * The rendered markdown document, once mounted.
+   *
+   * The refresh thread re-renders THIS element in place when the .md source
+   * changes on disk, because a markdown tab has no editor to hand the text to -
+   * what it shows is HTML, not a buffer. Held on the tab so the ticker can find
+   * it after mountViewer has returned.
+   */
+  markdownEl?: HTMLElement;
 }
 
 let rootEl: HTMLElement | null = null;
@@ -738,6 +774,14 @@ function show(): void {
   applyWidth(
     firstReveal ? Math.round(getSplitWidth() * DEFAULT_WIDTH_FRACTION) : widthPx
   );
+  // EXTENDING the area is what starts the 500 ms refresh thread
+  // (src/fileRefresh.ts): every file on screen is re-read from disk from now
+  // on, so a view cannot go stale while an agent task or a build rewrites it.
+  //
+  // Idempotent, and therefore safe on the path that brings an ALREADY-OPEN,
+  // same-mode file to the front (openInViewSpace's early return): the thread is
+  // already running, so the call changes nothing.
+  setFileRefreshActive(true);
 }
 
 /** Hide the area again once the last tab is gone. */
@@ -746,6 +790,12 @@ function hideIfEmpty(): void {
   if (tabs.length === 0) {
     rootEl.classList.add('hidden');
     activeKey = null;
+    // CLOSING the area destroys the refresh thread: with nothing on screen
+    // there is no view to keep in step, and leaving the interval running would
+    // keep reading files the user is no longer looking at. Clearing the flag
+    // here (not only in closeViewSpace) is what covers the ordinary path of
+    // closing the last tab.
+    setFileRefreshActive(false);
     // Nothing is open any more, so the box must not keep describing a file
     // that is gone: leave search mode and fall back to its empty label.
     if (pathBox) pathBox.exitSearch();
@@ -989,18 +1039,13 @@ function mountViewer(tab: ViewTab): void {
   if (tab.kind === 'markdown') {
     const doc = document.createElement('div');
     doc.className = 'view-space-markdown';
-    // A placeholder keeps a genuinely empty file from looking broken.
-    const source = typeof entry.content === 'string' ? entry.content : '';
-    if (source.trim() === '') {
-      const empty = document.createElement('div');
-      empty.className = 'view-space-markdown-empty';
-      empty.textContent = 'This markdown file is empty.';
-      doc.appendChild(empty);
-    } else {
-      // renderMarkdownHtml escapes nothing on its own: markdown-it handles the
-      // text, and the html:/linkify: options match the chat exactly.
-      doc.innerHTML = renderMarkdownHtml(source);
-    }
+    // The element lives on the TAB, not only inside this closure: the 500 ms
+    // refresh thread re-renders it in place when the .md source changes on
+    // disk, and it can only reach it through the tab. renderMarkdownInto owns
+    // the actual render, so the first paint and every later refresh go through
+    // the exact same code - a placeholder for an empty file included.
+    tab.markdownEl = doc;
+    renderMarkdownInto(tab, typeof entry.content === 'string' ? entry.content : '');
     tab.panelEl.appendChild(doc);
     tab.handle = {
       // Removing the element is only HALF of closing a viewer. The editor and
@@ -1016,6 +1061,7 @@ function mountViewer(tab: ViewTab): void {
         handleViewerClosed(tab);
       }
     };
+    registerTabRefresh(tab);
     return;
   }
 
@@ -1027,6 +1073,95 @@ function mountViewer(tab: ViewTab): void {
     embedded: true,
     parent: tab.panelEl,
     onClose: () => handleViewerClosed(tab)
+  });
+  registerTabRefresh(tab);
+}
+
+/**
+ * Render markdown SOURCE into a tab's document element.
+ *
+ * Used both for the first paint (from mountViewer) and for every later refresh
+ * (from the 500 ms thread), so the two can never disagree about how an empty
+ * file is shown or how the source is converted. The source is also written back
+ * onto `tab.entry.content`, which is what openModal hands to a floating dialog -
+ * without that, toggling a refreshed tab into a dialog would show the text the
+ * file had when the tab was opened.
+ */
+function renderMarkdownInto(tab: ViewTab, source: string): void {
+  const doc = tab.markdownEl;
+  if (!doc) {
+    return;
+  }
+
+  // Keep the tab's snapshot in step with what is on screen: a later openModal
+  // reads entry.content, so a stale copy would re-introduce the bug this
+  // refresh exists to fix.
+  tab.entry.content = source;
+
+  // A placeholder keeps a genuinely empty file from looking broken.
+  if (source.trim() === '') {
+    doc.innerHTML = '';
+    const empty = document.createElement('div');
+    empty.className = 'view-space-markdown-empty';
+    empty.textContent = 'This markdown file is empty.';
+    doc.appendChild(empty);
+    return;
+  }
+
+  // renderMarkdownHtml escapes nothing on its own: markdown-it handles the
+  // text, and the html:/linkify: options match the chat exactly.
+  doc.innerHTML = renderMarkdownHtml(source);
+}
+
+/**
+ * Join the 500 ms refresh thread on behalf of ONE tab.
+ *
+ * TEXT tabs are deliberately NOT registered here: their surface (Monaco or the
+ * vim pane) registers itself from inside openFileEditor / openVimTextPane. That
+ * is what also covers the floating dialogs opened by openModal, and registering
+ * again here would make the thread read the same path twice per tick.
+ *
+ * Only the two panels this module builds itself need a host-side registration:
+ * a rendered markdown document, which has no editor to hand text to, and an
+ * image viewer, whose bytes are re-read rather than re-typed.
+ */
+function registerTabRefresh(tab: ViewTab): void {
+  if (tab.kind === 'text') {
+    return;
+  }
+
+  if (tab.kind === 'markdown') {
+    tab.unsubscribeRefresh = registerRefreshTarget({
+      filePath: tab.filePath,
+      kind: 'markdown',
+      apply: (payload) => {
+        if (typeof payload.content === 'string') {
+          renderMarkdownInto(tab, payload.content);
+        }
+      }
+    });
+    return;
+  }
+
+  // IMAGE tab. The bytes are handed to the viewer through updateImage, which
+  // swaps the <img> source only, so the zoom / scroll state survives a refresh.
+  //
+  // NOTE: the HTML preview (src/htmlPreview.ts) is NOT registered here and
+  // never could be - it is a modal <webview> that loads its own file:// URL,
+  // not a view-space tab, and RefreshKind has no 'html' member.
+  tab.unsubscribeRefresh = registerRefreshTarget({
+    filePath: tab.filePath,
+    kind: 'image',
+    apply: (payload) => {
+      if (typeof payload.base64 !== 'string' || typeof payload.mimeType !== 'string') {
+        return;
+      }
+      // Keep the entry current, so toggling this tab into a floating dialog
+      // shows the picture as it is on disk NOW instead of the original bytes.
+      tab.entry.base64 = payload.base64;
+      tab.entry.mimeType = payload.mimeType;
+      tab.handle?.updateImage?.(payload.mimeType, payload.base64);
+    }
   });
 }
 
@@ -1059,6 +1194,17 @@ function removeTab(tab: ViewTab): void {
   const index = tabs.indexOf(tab);
   if (index === -1) return;
   tabs.splice(index, 1);
+
+  // Leave the 500 ms refresh thread (src/fileRefresh.ts) BEFORE the viewer is
+  // disposed. A MARKDOWN or IMAGE tab owns the registration for its panel, so
+  // this is the only place that can cancel it - a text tab's subscription
+  // belongs to the surface being closed just below, which cancels its own.
+  // Ordering matters: a tick already in flight must not be handed a panel whose
+  // element is about to be removed from the document.
+  if (tab.unsubscribeRefresh) {
+    tab.unsubscribeRefresh();
+    tab.unsubscribeRefresh = undefined;
+  }
 
   // A viewer that closed itself has already been disposed and cleared its
   // handle; one that did not is disposed here. Either way, only one close runs.
@@ -1112,6 +1258,13 @@ const vimViewByModel = new Map<string, boolean>();
  */
 function destroyViewSpace(): void {
   for (const tab of tabs.slice()) {
+    // Cancel this tab's own refresh registration BEFORE its panel goes away.
+    // destroyViewSpace runs on a MODEL SWITCH, so the model being left behind
+    // must not keep reading its files twice a second in the background.
+    if (tab.unsubscribeRefresh) {
+      tab.unsubscribeRefresh();
+      tab.unsubscribeRefresh = undefined;
+    }
     const handle = tab.handle;
     tab.handle = null;
     if (handle) handle.close();
@@ -1121,6 +1274,11 @@ function destroyViewSpace(): void {
   tabs.length = 0;
   activeKey = null;
   widthPx = 0;
+
+  // The area this thread was serving no longer has any tab of its own, so the
+  // 500 ms refresh thread is destroyed with it. The INCOMING model starts it
+  // again the next time it reveals the area (see show()).
+  setFileRefreshActive(false);
 
   if (rootEl) {
     rootEl.classList.add('hidden');
@@ -1187,6 +1345,13 @@ export function closeViewSpace(): void {
   // directly instead of walking requestClose and its discard prompt once per
   // dirty buffer. Every viewer is closed, so no Monaco model or listener leaks.
   for (const tab of tabs.slice()) {
+    // Drop this tab's refresh registration first, for the same reason
+    // removeTab does: a MARKDOWN or IMAGE tab owns its own subscription, and a
+    // tick must never be handed a panel that is about to leave the document.
+    if (tab.unsubscribeRefresh) {
+      tab.unsubscribeRefresh();
+      tab.unsubscribeRefresh = undefined;
+    }
     const handle = tab.handle;
     tab.handle = null;
     if (handle) handle.close();
@@ -1195,6 +1360,11 @@ export function closeViewSpace(): void {
   }
   tabs.length = 0;
   activeKey = null;
+  // CLOSING the area destroys the 500 ms refresh thread, exactly as emptying
+  // it does. This is the header's × button and the working-directory change
+  // path, so the thread must stop here even though hideIfEmpty() would also
+  // clear the flag: keeping it explicit makes the teardown readable on its own.
+  setFileRefreshActive(false);
   hideIfEmpty();
 }
 

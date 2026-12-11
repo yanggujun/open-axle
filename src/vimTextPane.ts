@@ -75,6 +75,11 @@ import type { HighlightToken } from './vimHighlight';
 // markup: src/fileEditor.ts builds its own <svg> from the same two constants,
 // so the vim dialog draws the identical mark instead of a lookalike.
 import { MAXIMIZE_PATHS, RESTORE_PATHS } from './icons';
+// The 500 ms refresh thread (src/fileRefresh.ts). This pane registers ITSELF,
+// exactly like the Monaco editor it replaces, so a tab - and the floating
+// dialog that tab toggles into - picks up a file changed on disk without the
+// view space having to wire anything per surface.
+import { registerRefreshTarget } from './fileRefresh';
 
 // The vim logo artwork now lives with every other SVG icon in src/icons.ts;
 // it is re-exported here so existing importers of this module keep working.
@@ -152,6 +157,25 @@ export interface VimTextPaneHandle {
   getSavedContent: () => string;
   /** Adopt a text another surface persisted for the same file. */
   markSaved: (content: string) => void;
+  /**
+   * Adopt bytes that were just read BACK FROM DISK for this same file.
+   *
+   * The receiving end of the 500 ms refresh thread (src/fileRefresh.ts), and
+   * the vim counterpart of FileEditorHandle.reloadFromDisk.
+   *
+   * Unlike markSaved - which adopts a save made by another surface and is
+   * therefore allowed to override what the user has typed - this call refuses
+   * to touch a DIRTY buffer: the bytes on disk are not a newer version of the
+   * user's work, and overwriting them would silently destroy edits.
+   *
+   * The incoming text is compared in its NORMALISED (LF) form, because the
+   * engine's buffer is always LF internally while the file may be CRLF;
+   * comparing the raw strings would report a change on every single tick for
+   * any Windows-line-ended file.
+   *
+   * Does nothing once the pane has been disposed.
+   */
+  reloadFromDisk: (content: string) => void;
   /** Focus the buffer so keystrokes reach the engine. */
   focus: () => void;
 }
@@ -437,6 +461,15 @@ export function openVimTextPane(options: VimTextPaneOptions): VimTextPaneHandle 
   const highlightOn = languageId.length > 0 && isHighlightAvailable();
 
   let disposed = false;
+  /**
+   * Teardown thunk of this pane's registration with the 500 ms refresh thread
+   * (src/fileRefresh.ts), or null while it is not registered.
+   *
+   * Kept per instance so dispose() can cancel exactly this pane's subscription:
+   * a toggled-away tab must not keep receiving disk reads twice a second and
+   * try to write them into an abandoned engine.
+   */
+  let unsubscribeRefresh: (() => void) | null = null;
   // Maximize / restore state for the FLOATING dialog's header toggle. The vim
   // pane used to insert only a flexible spacer here, so toggling a view-space
   // tab into the modal dialog in vim mode silently lost the maximize control
@@ -1529,8 +1562,13 @@ export function openVimTextPane(options: VimTextPaneOptions): VimTextPaneHandle 
     // payload instead would leave a CRLF file permanently dirty.
     getText: () => view.getText(),
     getPayloadText: () => (eol === '\n' ? view.getText() : view.getLines().join(eol)),
+    // Adopt a text another surface persisted (markSaved) or one read back
+    // from disk (reloadFromDisk). The previous `readOnly` guard is gone on
+    // purpose: a VIEW-ONLY pane is a legitimate destination for the 500 ms
+    // refresh thread, which must be able to show a file that changed on disk
+    // while it is being read. A read-only pane has no save path, so markSaved
+    // is the only other caller and it is unreachable for one.
     setText: (text) => {
-      if (readOnly) return;
       if (view.getText() !== text) view.setText(text);
       renderLines();
     },
@@ -1650,6 +1688,14 @@ export function openVimTextPane(options: VimTextPaneOptions): VimTextPaneHandle 
     if (resizeObserver) {
       resizeObserver.disconnect();
       resizeObserver = null;
+    }
+    // Leave the 500 ms refresh thread (src/fileRefresh.ts) BEFORE the element
+    // goes away: a tick already in flight must not be handed a buffer whose
+    // engine has been abandoned, and the registration would otherwise outlive
+    // the pane that asked for it.
+    if (unsubscribeRefresh) {
+      unsubscribeRefresh();
+      unsubscribeRefresh = null;
     }
     root.remove();
     try {
@@ -1959,8 +2005,70 @@ export function openVimTextPane(options: VimTextPaneOptions): VimTextPaneHandle 
       if (disposed || !saves) return;
       saves.markSaved(normalize(content ?? ''));
     },
+    // The receiving end of the 500 ms refresh thread (src/fileRefresh.ts).
+    //
+    // The guards mirror FileEditorHandle.reloadFromDisk: a disposed pane, a
+    // save in flight and a DIRTY buffer each mean the file on disk is not a
+    // newer version of what should be on screen, so the call returns without
+    // touching anything.
+    //
+    // The change test is made on the NORMALISED text. The engine's buffer is
+    // LF internally (src/vimView.ts splits on '\n') while `content` arrives with
+    // the file's own line endings, so comparing the raw strings would report a
+    // difference on every tick for any CRLF file and repaint the pane - caret
+    // and all - twice a second for no reason.
+    //
+    // When it does fire, the CURSOR and the SCROLL OFFSET are captured first
+    // and restored afterwards: setText() replaces the whole buffer, which
+    // resets the engine's cursor and repaints from the top. Without the restore
+    // a file that changed elsewhere would yank the reader back to line 1, and
+    // the whole point of this refresh is to stay unobtrusive.
+    reloadFromDisk: (content: string) => {
+      if (disposed || !saves) return;
+      if (saves.isSaving()) return;
+      if (saves.isDirty()) return;
+
+      const next = normalize(content ?? '');
+      if (view.getText() === next) return;
+
+      const cursor = view.getCursor();
+      const scrollTop = scroller.scrollTop;
+      const scrollLeft = scroller.scrollLeft;
+
+      // markSaved moves the buffer AND the baseline in one step, so the dirty
+      // comparison never runs with the new text measured against the old
+      // baseline - which would light up the unsaved marker for a frame.
+      saves.markSaved(next);
+
+      view.setCursor(cursor);
+      scroller.scrollTop = scrollTop;
+      scroller.scrollLeft = scrollLeft;
+      refresh();
+    },
     focus: () => surface.focus()
   };
+
+  // Join the 500 ms refresh thread, exactly like the Monaco editor does
+  // (src/fileEditor.ts). Registering HERE is what keeps the view space free of
+  // per-surface wiring and, more importantly, what covers the floating dialog
+  // a tab toggles into: openModal hands back no handle, so nothing outside this
+  // module could ever cancel the subscription again.
+  const unsubscribeRefreshThunk = registerRefreshTarget({
+    filePath: options.filePath,
+    kind: 'text',
+    skip: () => {
+      if (disposed || !saves) {
+        return true;
+      }
+      return saves.isSaving() || saves.isDirty();
+    },
+    apply: (payload) => {
+      if (typeof payload.content === 'string') {
+        handle.reloadFromDisk(payload.content);
+      }
+    }
+  });
+  unsubscribeRefresh = unsubscribeRefreshThunk;
 
   // Measure the pane before the first paint, so the very first CTRL-D /
   // CTRL-U already pages by the real window height instead of the engine's
