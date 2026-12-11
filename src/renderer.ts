@@ -46,7 +46,7 @@ import {
 } from './attachment';
 import { renderDiffInto } from './diffView';
 
-import { UP_ARROW_SVG, DOWN_ARROW_SVG, DOUBLE_UP_ARROW_SVG, SEND_ARROW_SVG, STOP_SVG, ICON_SKILLS, ICON_RELOAD, ICON_CLEAR, SCROLL_FIRST_ARROW_SVG, SCROLL_LAST_ARROW_SVG, appIconDataUrl } from './icons';
+import { UP_ARROW_SVG, DOWN_ARROW_SVG, DOUBLE_UP_ARROW_SVG, SEND_ARROW_SVG, STOP_SVG, ICON_SKILLS, ICON_RELOAD, ICON_CLEAR, ICON_COLLAPSE_ALL, SCROLL_FIRST_ARROW_SVG, SCROLL_LAST_ARROW_SVG, appIconDataUrl } from './icons';
 /**
  * Destination for a 'Save' action taken from the chat log or an image preview:
  * the folder pointed at by the HIGHLIGHT in the Files tab, expressed the way the
@@ -1387,6 +1387,19 @@ function buildWorkspace(model: ModelConfig): Workspace {
   btnClear.innerHTML = ICON_CLEAR;
   btnClear.title = 'Clear the chat log';
 
+  // 'Collapse all' button: folds every finished turn in the chat log into a
+  // one-line summary. It sits immediately LEFT of the destructive Clear button,
+  // because both act on the whole log while clear is the one that destroys it.
+  // The button reuses the per-message collapse toggles instead of touching the
+  // DOM itself, so there is a single implementation of the folding logic (see
+  // the handler below). It is collapse-only: already-folded turns are left
+  // untouched, and there is no expand-all counterpart.
+  const btnCollapseAll = document.createElement('button');
+  btnCollapseAll.type = 'button';
+  btnCollapseAll.className = 'tool-btn';
+  btnCollapseAll.innerHTML = ICON_COLLAPSE_ALL;
+  btnCollapseAll.title = 'Collapse all conversations';
+
   // The current-directory label is no longer displayed (the working directory
   // is shown in the right-dock Files tab), but the element is kept so
   // ws.dirLabel.textContent assignments elsewhere still work.
@@ -1497,6 +1510,7 @@ function buildWorkspace(model: ModelConfig): Workspace {
   inputTools.appendChild(prevResp.button);
   inputTools.appendChild(btnSkills);
   inputTools.appendChild(btnReload);
+  inputTools.appendChild(btnCollapseAll);
   inputTools.appendChild(btnClear);
   inputTools.appendChild(dirLabel); // kept in the DOM, hidden by CSS
 
@@ -1961,6 +1975,26 @@ function buildWorkspace(model: ModelConfig): Workspace {
     // the tab's refresh(), which reloads ONLY while that tab is visible - so
     // this is a no-op when another dock tab (or no tab) is active.
     refreshRightTab(SESSIONS_TAB_ID);
+  });
+
+  // 'Collapse all' handler. It does NOT touch the DOM structure itself: every
+  // finished turn already owns a .message-shrink-btn whose click handler owns
+  // that turn's collapse state (the collapsed set and its note). Driving those
+  // buttons keeps a single implementation of the folding logic and cannot
+  // leave a stale 'N messages collapsed' note behind.
+  btnCollapseAll.addEventListener('click', () => {
+    const toggles = Array.from(
+      chatLog.querySelectorAll('.message-shrink-btn')
+    ) as HTMLButtonElement[];
+
+    // Collapse-only: every turn that is still EXPANDED (glyph '\u2212', see
+    // attachShrinkButtonTo) is folded. Turns already folded ('+') are skipped
+    // because clicking their toggle would flip them back OPEN instead.
+    for (const b of toggles) {
+      if (b.textContent === '\u2212') {
+        b.click();
+      }
+    }
   });
 
   // The 'Change Dir' flow was moved to the right-dock 'Files' tab; its

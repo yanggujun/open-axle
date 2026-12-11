@@ -493,6 +493,20 @@ export const ICON_CLEAR =
   '<path d="M13.1 13.1 L6.8 20.8"/>' +
   '</svg>';
 
+/**
+ * 'Collapse all conversations' tool button glyph: a double chevron pointing UP
+ * above a base line, i.e. every turn folds up toward the top of the log (see
+ * buildWorkspace in src/renderer.ts). The button is collapse-only: it folds
+ * every expanded turn and leaves already-folded ones alone.
+ */
+export const ICON_COLLAPSE_ALL =
+  '<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false" ' +
+  'fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">' +
+  '<path d="M4 19.5 H20"/>' +
+  '<path d="M6.5 13.5 L12 8 L17.5 13.5"/>' +
+  '<path d="M6.5 9 L12 3.5 L17.5 9"/>' +
+  '</svg>';
+
 /** Double chevron pointing down: 'jump to the first message'. */
 export const SCROLL_FIRST_ARROW_SVG =
   '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"' +
