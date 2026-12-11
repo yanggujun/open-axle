@@ -356,46 +356,17 @@ export function buildPathBox(options: PathBoxOptions = {}): PathBoxHandle {
 
   // ---- Search ----
   /**
-   * True when `child` lives inside `dir` (or IS `dir`).
-   *
-   * Both separators are normalised to '/', a trailing slash is trimmed and the
-   * comparison is case-insensitive: Windows paths differ in case while POSIX
-   * ones do not, and being lenient here can only ever search a slightly larger
-   * tree, never a wrong one. A trailing '/' on `dir` is what pins the test to a
-   * real path boundary, so '/work/app' does not swallow '/work/application'.
-   */
-  const isInsideDir = (child: string, dir: string): boolean => {
-    const norm = (value: string): string => {
-      let out = value.replace(/\\/g, '/');
-      while (out.length > 1 && out.charAt(out.length - 1) === '/') {
-        out = out.slice(0, out.length - 1);
-      }
-      return out.toLowerCase();
-    };
-    const c = norm(child);
-    const d = norm(dir);
-    if (!c || !d) return false;
-    if (c === d) return true;
-    const prefix = d.charAt(d.length - 1) === '/' ? d : d + '/';
-    return c.indexOf(prefix) === 0;
-  };
-
-  /**
    * Directory the query runs against.
    *
-   * The host's answer wins when it supplied one. Otherwise the scope is the
-   * ACTIVE MODEL'S WORKING DIRECTORY - the project the user is working in -
-   * whenever the open file lives inside it, because searching only the file's
-   * own folder hid every match in a sibling directory (the reason a query found
-   * some hits and silently missed the rest).
+   * The host's searchBaseDir answer still wins when a host supplied one.
+   * Otherwise the query ALWAYS runs against the active model's WORKING
+   * DIRECTORY - local or remote - regardless of where the open file lives, so
+   * files in a PARENT or SIBLING directory of the open file are found too.
    *
-   * The file's own parent directory is the fallback for a file OUTSIDE that
-   * workspace (a log in a temp folder, a file from another project): walking a
-   * whole unrelated tree there would only add noise to a query that cannot
-   * match anything in it anyway. With no file open at all, the working
-   * directory is used directly. A remote working directory arrives as an
-   * ssh:// path, which is exactly what the main process needs to pick its
-   * remote find.
+   * The open file's own folder is only a last-resort fallback, used when no
+   * working directory can be resolved at all (bridge not ready, or no model).
+   * A remote working directory arrives as an ssh:// path, which is exactly
+   * what the main process needs to pick its remote find.
    */
   const resolveBaseDir = async (): Promise<string> => {
     if (options.searchBaseDir) {
@@ -422,14 +393,18 @@ export function buildPathBox(options: PathBoxOptions = {}): PathBoxHandle {
       }
     }
 
-    // The open file is inside the project: search the PROJECT, not its folder.
-    if (workspaceDir && (!currentPath || isInsideDir(currentPath, workspaceDir))) {
+    // Search the active model's WORKING DIRECTORY, always - local or remote -
+    // regardless of where the currently open file lives. The working dir IS the
+    // project the user is working in, so a query must reach EVERY file inside
+    // it, including ones in a parent or sibling directory of the open file.
+    // Scoping the walk to the open file's own folder hid exactly those matches.
+    if (workspaceDir) {
       return workspaceDir;
     }
-    // The open file is outside the project: stay in its neighbourhood.
+    // No working directory could be resolved (bridge not ready / no model):
+    // fall back to the open file's own folder, then to nothing.
     if (currentPath) return parentDirOf(currentPath);
-    // Nothing open: whatever working directory the model reports.
-    return workspaceDir;
+    return '';
   };
 
   /** Run the query currently in the field and paint the matches. */
