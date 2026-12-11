@@ -1368,6 +1368,29 @@
   padding-right: 40px;
 }
 
+/* ---- Per-platform clearance for the collapsed dock's extend button ----
+   .right-expand is `position: fixed`, pinned at a DIFFERENT `right:` offset per
+   platform in src/styles.css (base 6px, Linux 42px, Win32 148px) so it clears
+   the native window controls. The single 40px reserve above only cleared the
+   base 6px-34px band; on Linux and Win32 the floating button sits further in
+   and painted OVER the last action button(s) of this header, so those buttons
+   could not be clicked. Each value below is that offset + the button's 28px
+   width + a 6px gap, so the actions always end just clear of the button no
+   matter which platform draws it. The extra `.platform-*` class raises the
+   specificity so these win over the base rule above, and the reserve applies
+   ONLY while #right-workspace carries `.collapsed` (an expanded dock owns that
+   region itself and draws no floating button there). This is the same
+   `:has(~ #right-workspace.collapsed)` sibling test as the base rule, kept in
+   step here so the two never disagree. Resizing the view-space only changes its
+   width, not this padding, so the clearance holds at every width. */
+.platform-linux #view-space:has(~ #right-workspace.collapsed) .view-space-header {
+  padding-right: 76px;
+}
+
+.platform-win32 #view-space:has(~ #right-workspace.collapsed) .view-space-header {
+  padding-right: 182px;
+}
+
 /* Tab strip: mirrors `.right-dock-header > .right-tabs` in src/styles.css -
    `align-items: flex-end` so the tabs sit ON the bar's bottom border, and NO
    height, so the strip is sized by its tabs and never stretches them.
