@@ -74,9 +74,46 @@ export function openHtmlPreview(opts: HtmlPreviewOptions): void {
   maxBtn.className = 'html-preview-max';
   let maximized = false;
 
+  // ---- Drag-to-move state (see onHeaderMouseDown / onMoveMove) ----
+  // Last top-left and size the user dragged the dialog to, in VIEWPORT px, plus
+  // a "has a position" flag so an untouched dialog keeps its flex-CENTRED
+  // default instead of snapping to 0/0. moveOffset is the pointer's offset
+  // inside the bar; headerDragMoved marks a drag that actually displaced the
+  // dialog so its trailing double-click does not also toggle maximize.
+  let userLeft = 0;
+  let userTop = 0;
+  let userWidth = 0;
+  let userHeight = 0;
+  let hasUserPos = false;
+  let moveOffsetX = 0;
+  let moveOffsetY = 0;
+  let headerDragMoved = false;
+
   const onToggleMaximize = (): void => {
     maximized = !maximized;
     dialog.classList.toggle('maximized', maximized);
+
+    // A dragged inline position/size would beat the stylesheet's .maximized
+    // geometry, so both are dropped while pinned and re-applied on restore,
+    // putting the dialog back exactly where the user moved/resized it.
+    if (maximized) {
+      dialog.style.position = '';
+      dialog.style.margin = '';
+      dialog.style.left = '';
+      dialog.style.top = '';
+      dialog.style.width = '';
+      dialog.style.height = '';
+    } else if (hasUserPos) {
+      dialog.style.position = 'fixed';
+      dialog.style.margin = '0';
+      dialog.style.left = userLeft + 'px';
+      dialog.style.top = userTop + 'px';
+      if (userWidth > 0 && userHeight > 0) {
+        dialog.style.width = userWidth + 'px';
+        dialog.style.height = userHeight + 'px';
+      }
+    }
+
     maxBtn.replaceChildren(buildIcon(maximized ? RESTORE_PATHS : MAXIMIZE_PATHS));
     const label = maximized ? 'Restore size' : 'Maximize to screen';
     maxBtn.title = label;
@@ -89,6 +126,90 @@ export function openHtmlPreview(opts: HtmlPreviewOptions): void {
   maxBtn.setAttribute('aria-label', 'Maximize to screen');
   maxBtn.setAttribute('aria-pressed', 'false');
   maxBtn.addEventListener('click', onToggleMaximize);
+
+  // Double-click anywhere on the title bar toggles maximize / restore, the way
+  // a native window title bar behaves - matching the code editor dialog. A
+  // double-click that lands on one of the header's buttons (maximize, close)
+  // is IGNORED so those buttons keep their own click semantics.
+  const onHeaderDoubleClick = (e: MouseEvent): void => {
+    if (e.target instanceof Element && e.target.closest('button')) return;
+    // A double-click that followed an actual drag must not also toggle; reset
+    // the flag so the NEXT clean double-click toggles normally.
+    if (headerDragMoved) {
+      headerDragMoved = false;
+      return;
+    }
+    onToggleMaximize();
+  };
+  header.addEventListener('dblclick', onHeaderDoubleClick);
+
+  // ---- Drag to move ----
+  // Pressing the title bar and dragging MOVES the dialog inside the app's main
+  // work area, like a native window title bar. Only the non-maximized dialog
+  // moves; a maximized box is pinned by the stylesheet.
+  const headerBandTop = (): number => {
+    const raw = getComputedStyle(document.documentElement).getPropertyValue('--app-header-height');
+    const px = parseFloat(raw);
+    return Number.isFinite(px) ? px : 0;
+  };
+
+  const onHeaderMouseDown = (e: MouseEvent): void => {
+    if (maximized || e.button !== 0) return;
+    // Let the header's own controls (maximize, close) keep their click/drag
+    // behaviour instead of starting a window move.
+    if (e.target instanceof Element && e.target.closest('button, input, a')) return;
+
+    const rect = dialog.getBoundingClientRect();
+    moveOffsetX = e.clientX - rect.left;
+    moveOffsetY = e.clientY - rect.top;
+    userLeft = rect.left;
+    userTop = rect.top;
+    headerDragMoved = false;
+
+    dialog.classList.add('moving');
+    document.body.style.userSelect = 'none';
+    window.addEventListener('mousemove', onMoveMove);
+    window.addEventListener('mouseup', onMoveEnd);
+    e.preventDefault();
+  };
+
+  const onMoveMove = (e: MouseEvent): void => {
+    const w = dialog.offsetWidth;
+    const h = dialog.offsetHeight;
+    const bandTop = headerBandTop();
+
+    const maxLeft = Math.max(0, window.innerWidth - w);
+    const maxTop = Math.max(bandTop, window.innerHeight - h);
+    let left = e.clientX - moveOffsetX;
+    let top = e.clientY - moveOffsetY;
+    left = Math.min(Math.max(left, 0), maxLeft);
+    top = Math.min(Math.max(top, bandTop), maxTop);
+
+    userLeft = Math.round(left);
+    userTop = Math.round(top);
+    userWidth = w;
+    userHeight = h;
+    hasUserPos = true;
+    headerDragMoved = true;
+
+    // Switch from the flex-CENTRED default to an explicit fixed position, pinning
+    // the measured size so converting to fixed positioning does not resize it.
+    dialog.style.position = 'fixed';
+    dialog.style.margin = '0';
+    dialog.style.width = w + 'px';
+    dialog.style.height = h + 'px';
+    dialog.style.left = userLeft + 'px';
+    dialog.style.top = userTop + 'px';
+  };
+
+  const onMoveEnd = (): void => {
+    dialog.classList.remove('moving');
+    document.body.style.userSelect = '';
+    window.removeEventListener('mousemove', onMoveMove);
+    window.removeEventListener('mouseup', onMoveEnd);
+  };
+
+  header.addEventListener('mousedown', onHeaderMouseDown);
 
   const closeBtn = document.createElement('button');
   closeBtn.type = 'button';
@@ -154,6 +275,11 @@ export function openHtmlPreview(opts: HtmlPreviewOptions): void {
 
   const dispose = (): void => {
     window.removeEventListener('keydown', onKey, true);
+    header.removeEventListener('dblclick', onHeaderDoubleClick);
+    header.removeEventListener('mousedown', onHeaderMouseDown);
+    window.removeEventListener('mousemove', onMoveMove);
+    window.removeEventListener('mouseup', onMoveEnd);
+    document.body.style.userSelect = '';
     if (objectUrl) {
       URL.revokeObjectURL(objectUrl);
       objectUrl = null;

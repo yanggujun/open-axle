@@ -453,6 +453,23 @@ export function openFileEditor(options: FileEditorOptions): FileEditorHandle {
   let dragOffsetX = 0;
   let dragOffsetY = 0;
 
+  // ---- Drag to move ----
+  // Last top-left the user dragged the dialog to, in VIEWPORT px. Remembered so
+  // a restore from maximized puts the dialog back where the user left it.
+  // hasUserPos stays false until the first move, so an untouched dialog keeps
+  // its flex-CENTRED position instead of snapping to 0/0.
+  let userLeft = 0;
+  let userTop = 0;
+  let hasUserPos = false;
+
+  // Active drag-to-move gesture state (see onHeaderMouseDown).
+  let moveOffsetX = 0;
+  let moveOffsetY = 0;
+  // Set while a title-bar drag actually displaced the dialog, so the trailing
+  // double-click does not ALSO toggle maximize (two quick drags would
+  // otherwise maximise the window under the user).
+  let headerDragMoved = false;
+
   // The dirty flag, the change notification and the close-while-dirty prompt
   // are owned by createSaveController (src/surfaceCommon.ts), shared with the
   // vim pane. The controller is built below, once setStatus exists.
@@ -521,12 +538,16 @@ export function openFileEditor(options: FileEditorOptions): FileEditorHandle {
     window.removeEventListener('keydown', onKeyDown, true);
     overlay.removeEventListener('mousedown', onOverlayMouseDown);
     maxBtn.removeEventListener('click', onToggleMaximize);
+    header.removeEventListener('dblclick', onHeaderDoubleClick);
     // Drag listeners live on window while a gesture is active, so they are
     // detached here too: closing mid-drag must not leave a handler pointing at
     // a removed dialog. Removing absent listeners is a no-op.
     resizeGrip.removeEventListener('mousedown', onGripMouseDown);
+    header.removeEventListener('mousedown', onHeaderMouseDown);
     window.removeEventListener('mousemove', onDragMove);
     window.removeEventListener('mouseup', onDragEnd);
+    window.removeEventListener('mousemove', onMoveMove);
+    window.removeEventListener('mouseup', onMoveEnd);
     // An interrupted drag may still have text selection suppressed.
     document.body.style.userSelect = '';
     changeSub.dispose();
@@ -601,6 +622,89 @@ export function openFileEditor(options: FileEditorOptions): FileEditorHandle {
     editor.layout();
   }
 
+  // ---- Drag to move ----
+  // Pressing the title bar and dragging MOVES the dialog inside the app's main
+  // work area, like a native window title bar. Only the floating, non-maximized
+  // dialog moves: a maximized box is pinned by the stylesheet, and an embedded
+  // instance has no header at all.
+
+  // The top edge of the work area: the app's header band (model tab bar + dock
+  // header), published as --app-header-height by src/renderer.ts. Keeps a
+  // dragged dialog from sliding up under the native window controls.
+  function headerBandTop(): number {
+    const raw = getComputedStyle(document.documentElement).getPropertyValue('--app-header-height');
+    const px = parseFloat(raw);
+    return Number.isFinite(px) ? px : 0;
+  }
+
+  function onHeaderMouseDown(e: MouseEvent): void {
+    if (closed || maximized || e.button !== 0) return;
+    // Let the header's own controls (maximize, close) and any interactive child
+    // keep their normal click/drag behaviour instead of starting a window move.
+    if (e.target instanceof Element && e.target.closest('button, input, a, .path-box')) return;
+
+    // Capture the dialog's CURRENT box before switching to fixed positioning,
+    // so the first move does not jump: the default dialog is flex-CENTRED, and
+    // pinning it needs an explicit left/top derived from that same rect.
+    const rect = dialog.getBoundingClientRect();
+    moveOffsetX = e.clientX - rect.left;
+    moveOffsetY = e.clientY - rect.top;
+    userLeft = rect.left;
+    userTop = rect.top;
+    headerDragMoved = false;
+
+    dialog.classList.add('moving');
+    document.body.style.userSelect = 'none';
+    window.addEventListener('mousemove', onMoveMove);
+    window.addEventListener('mouseup', onMoveEnd);
+    e.preventDefault();
+  }
+
+  function onMoveMove(e: MouseEvent): void {
+    if (closed) return;
+    const w = dialog.offsetWidth;
+    const h = dialog.offsetHeight;
+    const bandTop = headerBandTop();
+
+    // Desired top-left from the pointer, then clamped so the dialog stays
+    // inside the app's main work area: below the header band and within the
+    // window on the right/bottom. The width is kept fully on screen so the
+    // close / maximize buttons never leave the viewport.
+    const maxLeft = Math.max(0, window.innerWidth - w);
+    const maxTop = Math.max(bandTop, window.innerHeight - h);
+    let left = e.clientX - moveOffsetX;
+    let top = e.clientY - moveOffsetY;
+    left = Math.min(Math.max(left, 0), maxLeft);
+    top = Math.min(Math.max(top, bandTop), maxTop);
+
+    userLeft = Math.round(left);
+    userTop = Math.round(top);
+    hasUserPos = true;
+    headerDragMoved = true;
+
+    // Switch from the flex-CENTRED default to an explicit fixed position. The
+    // measured width/height are pinned too, so converting the box into fixed
+    // positioning does not resize it.
+    dialog.style.position = 'fixed';
+    dialog.style.margin = '0';
+    dialog.style.width = w + 'px';
+    dialog.style.height = h + 'px';
+    dialog.style.left = userLeft + 'px';
+    dialog.style.top = userTop + 'px';
+    userWidth = w;
+    userHeight = h;
+  }
+
+  function onMoveEnd(): void {
+    if (closed) return;
+    dialog.classList.remove('moving');
+    document.body.style.userSelect = '';
+    window.removeEventListener('mousemove', onMoveMove);
+    window.removeEventListener('mouseup', onMoveEnd);
+    // One explicit re-measure after the move settles.
+    editor.layout();
+  }
+
   // Pin the dialog to the work area and back. The stylesheet owns both
   // geometries (.file-editor vs .file-editor.maximized); this handler only
   // flips the class and keeps the button describing what a click does next.
@@ -608,15 +712,27 @@ export function openFileEditor(options: FileEditorOptions): FileEditorHandle {
     maximized = !maximized;
     dialog.classList.toggle('maximized', maximized);
 
-    // A dragged inline size would beat the stylesheet's .maximized geometry,
-    // so it is dropped while pinned and re-applied on restore, putting the
-    // dialog back exactly where the user left it.
+    // A dragged inline size OR position would beat the stylesheet's
+    // .maximized geometry, so both are dropped while pinned and re-applied on
+    // restore, putting the dialog back exactly where the user left it.
     if (maximized) {
+      dialog.style.position = '';
+      dialog.style.margin = '';
       dialog.style.width = '';
       dialog.style.height = '';
-    } else if (userWidth > 0 && userHeight > 0) {
-      dialog.style.width = userWidth + 'px';
-      dialog.style.height = userHeight + 'px';
+      dialog.style.left = '';
+      dialog.style.top = '';
+    } else {
+      if (userWidth > 0 && userHeight > 0) {
+        dialog.style.width = userWidth + 'px';
+        dialog.style.height = userHeight + 'px';
+      }
+      if (hasUserPos) {
+        dialog.style.position = 'fixed';
+        dialog.style.margin = '0';
+        dialog.style.left = userLeft + 'px';
+        dialog.style.top = userTop + 'px';
+      }
     }
 
     maxBtn.textContent = '';
@@ -640,6 +756,26 @@ export function openFileEditor(options: FileEditorOptions): FileEditorHandle {
 
   function onOverlayMouseDown(e: MouseEvent): void {
     if (e.target === overlay) requestClose();
+  }
+
+  // Double-click anywhere on the title bar toggles maximize / restore, the way
+  // a native window title bar behaves. A double-click that lands on one of the
+  // header's buttons (maximize, close) is IGNORED so those buttons keep their
+  // own click semantics - the browser fires their single click first, and a
+  // second toggle here would fight it. Embedded instances never reach this
+  // handler: they have no header and no maximize control (see the `!embedded`
+  // guards below).
+  function onHeaderDoubleClick(e: MouseEvent): void {
+    if (closed) return;
+    if (e.target instanceof Element && e.target.closest('button')) return;
+    // A double-click that followed an actual drag must not also toggle: moving
+    // the window and maximizing it in one gesture would be surprising. Reset
+    // the flag so the NEXT clean double-click toggles normally.
+    if (headerDragMoved) {
+      headerDragMoved = false;
+      return;
+    }
+    onToggleMaximize();
   }
 
   // ---- Save ----
@@ -668,6 +804,8 @@ export function openFileEditor(options: FileEditorOptions): FileEditorHandle {
     maxBtn.setAttribute('aria-label', 'Maximize to screen');
     maxBtn.setAttribute('aria-pressed', 'false');
     maxBtn.addEventListener('click', onToggleMaximize);
+    header.addEventListener('dblclick', onHeaderDoubleClick);
+    header.addEventListener('mousedown', onHeaderMouseDown);
     overlay.addEventListener('mousedown', onOverlayMouseDown);
     resizeGrip.addEventListener('mousedown', onGripMouseDown);
     window.addEventListener('keydown', onKeyDown, true);

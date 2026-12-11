@@ -3719,6 +3719,43 @@ async function init(): Promise<void> {
     });
   });
 
+  // Publish the height of the app's TOP HEADER BAND (the model tab bar on the
+  // left and the dock header on the right) as --app-header-height on :root.
+  //
+  // A maximized dialog (file editor, image viewer, HTML preview) is appended to
+  // document.body inside a fixed overlay. The native window controls
+  // (min/max/close) are painted ABOVE the renderer inside that band, so a
+  // dialog that stretched to the top of the viewport would cover #tab-bar and
+  // .right-dock-header - and the OS window buttons would sit on top of the
+  // dialog's own close/max buttons. The `.maximized` rules start every dialog
+  // BELOW this band, so measuring it once from the rendered rects (display:none
+  // counts as 0) and re-measuring on resize and on either strip changing size
+  // (tabs populated, platform class applied) keeps that offset exact.
+  const syncAppHeaderHeight = (): void => {
+    const strips = [
+      document.getElementById('tab-bar'),
+      document.querySelector('.right-dock-header') as HTMLElement | null
+    ];
+    let bottom = 0;
+    for (const el of strips) {
+      if (!el) continue;
+      const rect = el.getBoundingClientRect();
+      if (rect.height > 0 && rect.bottom > bottom) {
+        bottom = rect.bottom;
+      }
+    }
+    document.documentElement.style.setProperty('--app-header-height', Math.round(bottom) + 'px');
+  };
+  syncAppHeaderHeight();
+  window.addEventListener('resize', syncAppHeaderHeight);
+  if (typeof ResizeObserver !== 'undefined') {
+    const headerObserver = new ResizeObserver(() => syncAppHeaderHeight());
+    const modelBar = document.getElementById('tab-bar');
+    const dockBar = document.querySelector('.right-dock-header');
+    if (modelBar) headerObserver.observe(modelBar);
+    if (dockBar) headerObserver.observe(dockBar);
+  }
+
   // Fetch ACTIVE models (for tabs) and ALL models (for the reopen menu).
   try {
     models = await window.axle.getActiveModels();

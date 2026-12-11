@@ -734,9 +734,28 @@
    inset does the stretching. src/fileEditor.ts toggles this class from the
    header's maximize button; Monaco re-lays out on its own because the editor
    is created with automaticLayout: true. */
+/* Maximized state: fill the work area BELOW the app's top header band.
+
+   The dialog lives in a body-appended overlay (z-index 10000) and stretches
+   across the viewport. Left/right/bottom keep the usual 8px gutter. The TOP
+   edge must NOT start at the window top: the model tab bar (#tab-bar) and the
+   dock header (.right-dock-header) occupy that band, and the native window
+   controls (min/max/close) are painted ABOVE the renderer inside it. Nothing
+   in the page can paint over those OS buttons, so a dialog that reached the
+   top would cover both header strips and its own close/max buttons would sit
+   under the window buttons.
+
+   --app-header-height is published from src/renderer.ts (syncAppHeaderHeight)
+   as the bottom edge of that band and re-measured on resize and whenever the
+   strips change size, so the dialog starts exactly below it. 41px is the
+   fallback until the first measurement lands. This also clears the macOS
+   top-left traffic lights, so no per-platform override is needed. */
 .file-editor.maximized {
   position: fixed;
-  inset: 8px;
+  top: var(--app-header-height, 41px);
+  left: 8px;
+  bottom: 8px;
+  right: 8px;
   width: auto;
   height: auto;
   max-width: none;
@@ -753,6 +772,18 @@
   padding: 5px 14px;
   background-color: #2d2d30;
   border-bottom: 1px solid #444;
+  /* The bar is a drag handle: press-and-drag MOVES the dialog (see
+     onHeaderMouseDown in src/fileEditor.ts), and a double-click toggles
+     maximize / restore (onHeaderDoubleClick). `cursor: move` advertises the
+     drag, and `user-select: none` keeps the gesture from highlighting the
+     title. The header's buttons keep their own cursor:pointer rules. */
+  cursor: move;
+  user-select: none;
+}
+
+/* A maximized dialog is pinned by the stylesheet, so its bar no longer moves. */
+.file-editor.maximized .file-editor-header {
+  cursor: default;
 }
 
 .file-editor-title {
@@ -1066,12 +1097,27 @@
   outline-offset: 1px;
 }
 
-/* Maximized state: pin the dialog to the work area. Width/height stay auto so
-   inset does the stretching; src/imageViewer.ts clears its inline size in this
-   mode and re-runs the fit logic against the larger box. */
+/* Maximized state: fill the work area BELOW the app's top header band.
+
+   Same constraint as .file-editor.maximized above: the box lives in a
+   body-appended z-index 10000 overlay. Left/right/bottom keep the usual 8px
+   gutter, but the TOP edge must NOT start at the window top - the model tab
+   bar (#tab-bar) and the dock header (.right-dock-header) occupy that band, and
+   the native window controls (min/max/close) are painted ABOVE the renderer
+   inside it, so a dialog reaching the top would cover both strips and put its
+   own close/max buttons under the window buttons. --app-header-height (from
+   syncAppHeaderHeight in src/renderer.ts) is that band's bottom edge; 41px is
+   the fallback before the first measurement. This also clears the macOS
+   top-left traffic lights, so no per-platform override is needed.
+
+   src/imageViewer.ts clears its inline size in this mode and re-runs the fit
+   logic against the larger box. */
 .image-viewer.maximized {
   position: fixed;
-  inset: 8px;
+  top: var(--app-header-height, 41px);
+  left: 8px;
+  bottom: 8px;
+  right: 8px;
   width: auto;
   height: auto;
   max-width: none;

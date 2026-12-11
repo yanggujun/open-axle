@@ -40,22 +40,41 @@
   font-size: 14px;
 }
 
-/* Header: the file name on the left, the close button on the right. */
+/* Header: the file name on the left, the close button on the right.
+
+   Styled to EXACTLY match the code editor's title bar (.file-editor-header /
+   .file-editor-title / .file-editor-close in src/workingDir.css) so the two
+   dialogs share one heading idiom: the same 5px 14px padding, the same 16px
+   bold accent title, the same 8px gap and the same 20px close glyph (28x28
+   hit area, #888 -> #c62828 hover). Change one of these numbers here and the
+   file editor must change with it. */
 .html-preview-header {
   flex: 0 0 auto;
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 10px 14px;
+  padding: 5px 14px;
   background-color: #2d2d30;
   border-bottom: 1px solid #444;
+  /* The bar is a drag handle: press-and-drag MOVES the dialog (see
+     onHeaderMouseDown in src/htmlPreview.ts), and a double-click toggles
+     maximize / restore (onHeaderDoubleClick). `cursor: move` advertises the
+     drag, and `user-select: none` keeps the gesture from highlighting the
+     title. The header's buttons keep their own cursor:pointer rules. */
+  cursor: move;
+  user-select: none;
+}
+
+/* A maximized dialog is pinned by the stylesheet, so its bar no longer moves. */
+.html-preview.maximized .html-preview-header {
+  cursor: default;
 }
 
 .html-preview-title {
   flex: 1 1 auto;
   min-width: 0;
   font-weight: bold;
-  font-size: 15px;
+  font-size: 16px;
   color: #4fc3f7;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -67,7 +86,7 @@
   width: 28px;
   height: 28px;
   line-height: 1;
-  font-size: 18px;
+  font-size: 20px;
   background: none;
   border: none;
   border-radius: 6px;
@@ -118,11 +137,24 @@
   height: 14px;
 }
 
-/* Maximized state: pin the dialog to the work area. Width/height stay auto so
-   inset does the stretching; the webview body reflows to fill it. */
+/* Maximized state: fill the work area BELOW the app's top header band.
+
+   The dialog is appended to document.body inside a z-index 10000 overlay.
+   Left/right/bottom keep the usual 8px gutter, but the TOP edge must NOT start
+   at the window top - the model tab bar (#tab-bar) and the dock header
+   (.right-dock-header) occupy that band, and the native window controls
+   (min/max/close) are painted ABOVE the renderer inside it, so a dialog
+   reaching the top would cover both strips and put its own close/max buttons
+   under the window buttons. --app-header-height (from syncAppHeaderHeight in
+   src/renderer.ts) is that band's bottom edge; 41px is the fallback before the
+   first measurement. This also clears the macOS top-left traffic lights, so no
+   per-platform override is needed. The webview body reflows to fill it. */
 .html-preview.maximized {
   position: fixed;
-  inset: 8px;
+  top: var(--app-header-height, 41px);
+  left: 8px;
+  bottom: 8px;
+  right: 8px;
   width: auto;
   height: auto;
   max-width: none;
