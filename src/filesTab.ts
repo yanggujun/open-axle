@@ -2972,7 +2972,20 @@ export function buildFilesView(ctx: RightTabContext): RightTabInstance {
 
   const changeDirBtn = document.createElement('button');
   changeDirBtn.className = 'files-change-dir';
-  changeDirBtn.textContent = '...';
+  // Drawn with the SAME inline SVG as the More-actions button (the three-dot
+  // glyph) instead of the old '...' text: a text ellipsis rendered at the
+  // button's font-size sat small and low beside the neighbouring icons, so it
+  // now uses the identical 18x18 SVG box the rest of the row uses. The inline
+  // flex centring keeps the SVG exactly where the '\u2026' character used to sit.
+  changeDirBtn.style.display = 'inline-flex';
+  changeDirBtn.style.alignItems = 'center';
+  changeDirBtn.style.justifyContent = 'center';
+  changeDirBtn.innerHTML =
+    '<svg viewBox="0 0 16 16" width="18" height="18" fill="none" ' +
+    'stroke="currentColor" stroke-width="1.4" stroke-linecap="round" ' +
+    'stroke-linejoin="round" aria-hidden="true">' +
+    FILE_MORE_ACTIONS_ICON_PATH +
+    '</svg>';
   changeDirBtn.title = 'Change the working directory';
   changeDirBtn.addEventListener('click', () => {
     if (changeDirHandler) changeDirHandler();
