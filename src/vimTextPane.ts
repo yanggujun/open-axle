@@ -477,6 +477,40 @@ export function openVimTextPane(options: VimTextPaneOptions): VimTextPaneHandle 
   // mounts no header at all, and the flag only ever matters while it exists.
   let maximized = false;
   let maxBtn: HTMLButtonElement | null = null;
+  // ---- Drag-to-move state (see onHeaderMouseDown / onMoveMove) ----
+  //
+  // Last top-left and size the user dragged the dialog to, in VIEWPORT px,
+  // plus a "has a position" flag so an untouched dialog keeps its flex-CENTRED
+  // default instead of snapping to 0/0. moveOffset is the pointer's offset
+  // inside the bar; headerDragMoved marks a drag that actually displaced the
+  // dialog so its trailing double-click does not also toggle maximize.
+  //
+  // The vim dialog is the SAME window as the Monaco one (both build their box
+  // with src/surfaceCommon.ts and share the .file-editor root class), so it has
+  // to be movable too: it used to offer only maximize and close, and a user who
+  // toggled a tab into this dialog could not shift it off whatever it covered.
+  let userLeft = 0;
+  let userTop = 0;
+  let userWidth = 0;
+  let userHeight = 0;
+  let hasUserPos = false;
+  let moveOffsetX = 0;
+  let moveOffsetY = 0;
+  let headerDragMoved = false;
+  // The dialog's size, measured ONCE when the gesture starts and reused for its
+  // whole duration.
+  //
+  // It must NOT be re-read from dialog.offsetWidth/offsetHeight on every
+  // mousemove: offsetWidth is an OUTER size (content + padding + border) while
+  // an inline width/height sets the CONTENT box, so every read-then-write cycle
+  // adds the frame again and the dialog visibly GROWS while it is dragged - the
+  // bug src/fileEditor.ts and src/htmlPreview.ts each had to fix.
+  let moveWidth = 0;
+  let moveHeight = 0;
+  // Set once the current gesture has pinned the box to an explicit fixed
+  // position and size, so those inline styles are written exactly one time
+  // instead of on every frame.
+  let movePinned = false;
   let statusMsg = '';
   // The dirty flag, the baseline, the in-flight save state and the discard
   // prompt all live in the shared createSaveController (src/surfaceCommon.ts),
@@ -556,6 +590,12 @@ export function openVimTextPane(options: VimTextPaneOptions): VimTextPaneHandle 
   // reach: keeping the null keeps updateDirty's existing guard meaningful.
   const dirtyDot: HTMLSpanElement | null = embedded ? null : chrome.dirtyDot;
   const pathBox = chrome.pathBox;
+  // The header is bound HERE rather than inside the mount block below, because
+  // two things outside it need the element: the drag-to-move gesture (which
+  // listens on the bar for mousedown) and dispose(), which has to detach those
+  // listeners again. An embedded pane mounts no header at all, so this is null
+  // for it and every use below guards on that.
+  const header: HTMLElement | null = embedded ? null : chrome.header;
 
   // Maximize / restore artwork, built rather than imported as markup so the
   // mark is the SAME one src/fileEditor.ts draws: same namespace, same 14x14
@@ -586,8 +626,7 @@ export function openVimTextPane(options: VimTextPaneOptions): VimTextPaneHandle 
 
   // Mount the header only when NOT embedded: an embedded pane's tab already
   // shows the file name, so a title bar would spend a row repeating it.
-  if (!embedded) {
-    const header = chrome.header;
+  if (header) {
     // Maximize / restore toggle, the SAME control the Monaco dialog puts in its
     // header (src/fileEditor.ts). Without it, toggling a text tab into the
     // modal dialog while vim view was on produced a window whose header simply
@@ -617,6 +656,23 @@ export function openVimTextPane(options: VimTextPaneOptions): VimTextPaneHandle 
     header.insertBefore(maxButton, closeButton);
     closeButton.addEventListener('click', () => requestClose());
     dialog.appendChild(header);
+
+    // ---- Drag to move ----
+    //
+    // Pressing the title bar and dragging moves the dialog inside the app's
+    // main work area, exactly like the Monaco dialog this pane replaces when
+    // VIM VIEW is on (src/fileEditor.ts). The bar was previously inert here:
+    // it carried the title, the maximize toggle and the close button, but no
+    // gesture, so a vim dialog could only be maximized or closed and never
+    // shifted off whatever it happened to cover.
+    //
+    // The two listeners are registered on the SAME element the Monaco dialog
+    // listens on, and the handlers are function declarations further down (so
+    // they are hoisted above this point, the way src/fileEditor.ts wires its
+    // own). Double-click still toggles maximize, the native window-title-bar
+    // convention both dialogs share.
+    header.addEventListener('mousedown', onHeaderMouseDown);
+    header.addEventListener('dblclick', onHeaderDoubleClick);
   }
 
   const surface = document.createElement('div');
@@ -1612,6 +1668,147 @@ export function openVimTextPane(options: VimTextPaneOptions): VimTextPaneHandle 
     view.setOption('lines', lines);
   };
 
+  // ---- Drag to move -----------------------------------------------------
+  //
+  // Pressing the title bar and dragging MOVES the dialog inside the app's main
+  // work area, like a native window title bar - the same gesture, the same
+  // clamping and the same pinning step as src/fileEditor.ts, so the two dialogs
+  // that paint the SAME box behave identically when picked up.
+  //
+  // Only the floating, non-maximized dialog moves: a maximized box is pinned by
+  // the stylesheet, and an embedded pane has no header to press.
+  //
+  // Every gesture function is a DECLARATION rather than a const arrow because
+  // the header's listeners are registered far above this point, in the mount
+  // block - declarations hoist, arrow constants would hit the temporal dead
+  // zone the moment the dialog opened.
+
+  /**
+   * The top edge of the work area: the app's header band (model tab bar + dock
+   * header), published as --app-header-height by src/renderer.ts. It keeps a
+   * dragged dialog from sliding up under the native window controls.
+   */
+  function headerBandTop(): number {
+    const raw = getComputedStyle(document.documentElement).getPropertyValue('--app-header-height');
+    const px = parseFloat(raw);
+    return Number.isFinite(px) ? px : 0;
+  }
+
+  function onHeaderMouseDown(ev: MouseEvent): void {
+    if (disposed || maximized || ev.button !== 0) return;
+    // Let the header's own controls (maximize, close) and the searchable path
+    // box keep their normal click/drag behaviour instead of starting a window
+    // move. The path box is a sibling of the header, but a selector here costs
+    // nothing and keeps the guard honest if the box is ever moved into the bar.
+    if (ev.target instanceof Element && ev.target.closest('button, input, a, .path-box')) return;
+
+    // Capture the dialog's CURRENT box before switching to fixed positioning, so
+    // the first move does not jump: the default dialog is flex-CENTRED, and
+    // pinning it needs an explicit left/top derived from that same rect.
+    const rect = dialog.getBoundingClientRect();
+    moveOffsetX = ev.clientX - rect.left;
+    moveOffsetY = ev.clientY - rect.top;
+    userLeft = rect.left;
+    userTop = rect.top;
+    // Remember the size HERE, before any inline style is written, and use this
+    // same pair for the whole gesture. The box is not border-box, so feeding a
+    // re-measured offsetWidth back into style.width on every mousemove adds the
+    // padding and the border again and the dialog grows while it is dragged; a
+    // size captured once cannot ratchet. rect gives the exact fractional box,
+    // which keeps the pinning step from rounding a hairline off the width.
+    moveWidth = rect.width;
+    moveHeight = rect.height;
+    movePinned = false;
+    headerDragMoved = false;
+
+    dialog.classList.add('moving');
+    document.body.style.userSelect = 'none';
+    window.addEventListener('mousemove', onMoveMove);
+    window.addEventListener('mouseup', onMoveEnd);
+    ev.preventDefault();
+  }
+
+  function onMoveMove(ev: MouseEvent): void {
+    if (disposed) return;
+    // The size measured at mousedown, NOT dialog.offsetWidth/offsetHeight: those
+    // describe the OUTER box (content + padding + border) and writing them back
+    // into style.width on every frame would add the frame again, so the dialog
+    // grew a pixel or two per mousemove while it was dragged.
+    const w = moveWidth;
+    const h = moveHeight;
+    const bandTop = headerBandTop();
+
+    // Desired top-left from the pointer, then clamped so the dialog stays inside
+    // the app's main work area: below the header band and within the window on
+    // the right/bottom. The width is kept fully on screen so the close /
+    // maximize buttons never leave the viewport.
+    const maxLeft = Math.max(0, window.innerWidth - w);
+    const maxTop = Math.max(bandTop, window.innerHeight - h);
+    let left = ev.clientX - moveOffsetX;
+    let top = ev.clientY - moveOffsetY;
+    left = Math.min(Math.max(left, 0), maxLeft);
+    top = Math.min(Math.max(top, bandTop), maxTop);
+
+    userLeft = Math.round(left);
+    userTop = Math.round(top);
+    hasUserPos = true;
+    headerDragMoved = true;
+
+    // Switch from the flex-CENTRED default to an explicit fixed position. The
+    // captured size is pinned too, so converting the box into fixed positioning
+    // does not resize it.
+    //
+    // The size is written ONCE per gesture (movePinned) rather than on every
+    // frame: re-applying an unchanged width/height is pointless work and, more
+    // importantly, it is what used to let a rounded measurement creep into the
+    // box and inflate it. Only the position keeps changing from here on.
+    if (!movePinned) {
+      dialog.style.position = 'fixed';
+      dialog.style.margin = '0';
+      dialog.style.width = w + 'px';
+      dialog.style.height = h + 'px';
+      userWidth = w;
+      userHeight = h;
+      movePinned = true;
+    }
+    dialog.style.left = userLeft + 'px';
+    dialog.style.top = userTop + 'px';
+  }
+
+  function onMoveEnd(): void {
+    if (disposed) return;
+    dialog.classList.remove('moving');
+    document.body.style.userSelect = '';
+    window.removeEventListener('mousemove', onMoveMove);
+    window.removeEventListener('mouseup', onMoveEnd);
+    // One repaint after the move settles: this pane paints its own rows from the
+    // scroller's measured height (there is no automaticLayout to re-measure for
+    // it), so a moved window is asked to lay itself out once more.
+    syncWindowHeight();
+    renderLines();
+  }
+
+  /**
+   * Double-click on the title bar toggles maximize / restore, the way a native
+   * window title bar behaves - matching the Monaco dialog.
+   *
+   * A double-click that lands on one of the header's buttons (maximize, close)
+   * is IGNORED so those buttons keep their own click semantics: the browser
+   * fires their single click first, and a second toggle here would fight it.
+   */
+  function onHeaderDoubleClick(ev: MouseEvent): void {
+    if (disposed) return;
+    if (ev.target instanceof Element && ev.target.closest('button')) return;
+    // A double-click that followed an actual drag must not also toggle: moving
+    // the window and maximizing it in one gesture would be surprising. Reset the
+    // flag so the NEXT clean double-click toggles normally.
+    if (headerDragMoved) {
+      headerDragMoved = false;
+      return;
+    }
+    toggleMaximize();
+  }
+
   // THE SAVE PATH now lives in `saves` (createSaveController,
   // src/surfaceCommon.ts): the same machine the Monaco dialog runs, so the
   // in-flight guard, the 'Saving...' / 'Saved' / failure reporting on the
@@ -1644,6 +1841,30 @@ export function openVimTextPane(options: VimTextPaneOptions): VimTextPaneHandle 
     }
     maximized = !maximized;
     dialog.classList.toggle('maximized', maximized);
+
+    // A dragged inline size OR position would beat the stylesheet's .maximized
+    // geometry, so both are dropped while pinned and re-applied on restore,
+    // putting the dialog back exactly where the user left it - the same step
+    // src/fileEditor.ts performs, and the reason a moved dialog must remember
+    // its box at all.
+    if (maximized) {
+      dialog.style.position = '';
+      dialog.style.margin = '';
+      dialog.style.width = '';
+      dialog.style.height = '';
+      dialog.style.left = '';
+      dialog.style.top = '';
+    } else if (hasUserPos) {
+      dialog.style.position = 'fixed';
+      dialog.style.margin = '0';
+      dialog.style.left = userLeft + 'px';
+      dialog.style.top = userTop + 'px';
+      if (userWidth > 0 && userHeight > 0) {
+        dialog.style.width = userWidth + 'px';
+        dialog.style.height = userHeight + 'px';
+      }
+    }
+
     if (maxBtn) {
       // Rebuilt, not innerHTML-swapped: the initial mark is an <svg> element
       // assembled by buildIcon, so the restore state has to be assembled the
@@ -1681,6 +1902,19 @@ export function openVimTextPane(options: VimTextPaneOptions): VimTextPaneHandle 
       maxBtn.removeEventListener('click', toggleMaximize);
       maxBtn = null;
     }
+    // The drag-to-move listeners come off the header they went on, and the
+    // gesture listeners live on WINDOW while a drag is active - closing the
+    // dialog mid-drag has to detach those too, or a handler would keep pointing
+    // at a removed dialog (removing an absent listener is a no-op, so the
+    // unconditional calls are safe for a pane that was never dragged).
+    if (header) {
+      header.removeEventListener('mousedown', onHeaderMouseDown);
+      header.removeEventListener('dblclick', onHeaderDoubleClick);
+    }
+    window.removeEventListener('mousemove', onMoveMove);
+    window.removeEventListener('mouseup', onMoveEnd);
+    // An interrupted drag may still have text selection suppressed.
+    document.body.style.userSelect = '';
     // The path box owns a debounce timer, a document-level click listener and
     // an open dropdown; disposing the pane has to take all of that with it or a
     // toggled-away tab would leave a live search field behind.

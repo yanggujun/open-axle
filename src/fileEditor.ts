@@ -525,6 +525,21 @@ export function openFileEditor(options: FileEditorOptions): FileEditorHandle {
   // Active drag-to-move gesture state (see onHeaderMouseDown).
   let moveOffsetX = 0;
   let moveOffsetY = 0;
+  // The dialog's size, measured ONCE when the gesture starts and reused for
+  // its whole duration.
+  //
+  // It must NOT be re-read from dialog.offsetWidth/offsetHeight on every
+  // mousemove: offsetWidth is an OUTER size (content + padding + border),
+  // while an inline width/height sets the CONTENT box, so every
+  // read-then-write cycle adds the frame again and the dialog visibly GROWS
+  // while it is being dragged. A measurement taken before any inline size is
+  // applied keeps a move a pure translation.
+  let moveWidth = 0;
+  let moveHeight = 0;
+  // Set once the current gesture has pinned the box to an explicit fixed
+  // position and size, so those inline styles are written exactly one time
+  // instead of on every frame.
+  let movePinned = false;
   // Set while a title-bar drag actually displaced the dialog, so the trailing
   // double-click does not ALSO toggle maximize (two quick drags would
   // otherwise maximise the window under the user).
@@ -730,6 +745,17 @@ export function openFileEditor(options: FileEditorOptions): FileEditorHandle {
     moveOffsetY = e.clientY - rect.top;
     userLeft = rect.left;
     userTop = rect.top;
+    // Remember the size HERE, before any inline style is written, and use
+    // this same pair for the whole gesture. The box is not border-box, so
+    // feeding a re-measured offsetWidth back into style.width on every
+    // mousemove adds the padding and the border again and the dialog grows
+    // while it is dragged; a size captured once cannot ratchet.
+    //
+    // rect gives the exact fractional box, which keeps the pinning step from
+    // rounding a hairline off the width.
+    moveWidth = rect.width;
+    moveHeight = rect.height;
+    movePinned = false;
     headerDragMoved = false;
 
     dialog.classList.add('moving');
@@ -741,8 +767,12 @@ export function openFileEditor(options: FileEditorOptions): FileEditorHandle {
 
   function onMoveMove(e: MouseEvent): void {
     if (closed) return;
-    const w = dialog.offsetWidth;
-    const h = dialog.offsetHeight;
+    // The size measured at mousedown, NOT dialog.offsetWidth/offsetHeight:
+    // those describe the OUTER box (content + padding + border) and writing
+    // them back into style.width on every frame would add the frame again, so
+    // the dialog grew a pixel or two per mousemove while it was dragged.
+    const w = moveWidth;
+    const h = moveHeight;
     const bandTop = headerBandTop();
 
     // Desired top-left from the pointer, then clamped so the dialog stays
@@ -762,16 +792,24 @@ export function openFileEditor(options: FileEditorOptions): FileEditorHandle {
     headerDragMoved = true;
 
     // Switch from the flex-CENTRED default to an explicit fixed position. The
-    // measured width/height are pinned too, so converting the box into fixed
+    // captured size is pinned too, so converting the box into fixed
     // positioning does not resize it.
-    dialog.style.position = 'fixed';
-    dialog.style.margin = '0';
-    dialog.style.width = w + 'px';
-    dialog.style.height = h + 'px';
+    //
+    // The size is written ONCE per gesture (movePinned) rather than on every
+    // frame: re-applying an unchanged width/height is pointless work and, more
+    // importantly, it is what used to let a rounded measurement creep into the
+    // box and inflate it. Only the position keeps changing from here on.
+    if (!movePinned) {
+      dialog.style.position = 'fixed';
+      dialog.style.margin = '0';
+      dialog.style.width = w + 'px';
+      dialog.style.height = h + 'px';
+      userWidth = w;
+      userHeight = h;
+      movePinned = true;
+    }
     dialog.style.left = userLeft + 'px';
     dialog.style.top = userTop + 'px';
-    userWidth = w;
-    userHeight = h;
   }
 
   function onMoveEnd(): void {
