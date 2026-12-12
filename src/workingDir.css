@@ -616,10 +616,22 @@
   display: block;
 }
 
-/* Name takes the free space and truncates with an ellipsis when too long. */
+/* The name is only as WIDE AS ITS TEXT, never the free space of the row.
+   ------------------------------------------------------------------------
+   It is the drag GRIP for the entry (see makeDraggable in src/filesTab.ts),
+   so a span that filled the row would start a drag from the empty area beside
+   a short name. `flex: 0 1 auto` gives it its CONTENT width while still
+   letting it SHRINK, which keeps a long name truncating with an ellipsis
+   instead of overflowing: min-width: 0 allows the shrink below content size
+   and the overflow/text-overflow/nowrap trio draws the ellipsis.
+
+   The row layout is untouched: the icon is `flex: 0 0 auto` on the left and
+   the action strip pins itself to the right with `margin-left: auto`, so both
+   keep their place whether the name is two characters or two hundred. */
 .files-item-name {
-  flex: 1 1 auto;
+  flex: 0 1 auto;
   min-width: 0;
+  max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -2117,3 +2129,21 @@
    src/diffView.ts use - so the vim feature reads as one unit. This file still
    owns the rest of the view space, including the .file-editor* rules the vim
    pane reuses for its dialog chrome. */
+
+/* ---- Drag grip: the file NAME, not the whole row --------------------------
+   Only the name span is draggable (see makeDraggable in src/filesTab.ts), so a
+   press anywhere else on the row - the caret, the icon, the action buttons or
+   the highlight itself - still selects or clicks as before. The grab cursor
+   is what advertises the grip, and it is scoped to the [draggable] attribute
+   because a name span only carries it on file/folder rows (a non-draggable
+   span, such as a hint row's, keeps the normal cursor).
+   While the entry is being dragged the ROW carries .dragging, so the grip is
+   shown as 'grabbing' for the length of the gesture. */
+.files-item-name[draggable='true'] {
+  cursor: grab;
+}
+
+.files-item-name[draggable='true']:active,
+.files-item.dragging .files-item-name {
+  cursor: grabbing;
+}

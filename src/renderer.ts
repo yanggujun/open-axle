@@ -42,6 +42,8 @@ import {
   setActiveModelName,
   handleImagePaste,
   handleImageDrop,
+  handleImagePathDrop,
+  isFilesImageDrag,
   type AttachmentState,
   type PastedImage,
 } from './attachment';
@@ -173,6 +175,26 @@ declare global {
      */
     readonly pastedImages: PastedImage[];
   }
+}
+
+/**
+ * Strip the 'drop-hover' highlight from EVERY chat box at once.
+ *
+ * A drag ends with a drop OR with dragend on the SOURCE (dropped outside, or
+ * cancelled with Escape). Listening at the document covers both, including a
+ * drop some handler consumed - so no gesture can leave the highlight behind.
+ * Registered ONCE for the module's lifetime on purpose: the chat box builder
+ * runs again for every rebuilt panel, and a listener per panel would stack.
+ */
+function clearAllDropHover(): void {
+  for (const el of Array.from(document.querySelectorAll('.input-area.drop-hover'))) {
+    el.classList.remove('drop-hover');
+  }
+}
+
+if (typeof document !== 'undefined') {
+  document.addEventListener('drop', clearAllDropHover, true);
+  document.addEventListener('dragend', clearAllDropHover, true);
 }
 
 // ---- Static (shell) DOM element references ----
@@ -1929,10 +1951,16 @@ function buildWorkspace(model: ModelConfig): Workspace {
     })();
   });
 
-  // Capture images DRAGGED into the chat-box area. Dropped images are COPIED
-  // into the attachment list (same pipeline as paste). Only image drags are
-  // intercepted; text/other drags keep their default behavior.
+  // Capture images DRAGGED into the chat-box area. TWO kinds of drag end up in
+  // the same attachment list (same pipeline as paste):
+  //   - a picture dragged in from the OS file manager, which carries real File
+  //     objects (handleImageDrop), and
+  //   - an IMAGE ROW dragged out of the Files tab, which carries only a PATH
+  //     (handleImagePathDrop reads its bytes through axle.readImageFile).
+  // Only image drags are intercepted; text/other drags keep their default
+  // behavior, and the OS path is left entirely untouched when the drag is ours.
   const dragHasImage = (e: DragEvent): boolean => {
+    if (isFilesImageDrag(e)) return true;
     const dt = e.dataTransfer;
     if (!dt) return false;
     for (const item of Array.from(dt.items ?? [])) {
@@ -1943,19 +1971,49 @@ function buildWorkspace(model: ModelConfig): Workspace {
     }
     return false;
   };
+
+  // Paint the chat box as a drop target while an image hovers it, so the
+  // gesture is visibly accepted. The class is removed on dragleave and again
+  // when the drag ends anywhere (see the document listeners below), which keeps
+  // a cancelled drag from leaving the highlight behind.
+  const clearDropHover = (): void => inputArea.classList.remove('drop-hover');
   inputArea.addEventListener('dragover', (e: DragEvent) => {
     if (!dragHasImage(e)) return; // Let non-image drags behave normally.
     e.preventDefault();
-    if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+    if (e.dataTransfer) {
+      // A Files-tab image may ALSO be dropped on a folder to move it, so the
+      // gesture is a COPY here: the file itself is never relocated.
+      e.dataTransfer.dropEffect = 'copy';
+    }
+    inputArea.classList.add('drop-hover');
+  });
+  inputArea.addEventListener('dragleave', (e: DragEvent) => {
+    // Moving onto a CHILD fires dragleave on the container as well; ignoring
+    // those keeps the highlight from flickering while the pointer crosses the
+    // text box or the buttons inside the chat box.
+    const to = e.relatedTarget as Node | null;
+    if (to && inputArea.contains(to)) return;
+    clearDropHover();
   });
   inputArea.addEventListener('drop', (e: DragEvent) => {
+    clearDropHover();
     // Same as paste: once images are attached, surface the tool row so the
     // paperclip badge and its popover are reachable.
     void (async () => {
-      await handleImageDrop(e, attachments);
+      // A Files-tab drag is handled FIRST and consumes the gesture: its payload
+      // is a path, not a File, so the OS handler would find nothing to read.
+      const handled = await handleImagePathDrop(e, attachments, modelName);
+      if (!handled) {
+        await handleImageDrop(e, attachments);
+      }
       if (attachments.items.length > 0) expandTools();
     })();
   });
+
+  // A drag can also end OUTSIDE the chat box (dropped elsewhere, or cancelled
+  // with Escape). The cleanup is registered ONCE for the whole document (see
+  // clearAllDropHover below), not here: this builder runs again for every
+  // rebuilt panel, and a listener per panel would pile up.
 
   btnSkills.addEventListener('click', () => {
     window.axle.getSkills(modelName);

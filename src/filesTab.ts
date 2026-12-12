@@ -50,6 +50,10 @@ import {
 } from './icons';
 import { openFileEditor } from './fileEditor';
 import { openImageViewer } from './imageViewer';
+// Image entries are ALSO offered to the chat box: a drag that starts on one
+// carries its path under FILES_IMAGE_DRAG_MIME, which the chat input turns back
+// into bytes through axle.readImageFile (see src/attachment.ts).
+import { FILES_IMAGE_DRAG_MIME, isImageFileName } from './attachment';
 // The tabbed area between the chat and the right dock. openInViewSpace returns
 // FALSE only when it declined the request (area missing, or the area cannot
 // render the requested kind), which is the cue to fall back to the modal
@@ -1928,20 +1932,47 @@ async function moveInto(srcPath: string, destDirPath: string): Promise<void> {
   void refreshListingInPlace();
 }
 
-/** Make `row` a drag SOURCE carrying `path` (the entry's full path). */
-function makeDraggable(row: HTMLElement, path: string): void {
-  row.draggable = true;
-  row.addEventListener('dragstart', (ev) => {
+/**
+ * Make `row` draggable-BY-ITS-NAME carrying `path` (the entry's full path).
+ *
+ * The drag HANDLE is the row's name span, not the row itself: the row is a
+ * full-width highlighted strip that also holds the caret, the icon and the
+ * action buttons, so making IT draggable started a drag from anywhere on the
+ * bar - including a press meant for a button or for the highlight alone. Only
+ * the name is draggable now, which is also the only part that reads as the
+ * entry's label.
+ *
+ * `asImage` additionally publishes the SAME path under the chat box's image
+ * MIME, so an image row can be dropped either on a folder (MOVE, DRAG_MIME) or
+ * on the chat input (ATTACH, FILES_IMAGE_DRAG_MIME). A non-image row carries
+ * only DRAG_MIME, so the chat box ignores it and moving behaves as before.
+ */
+function makeDraggable(
+  row: HTMLElement,
+  handle: HTMLElement,
+  path: string,
+  asImage = false
+): void {
+  handle.draggable = true;
+  handle.addEventListener('dragstart', (ev) => {
     const dt = ev.dataTransfer;
     if (!dt || !path) {
       ev.preventDefault();
       return;
     }
-    dt.effectAllowed = 'move';
+    // BOTH gestures stay available for an image: 'copyMove' lets a folder
+    // still report 'move' while the chat input reports 'copy'.
+    dt.effectAllowed = asImage ? 'copyMove' : 'move';
     dt.setData(DRAG_MIME, path);
+    if (asImage) {
+      dt.setData(FILES_IMAGE_DRAG_MIME, path);
+    }
+    // The ROW is painted, not the handle: the feedback should read as 'this
+    // entry is being moved', so the whole bar highlights while only its name
+    // is the grip.
     row.classList.add('dragging');
   });
-  row.addEventListener('dragend', () => row.classList.remove('dragging'));
+  handle.addEventListener('dragend', () => row.classList.remove('dragging'));
 }
 
 /**
@@ -2188,11 +2219,12 @@ async function renderDir(container: HTMLElement, dir: string): Promise<void> {
       // path reaches the chat box through the row's own copy button.
       row.title = 'Click to expand or collapse, select to show its actions';
 
-      // Drag-and-drop MOVE. This folder is both a SOURCE (drag it onto another
-      // folder to relocate the whole tree) and a DESTINATION (drop a file or
-      // folder here to move it inside). Both are one call to axle:moveEntry, so
-      // the same gesture works for local and remote rows.
-      makeDraggable(row, childPath);
+      // Drag-and-drop MOVE. This folder is both a SOURCE (drag its NAME onto
+      // another folder to relocate the whole tree) and a DESTINATION (drop a
+      // file or folder here to move it inside). Both are one call to
+      // axle:moveEntry, so the same gesture works for local and remote rows.
+      // The name span is the grip; the row only shows the drag feedback.
+      makeDraggable(row, name, childPath);
       makeDropTarget(row, childPath);
 
       row.addEventListener('click', () => {
@@ -2252,10 +2284,12 @@ async function renderDir(container: HTMLElement, dir: string): Promise<void> {
         markSelected(row, key, sel);
       });
 
-      // Drag this file onto a folder row (or onto the listing's own area) to
-      // MOVE it there. The move itself is main's job, so the same gesture works
-      // for local and remote rows (axle:moveEntry).
-      makeDraggable(row, joinPath(dir, entry.name));
+      // Drag this file BY ITS NAME onto a folder row (or onto the listing's own
+      // area) to MOVE it there. The move itself is main's job, so the same
+      // gesture works for local and remote rows (axle:moveEntry). An IMAGE is
+      // additionally offered to the chat box, which attaches it when dropped
+      // there.
+      makeDraggable(row, name, joinPath(dir, entry.name), isImageFileName(entry.name));
 
       // A single click selects this file; its path reaches the chat box through
       // the row's own copy button instead of a double-click, so a click never
@@ -2447,10 +2481,10 @@ async function renderRemoteDir(
     row.title = 'Click to expand or collapse, select to show its actions';
 
     // Drag-and-drop MOVE, exactly as for a LOCAL folder: this row is a SOURCE
-    // (drag the whole remote tree onto another folder) and a DESTINATION (drop a
-    // remote file or folder here). Both ends are ssh:// paths on the SAME server,
-    // which is the only remote move main allows.
-    makeDraggable(row, 'ssh://' + server + childPath);
+    // (drag its NAME to carry the whole remote tree onto another folder) and a
+    // DESTINATION (drop a remote file or folder here). Both ends are ssh://
+    // paths on the SAME server, which is the only remote move main allows.
+    makeDraggable(row, nameEl, 'ssh://' + server + childPath);
     makeDropTarget(row, 'ssh://' + server + childPath);
 
     row.addEventListener('click', () => {
@@ -2526,8 +2560,16 @@ async function renderRemoteDir(
     });
 
     // Drag this remote file onto a remote folder row to MOVE it there. The
-    // destination must be on the SAME server, which main enforces.
-    makeDraggable(row, 'ssh://' + server + joinRemotePath(basePath, name));
+    // destination must be on the SAME server, which main enforces. A remote
+    // IMAGE is additionally offered to the chat box: main reads its bytes over
+    // the cached SFTP session (axle:readImageFile), so the attachment path is
+    // the same one a local image takes.
+    makeDraggable(
+      row,
+      nameEl,
+      'ssh://' + server + joinRemotePath(basePath, name),
+      isImageFileName(name)
+    );
 
     // A single click selects this remote file; its name reaches the chat box
     // through the row's own copy button, exactly like a LOCAL file row, so no

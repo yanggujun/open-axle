@@ -36,6 +36,12 @@ export interface PastedImage {
   dataUrl: string;
   /** Optional object URL, revoked when the attachment is removed. */
   objectUrl?: string;
+  /**
+   * Full path this attachment was dragged in FROM (a Files-tab row), or
+   * undefined for one pasted from the clipboard. Used to recognise a repeated
+   * drop of the same file so the same picture is never attached twice.
+   */
+  sourcePath?: string;
 }
 
 /**
@@ -378,6 +384,191 @@ export async function handleImageDrop(ev: DragEvent, state: AttachmentState): Pr
 
   ev.preventDefault();
   await addImageFiles(files, state);
+}
+
+/* ============================================================
+   Images dragged in FROM the Files tab
+   ------------------------------------------------------------
+   A Files-tab row is a plain DOM element in THIS renderer, so a drag started
+   there carries no File object at all: browsers only expose real bytes for a
+   drag that began in the OS file manager. What the row CAN carry is its PATH,
+   under a private MIME type this module owns. The drop handler below turns
+   that path back into bytes through axle.readImageFile - the same bridge the
+   'View' dialog uses, so LOCAL files and ssh:// paths both work - and then
+   feeds the picture into the SAME attachment list a paste fills.
+   ============================================================ */
+
+/**
+ * Custom MIME marking a drag that carries a FILES-TAB image path.
+ *
+ * The payload is the entry's full path (local or ssh://). It is kept apart
+ * from the Files tab's MOVE MIME so a drop on the chat box can never be read
+ * as a relocation request, and a drop on a folder can never be read as an
+ * attachment.
+ */
+export const FILES_IMAGE_DRAG_MIME = 'application/x-axle-image-entry';
+
+/**
+ * Extensions treated as attachable pictures.
+ *
+ * Mirrors the raster list IMAGE_EXTENSION_MIME_MAP in src/common/common.ts
+ * (plus SVG, which main serves through the same image reader), so a row the
+ * Files tab offers for dragging is exactly a row this path can read back.
+ */
+const IMAGE_ATTACHMENT_EXTENSIONS = new Set<string>([
+  '.png', '.apng', '.jpg', '.jpeg', '.jpe', '.jfif', '.gif', '.bmp',
+  '.webp', '.tif', '.tiff', '.ico', '.cur', '.avif', '.heic', '.heif',
+  '.svg'
+]);
+
+/** Lower-cased extension of a path or file name, dot included ('' when none). */
+function attachmentExtensionOf(filePath: string): string {
+  const base = (filePath || '').split(/[\\/]/).pop() || filePath || '';
+  const dot = base.lastIndexOf('.');
+  if (dot <= 0) {
+    return '';
+  }
+  return base.slice(dot).toLowerCase();
+}
+
+/** True when `filePath` names a picture the attachment path can read back. */
+export function isImageFileName(filePath: string): boolean {
+  return IMAGE_ATTACHMENT_EXTENSIONS.has(attachmentExtensionOf(filePath));
+}
+
+/** Final path segment, used as the attachment's display name. */
+function attachmentBaseName(filePath: string): string {
+  const base = (filePath || '').split(/[\\/]/).pop();
+  return base || 'image';
+}
+
+/**
+ * True when this drag carries a FILES-TAB image path.
+ *
+ * getData() is BLOCKED during dragover (protected mode), so - exactly like the
+ * Files tab's own move check - the TYPE list is all a drop target may inspect
+ * before the drop actually happens.
+ */
+export function isFilesImageDrag(ev: DragEvent): boolean {
+  const dt = ev.dataTransfer;
+  if (!dt) {
+    return false;
+  }
+  const types = dt.types ? Array.from(dt.types) : [];
+  return types.indexOf(FILES_IMAGE_DRAG_MIME) >= 0;
+}
+
+/** Read the dragged image's path from a completed drop ('' when absent). */
+function draggedImagePath(ev: DragEvent): string {
+  const dt = ev.dataTransfer;
+  if (!dt) {
+    return '';
+  }
+  try {
+    return dt.getData(FILES_IMAGE_DRAG_MIME) || '';
+  } catch {
+    return '';
+  }
+}
+
+/** Size in bytes of a base64 payload, computed without decoding it. */
+function base64ByteSize(base64: string): number {
+  const padding = base64.endsWith('==') ? 2 : base64.endsWith('=') ? 1 : 0;
+  return Math.max(0, Math.floor((base64.length * 3) / 4) - padding);
+}
+
+/**
+ * Attach ONE image addressed by its PATH (a Files-tab drop).
+ *
+ * The bytes are read by MAIN through axle.readImageFile, so a LOCAL path and an
+ * ssh:// path share one code path. The same file is never attached twice:
+ * `sourcePath` records where the picture came from and a repeat drop of that
+ * path is a no-op. Returns true when the attachment list grew.
+ */
+export async function addImageFromPath(
+  filePath: string,
+  state: AttachmentState,
+  modelName?: string
+): Promise<boolean> {
+  if (!state || !filePath) {
+    return false;
+  }
+
+  // A picture already attached from this exact path is not duplicated, so
+  // dropping the same row twice (or dragging it in after a paste) is harmless.
+  if (state.items.some((img) => img.sourcePath === filePath)) {
+    return false;
+  }
+
+  if (state.items.length >= MAX_ATTACHMENTS) {
+    console.warn(`[axle] Attachment limit reached (max ${MAX_ATTACHMENTS}); "${filePath}" was ignored.`);
+    return false;
+  }
+
+  const axle = (window as unknown as {
+    axle?: {
+      readImageFile?: (
+        p: string,
+        m?: string
+      ) => Promise<{ ok: boolean; base64?: string; mimeType?: string; error?: string }>;
+    };
+  }).axle;
+  if (!axle || typeof axle.readImageFile !== 'function') {
+    console.error('[axle] Cannot read the dropped image: the application bridge is not ready.');
+    return false;
+  }
+
+  let result: { ok: boolean; base64?: string; mimeType?: string; error?: string };
+  try {
+    result = await axle.readImageFile(filePath, modelName);
+  } catch (err) {
+    console.error('[axle] Failed to read the dropped image:', err);
+    return false;
+  }
+  if (!result || !result.ok || !result.base64 || !result.mimeType) {
+    console.error('[axle] Failed to read the dropped image:', result ? result.error : 'no result');
+    return false;
+  }
+
+  const base64 = result.base64;
+  state.items.push({
+    name: attachmentBaseName(filePath),
+    mimeType: result.mimeType,
+    size: base64ByteSize(base64),
+    base64,
+    dataUrl: 'data:' + result.mimeType + ';base64,' + base64,
+    sourcePath: filePath,
+  });
+  renderAttachments(state);
+  return true;
+}
+
+/**
+ * Capture an image DRAGGED IN FROM THE FILES TAB.
+ *
+ * Returns true when the drag was OURS, so the caller knows the gesture was
+ * consumed. preventDefault stops the browser from doing anything default with
+ * the dropped path; a drag that is not a Files-tab image is left completely
+ * untouched, so the OS-file handler (handleImageDrop) still sees it.
+ */
+export async function handleImagePathDrop(
+  ev: DragEvent,
+  state: AttachmentState,
+  modelName?: string
+): Promise<boolean> {
+  if (!state) {
+    return false;
+  }
+  if (!isFilesImageDrag(ev)) {
+    return false;
+  }
+  ev.preventDefault();
+  const path = draggedImagePath(ev);
+  if (!path) {
+    return true;
+  }
+  await addImageFromPath(path, state, modelName);
+  return true;
 }
 
 /** Pending pasted images for a model (defaults to the active one). */

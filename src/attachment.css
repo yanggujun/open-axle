@@ -23,6 +23,21 @@
   position: relative;
 }
 
+/* Live drop feedback: painted while an IMAGE hovers the chat box, whichever
+   way it arrived (a picture dragged from the OS file manager, or an image row
+   dragged out of the Files tab). It reuses the paperclip's accent (#4fc3f7) so
+   the highlight reads as 'this becomes an attachment', and it is a transparent
+   outline rather than a border so the chat box does NOT change size - a
+   growing box would make the pointer cross in and out of the target and the
+   highlight would flicker. Removed on dragleave / drop / dragend, see the
+   dragover and drop handlers in src/renderer.ts. */
+.input-area.drop-hover {
+  outline: 2px solid #4fc3f7;
+  outline-offset: -2px;
+  border-radius: 6px;
+  background: rgba(79, 195, 247, 0.08);
+}
+
 /* Attachment button: a square ICON button (paperclip) in the top-left tool
    row of the chat box, visually matching the other .tool-btn icons. While
    nothing is pending it stays neutral and grayed out; as soon as an image is
