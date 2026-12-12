@@ -89,6 +89,15 @@ export interface Session {
    */
   timestamp: string;
   conversations: Conversation[];
+  /**
+   * Whether this session already owns a record in the live CSV store.
+   *
+   * {@link AxleSession.save} sets it once the session reaches the store. An
+   * already saved session always writes into the current file, overriding the
+   * record it created there, so a repeated save can neither roll the store nor
+   * append a duplicate row; only the first save checks for a roll.
+   */
+  saved?: boolean;
 }
 
 /**
@@ -276,28 +285,31 @@ export class AxleSession {
   }
 
   /**
-   * Durably record the wrapped session by appending one row to its CSV store.
+   * Durably record the wrapped session in its CSV store, in place.
    *
    * The store lives in `<appHome>/.storage` and is named after the base64 of
-   * the model name, so every model keeps its own file. Each row carries the
+   * the model name, so every model keeps its own file. Each record carries the
    * session id, its creation timestamp, a short description (the first turn
    * request, truncated to 100 characters, base64 encoded so it never needs CSV
    * escaping) and the session payload: the
    * session JSON zipped and base64 encoded. The header row is written only
    * when the file is created, and an empty session is never written.
    *
-   * A store that reached {@link MAX_STORE_BYTES} is archived by the private
-   * helper before the row is appended, so the live file only ever holds the
-   * newest rows.
+   * A session may be saved many times, so it owns at most ONE record: the first
+   * save appends the record (archiving a store that reached
+   * {@link MAX_STORE_BYTES} first), while every later save overrides that same
+   * record with the newest payload instead of adding a duplicate. Only the
+   * first save may roll the store - {@link AxleSession.session} carries `saved`
+   * to remember it - so a repeated save can never move the file it is editing.
    *
-   * Once the row is on disk the wrapper moves on to a new empty session, so a
-   * flushed session is never extended by later turns. An empty session has
+   * Unlike {@link AxleSession.flush}, the wrapped session is kept as is, so the
+   * caller can go on extending it and save again later. An empty session has
    * nothing to persist and is left untouched.
    */
-  flush(): void {
+  save(): void {
     const first = this.firstTurn();
     if (first === undefined) {
-      logger.log(`[${this.model}]: [session] ${this.sessionId}: flush skipped, the session has no turn`);
+      logger.log(`[${this.model}]: [session] ${this.sessionId}: save skipped, the session has no turn`);
       return;
     }
 
@@ -319,10 +331,33 @@ export class AxleSession {
     const row = [this.sessionId, this.session.timestamp, encodedDescription, content].map(AxleSession.csvField);
     const line = `${row.join(',')}\n`;
 
-    this.writeRow(target, line);
+    // Only the FIRST save of a session may roll the store: once saved, the id
+    // already owns a record, so later saves must keep writing into the current
+    // file and override that record in place.
+    const roll = this.session.saved !== true;
+    this.writeRow(target, line, roll);
+    this.session.saved = true;
     logger.log(
-      `[${this.model}]: [session] ${this.sessionId}: flushed to ${target} (description='${description}', ${line.length} chars)`
+      `[${this.model}]: [session] ${this.sessionId}: saved to ${target} (description='${description}', ${line.length} chars)`
     );
+  }
+
+  /**
+   * Persist the wrapped session with {@link AxleSession.save}, then move on to
+   * a fresh empty session.
+   *
+   * Same persistence as {@link AxleSession.save}, plus the wrapper switches to
+   * a new session afterwards, so a flushed session is never extended by later
+   * turns. An empty session has nothing to persist and is left untouched.
+   */
+  flush(): void {
+    const first = this.firstTurn();
+    if (first === undefined) {
+      logger.log(`[${this.model}]: [session] ${this.sessionId}: flush skipped, the session has no turn`);
+      return;
+    }
+
+    this.save();
 
     // Start a fresh session so later turns never extend the persisted one.
     this.session = AxleSession.createSession();
@@ -359,22 +394,76 @@ export class AxleSession {
   }
 
   /**
-   * Append one row to a model's CSV store, rolling the store when it is full.
+   * Write one row to a model's CSV store, overriding the session's own record.
    *
-   * The roll happens BEFORE the append on purpose: archiving afterwards would
-   * leave the row just written inside the archive, while rolling first
-   * guarantees the newest row lands in the live file that read/load/getAll
-   * scan. A store that is missing - the usual case right after a roll - is
-   * created together with the CSV header row.
+   * `roll` decides whether a full store is archived first: {@link AxleSession.save}
+   * passes true only for the first save of a session, so a later save can never
+   * move the store it is about to edit. The roll happens BEFORE the write on
+   * purpose: archiving afterwards would leave the row just written inside the
+   * archive, while rolling first guarantees the newest row lands in the live file
+   * that read/load/getAll scan.
+   *
+   * A record already carrying {@link AxleSession.sessionId} is overridden in
+   * place by {@link AxleSession.replaceRow}, so saving the same session twice
+   * keeps one record instead of appending a duplicate; when no such record
+   * exists the line is appended instead. A store that is missing - the usual
+   * case right after a roll - is created together with the CSV header row.
    */
-  private writeRow(target: string, line: string): void {
-    this.rollIfNeeded(target);
-
-    if (fs.existsSync(target)) {
-      fs.appendFileSync(target, line, 'utf-8');
-    } else {
-      fs.writeFileSync(target, `sessionid,timestamp,description,content\n${line}`, 'utf-8');
+  private writeRow(target: string, line: string, roll: boolean): void {
+    if (roll) {
+      this.rollIfNeeded(target);
     }
+
+    if (!fs.existsSync(target)) {
+      fs.writeFileSync(target, `sessionid,timestamp,description,content\n${line}`, 'utf-8');
+      return;
+    }
+
+    if (this.replaceRow(target, line)) {
+      return;
+    }
+    fs.appendFileSync(target, line, 'utf-8');
+  }
+
+  /**
+   * Override the record of the wrapped session in a CSV store, in place.
+   *
+   * The store is parsed, the row whose first field equals
+   * {@link AxleSession.sessionId} is swapped for the fields of `line`, and the
+   * whole file is written back with every field re-encoded by
+   * {@link AxleSession.csvField}: the row order and the header row are kept, so
+   * the store stays a valid CSV and no duplicate record appears.
+   *
+   * Returns false - leaving the store untouched - when the session has no
+   * record there yet, which is the case of a first save that the caller handles
+   * by appending.
+   */
+  private replaceRow(target: string, line: string): boolean {
+    const rows = AxleSession.parseCsv(fs.readFileSync(target, 'utf-8'));
+    // `line` is a single CSV row, so parsing it yields exactly one row.
+    const next = AxleSession.parseCsv(line)[0];
+    if (next === undefined) {
+      return false;
+    }
+
+    let replaced = false;
+    for (let index = 0; index < rows.length; index++) {
+      const row = rows[index];
+      // The header row never matches, as its first field is "sessionid".
+      if (row.length >= 4 && row[0] === this.sessionId) {
+        rows[index] = next;
+        replaced = true;
+        break;
+      }
+    }
+    if (!replaced) {
+      return false;
+    }
+
+    const output = rows.map((row) => row.map((field) => AxleSession.csvField(field)).join(','));
+    fs.writeFileSync(target, `${output.join('\n')}\n`, 'utf-8');
+    logger.log(`[${this.model}]: [session] ${this.sessionId}: overrode its record in ${target}`);
+    return true;
   }
 
   /**
@@ -555,6 +644,9 @@ export class AxleSession {
     const previousId = this.session.sessionId;
     this.session.sessionId = AxleSession.generateId('ssn');
     this.session.timestamp = new Date().toISOString();
+    // The new id has no record of its own in the store, so the next save must
+    // treat this session as never saved and check the store for a roll.
+    this.session.saved = false;
     logger.log(
       `[${this.model}]: [session] loaded ${previousId} from ${target} (${data.conversations.length} conversation(s), ${turns} turn(s)), continuing as ${this.session.sessionId}`
     );
@@ -1097,6 +1189,7 @@ export class AxleSession {
       sessionId: AxleSession.generateId('ssn'),
       timestamp: new Date().toISOString(),
       conversations: [],
+      saved: false,
     };
   }
 

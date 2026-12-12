@@ -32,7 +32,11 @@
  */
 
 import { openFileEditor } from './fileEditor';
-import { enterSearchInVisiblePathBox, setPathBoxOpenHandler } from './pathBox';
+import {
+  enterSearchInVisiblePathBox,
+  setPathBoxModelNameProvider,
+  setPathBoxOpenHandler
+} from './pathBox';
 import type { PathBoxHandle } from './pathBox';
 // ONE markdown-it configuration, shared with the chat log (src/renderer.ts), so
 // a .md file previewed here renders exactly as the same text does in the chat.
@@ -1748,3 +1752,20 @@ export function isViewSpaceOpen(): boolean {
 //
 // so pathBox never imports a host that imports it back.
 setPathBoxOpenHandler(openSearchResult);
+
+// The SEARCH BASE of every path box in this area is derived from the ACTIVE
+// MODEL's working directory (resolveBaseDir in src/pathBox.ts). The provider
+// below is not called once - resolveBaseDir evaluates it on EVERY search and
+// forwards the result to getWorkingDirInfo, so a model switch or a cd inside
+// the current model is picked up by the very next keystroke.
+//
+// It used to pass no model name at all, and the main process answers a
+// nameless question with process.cwd() (axle:getWorkingDirInfo in
+// src/main.ts): the box then walked the application's own start directory
+// instead of the model's tree, which is why a search seemed stuck in the
+// first working directory no matter what the user had opened since.
+//
+// Reading `currentModelName` here rather than capturing it at mount time is
+// what keeps the answer live: setViewSpaceModelName reassigns that module
+// state on every model switch.
+setPathBoxModelNameProvider(() => currentModelName);

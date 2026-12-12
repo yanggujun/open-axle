@@ -67,6 +67,31 @@ type OpenHandler = (filePath: string) => void | Promise<void>;
 let sharedOpenHandler: OpenHandler | null = null;
 
 /**
+ * Live name of the ACTIVE model, supplied by whichever host owns the tabs.
+ *
+ * resolveBaseDir asks the bridge for the working directory of THAT model on
+ * every single search. Without this the bridge call carried no model name at
+ * all, and the main process answers a nameless question with process.cwd()
+ * (see axle:getWorkingDirInfo in src/main.ts) - so the box searched the
+ * application's own start directory no matter which model the user was in and
+ * no matter where that model's working directory had since moved.
+ */
+let sharedModelNameProvider: (() => string | null | undefined) | null = null;
+
+/**
+ * Install the provider above.
+ *
+ * src/viewSpace.ts registers one that reads its own `currentModelName`, so a
+ * model switch is picked up by the very next keystroke instead of being frozen
+ * at the moment the box was built.
+ */
+export function setPathBoxModelNameProvider(
+  provider: (() => string | null | undefined) | null
+): void {
+  sharedModelNameProvider = provider;
+}
+
+/**
  * Every live path box, keyed by its root element.
  *
  * Lets a host reach the box WITHOUT threading a typed handle through every
@@ -381,8 +406,23 @@ export function buildPathBox(options: PathBoxOptions = {}): PathBoxHandle {
     const bridge = getBridge();
     let workspaceDir = '';
     if (bridge && typeof bridge.getWorkingDirInfo === 'function') {
+      // Ask for the ACTIVE MODEL's working directory, on EVERY search. The name
+      // is read here rather than captured when the box was built, so a model
+      // switch - or a cd inside the current model - is picked up by the next
+      // keystroke. This call used to pass NO name at all, and the main process
+      // answers a nameless question with process.cwd() (axle:getWorkingDirInfo
+      // in src/main.ts), which is exactly why the search kept walking the
+      // application's own start directory instead of the active model's tree.
+      let activeModel: string | undefined;
+      if (sharedModelNameProvider) {
+        try {
+          activeModel = sharedModelNameProvider() ?? undefined;
+        } catch (err) {
+          console.error('[pathBox] model-name provider failed', err);
+        }
+      }
       try {
-        const info = await bridge.getWorkingDirInfo();
+        const info = await bridge.getWorkingDirInfo(activeModel);
         if (info) {
           workspaceDir = info.kind === 'remote'
             ? 'ssh://' + info.serverName + info.path

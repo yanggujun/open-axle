@@ -400,6 +400,7 @@ export class AxleAgent {
         ({ result, attempt } = await this.processLlmResponse(chatResult, msgId, response, attempt));
 
         ({ msgId, followup, userInput, currentAttachments } = this.processActionCall(result, msgId, followup, userInput, currentAttachments));
+        this.session.save();
 
       } // end of while (followup)
     } catch (err) {
