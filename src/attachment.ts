@@ -239,11 +239,58 @@ export function clearAttachments(state: AttachmentState): void {
  * Opening is refused while no image is pending (the 'Images' button is
  * disabled in that state anyway); closing is always allowed.
  */
+/**
+ * Move the popover so it sits DIRECTLY ABOVE its own icon button.
+ *
+ * The popover is appended to .input-area (the full-width chat box) while the
+ * button lives in the top-left tool row, so the static `left: 0` in the CSS
+ * would pin the card to the far LEFT edge of the screen instead of above the
+ * button that opened it. This mirrors positionPrevRespIdPopup(): we measure
+ * the button inside the popover's offsetParent and shift the card's left edge
+ * to match, clamping it so the 320px card never spills outside the chat box.
+ * Vertical placement stays in CSS (`bottom: calc(100% + 8px)`).
+ */
+function positionAttachmentPopup(state: AttachmentState): void {
+  const popup = state.popup;
+  const btn = state.btn;
+  if (!popup || !btn) {
+    return;
+  }
+
+  const parent = (popup.offsetParent as HTMLElement | null) ?? document.body;
+  const parentRect = parent.getBoundingClientRect();
+  const btnRect = btn.getBoundingClientRect();
+
+  // `left` is measured from the offsetParent's padding box.
+  const originLeft = parentRect.left + (parent.clientLeft || 0);
+  const maxLeft = Math.max(0, parent.clientWidth - popup.offsetWidth);
+
+  let left = btnRect.left - originLeft;
+  if (left > maxLeft) {
+    left = maxLeft;
+  }
+  if (left < 0) {
+    left = 0;
+  }
+  popup.style.left = left + 'px';
+}
+
+/**
+ * Show/hide a chat box's attachment popover.
+ * Opening is refused while no image is pending (the 'Images' button is
+ * disabled in that state anyway); closing is always allowed.
+ */
 export function toggleAttachmentPopup(state: AttachmentState): void {
   if (!state || !state.popup) return;
   const isHidden = state.popup.classList.contains('hidden');
   if (isHidden && state.items.length === 0) return;
   state.popup.classList.toggle('hidden');
+  if (isHidden) {
+    // Anchor the card directly above ITS button, matching the previous
+    // response id popover. It must happen AFTER the 'hidden' class is
+    // removed, otherwise offsetWidth is 0 and the clamp maths would be wrong.
+    positionAttachmentPopup(state);
+  }
 }
 
 /**
@@ -532,6 +579,42 @@ export function clearPrevRespId(state: PrevRespIdState): void {
 }
 
 /**
+ * Move the popover so it sits DIRECTLY ABOVE its own icon button.
+ *
+ * The popover is appended to .input-area (the full-width chat box) while the
+ * button lives in the top-left tool row, so the static `left: 0` in the CSS
+ * would pin the card to the far LEFT edge of the screen instead of above the
+ * button that opened it. Here we measure the button inside the popover's
+ * offsetParent and shift the card's left edge to match, clamping it so the
+ * 320px card never spills outside the chat box. Vertical placement stays in
+ * CSS (`bottom: calc(100% + 8px)`), which already floats it above the box.
+ */
+function positionPrevRespIdPopup(state: PrevRespIdState): void {
+  const popup = state.popup;
+  const btn = state.btn;
+  if (!popup || !btn) {
+    return;
+  }
+
+  const parent = (popup.offsetParent as HTMLElement | null) ?? document.body;
+  const parentRect = parent.getBoundingClientRect();
+  const btnRect = btn.getBoundingClientRect();
+
+  // `left` is measured from the offsetParent's padding box.
+  const originLeft = parentRect.left + (parent.clientLeft || 0);
+  const maxLeft = Math.max(0, parent.clientWidth - popup.offsetWidth);
+
+  let left = btnRect.left - originLeft;
+  if (left > maxLeft) {
+    left = maxLeft;
+  }
+  if (left < 0) {
+    left = 0;
+  }
+  popup.style.left = left + 'px';
+}
+
+/**
  * Show/hide the popover. Opening focuses and selects the current id — but only
  * when the control is ENABLED: for a model that does not use the Responses API
  * the popover still opens (so the feature is discoverable), it just has no
@@ -541,6 +624,12 @@ export function togglePrevRespIdPopup(state: PrevRespIdState): void {
   if (!state || !state.popup) return;
   const isHidden = state.popup.classList.contains('hidden');
   state.popup.classList.toggle('hidden');
+  if (isHidden) {
+    // Anchor the card directly above ITS button. It must happen AFTER the
+    // 'hidden' class is removed, otherwise offsetWidth is 0 and the clamp
+    // maths would be wrong.
+    positionPrevRespIdPopup(state);
+  }
   if (isHidden && state.enabled !== false) {
     state.input.focus();
     state.input.select();

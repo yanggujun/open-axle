@@ -80,12 +80,20 @@
   height: 16px;
 }
 
-/* The popover: floats ABOVE the chat box, left-aligned with the button.
+/* The popover: floats DIRECTLY ABOVE its own attachment button, exactly like
+   the 'Previous response id' popover (.prev-resp-popup).
+
+   It is appended to .input-area (the full-width chat box) while the paperclip
+   button lives in the top-left tool row, so a static `left: 0` would pin the
+   card to the far LEFT edge of the screen. The inline `left` written by
+   positionAttachmentPopup() (src/attachment.ts) shifts it over the button and
+   clamps it inside the chat box; vertical placement stays pure CSS here.
+
    Dark card matching the app shell: #252526 surface, #444 border and the same
    shadow as the '+ Add' dropdown (see styles.css .add-menu). */
 .attachment-popup {
   position: absolute;
-  left: 0;
+  left: 0; /* overridden inline by positionAttachmentPopup() */
   right: auto;
   bottom: calc(100% + 8px);
   z-index: 60;
