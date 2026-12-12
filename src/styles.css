@@ -658,12 +658,16 @@ h1 {
   flex: 0 0 auto;
   min-width: 0;
   overflow: hidden;
-  /* Containing block for the dock's collapse button, so it can be positioned
-     with the SAME top/right values as the collapsed-state extend button
-     (.right-expand, which is position: fixed against the viewport). Without
-     this the two buttons are positioned by different mechanisms -- one against
-     the viewport, one by the flex layout -- and they drift apart even when
-     their declared widths and heights match. */
+  /* Containing block for the header's ACTIONS SLOT (.right-dock-actions),
+     which is `position: absolute` and pinned to this bar's top-right so tabs
+     can be hidden behind its opaque 34px surface. It is NOT the containing
+     block of the collapse button itself: that button is `position: fixed`
+     against the viewport (see the id-scoped rule higher up the sheet) with
+     exactly the same top/right values as the collapsed-state extend button
+     (.right-expand, also fixed): top: 4px, right: 6px -- 148px on Windows and
+     42px on Linux in both cases. Pinning BOTH controls to the viewport is what
+     makes them occupy one identical box, so toggling the dock never shifts
+     the control by a pixel. */
   position: relative;
 }
 
@@ -804,11 +808,33 @@ h1 {
    them regardless of order. */
 #right-workspace .right-dock-actions .right-dock-collapse,
 .right-workspace .right-dock-actions .right-dock-collapse {
-  position: static;
-  top: auto;
-  right: auto;
+  /* FIXED on the viewport, with the very same values as the collapsed-state
+     extend button (.right-expand): a 28x28 box pinned at top: 4px and
+     right: 6px -- plus the identical per-platform `right` offsets further down
+     (148px on Windows, 42px on Linux). That is the ONLY way the two controls
+     can truly share one spot: .right-expand is a viewport-fixed box, so a
+     button left to the container's flex centring is measured by a different
+     rule and always drifts a few pixels away from it, however carefully the
+     sizes are matched.
+
+     THE ID IS REQUIRED. The base `.right-dock-collapse` rule further down
+     declares `position: absolute`, `top`, `right` and `background: none`, and
+     the id-scoped selector (1,2,0) out-ranks it (0,1,0) regardless of order -
+     which is exactly why this override must restate every value it wants to
+     win with.
+
+     The container keeps its 34px opaque slot (tabs still hide behind it); this
+     button merely stops following the slot's flex centring, which used to park
+     it 3px in from the slot's right edge and a couple of pixels lower than
+     .right-expand. */
+  position: fixed;
+  top: 4px;
+  right: 6px;
   margin: 0;
   background: none;
+  /* The button now floats over the header's drag region; opt back out so the
+     click is never swallowed (mirrors .right-expand). */
+  -webkit-app-region: no-drag;
 }
 
 /* Hover keeps the accent highlight; id-scoped (1,2,1) so it beats the base
@@ -1546,27 +1572,31 @@ pre {
   /* Matched to the collapsed-state extend button (.right-expand) so the control
      does not jump or change shape when the dock toggles.
 
-     `.right-expand` is a 28x28 fixed box, pinned at top: 6px and 28px tall.
-     This button is positioned below with the very same values against the same
-     origin -- the header spends 6px on padding-top and an absolute `top: 6px`
-     measures from the header's padding box -- so the two boxes now span the
-     identical 6-34px band. (An earlier 24px, align-self: center box sat ~10px
-     lower, which is exactly why the two looked misaligned.)
+     THE PLACEMENT THAT ACTUALLY APPLIES is the id-scoped override near the top
+     of this sheet (`#right-workspace .right-dock-actions .right-dock-collapse`,
+     specificity 1,2,0). It pins the button FIXED against the VIEWPORT at the
+     very same coordinates as `.right-expand`: top: 4px, right: 6px -- 148px on
+     Windows and 42px on Linux in both cases -- so the two controls occupy one
+     identical 4-32px box directly below the window top, and toggling the dock
+     never moves the control by a pixel. (That override exists because the two
+     buttons are positioned by different rules -- a viewport-fixed box versus a
+     flex child of the 34px `.right-dock-actions` slot -- and a flex-centred
+     child always drifts a few pixels away from the fixed box however carefully
+     the sizes are matched.)
+
+     The declarations in THIS rule therefore only serve as the shared look and
+     size contract (`position: absolute; top: 4px; right: 6px` here is the
+     fallback for a hypothetical header-less button; every real instance is
+     inside `.right-dock-actions` and takes the fixed placement above).
 
      `padding: 0` is not cosmetic: with NO padding declared the browser applied
      the default button padding (~1px 6px), which enlarged the box past its
      declared size and pushed the chevron glyph off-centre.
 
-     It is ABSOLUTELY POSITIONED with the very same values as .right-expand:
-     top: 6px, right: 6px, width: 28px, height: 28px, padding: 0 (plus the same
-     per-platform right overrides). That is the only way the two controls can
-     truly share one spot -- a fixed box measured against the viewport and a
-     flex child measured by the row are positioned by different rules, so they
-     drifted apart however carefully their sizes were matched.
-
      `.right-dock-header` is `position: relative`, which makes it the containing
-     block for this button, and its padding-right still reserves the overlay's
-     width so the dock tabs cannot slide underneath it. */
+     block for the `.right-dock-actions` slot (NOT for this button, which is
+     viewport-fixed), and the header's padding-right still reserves the
+     overlay's width so the dock tabs cannot slide underneath it. */
   position: absolute;
   top: 4px;
   right: 6px;
@@ -2981,26 +3011,29 @@ pre {
    Two DIFFERENT things are handled here, and they no longer depend on each
    other:
 
-   1. The dock's collapse button (.right-dock-collapse) is ABSOLUTELY
-      POSITIONED against `.right-dock-header` (which declares position:
-      relative) with the very same values as the collapsed-state extend button
-      (.right-expand): top: 6px, right: 6px, width: 28px, height: 28px,
-      padding: 0 -- plus the matching per-platform `right` overrides just
-      below (148px on Windows, 42px on Linux). That is what makes the two
-      controls occupy one identical box, so toggling the dock does not move
-      it.
+   1. The dock's collapse button (.right-dock-collapse) is FIXED against the
+      VIEWPORT -- not positioned by this header -- with BYTE-IDENTICAL values
+      to the collapsed-state extend button (.right-expand): top: 4px,
+      right: 6px, width: 28px, height: 28px, padding: 0 -- plus the matching
+      per-platform `right` overrides applied by the id-scoped rules near the
+      top of this sheet (148px on Windows, 42px on Linux, exactly the numbers
+      `.right-expand` uses). Pinning both controls to the viewport with equal
+      coordinates is what makes them occupy one identical box, so toggling the
+      dock does not move the control.
 
    2. The `padding-right` below positions NO button. It only reserves the
-      overlay's width inside the header so the dock TABS stop before the
-      native window controls instead of running underneath them.
+      width of the header's 34px `.right-dock-actions` slot (plus the native
+      overlay's own width) inside the header, so the dock TABS stop before
+      that slot instead of running underneath it or the native window
+      controls.
 
-   Values: Windows keeps 146px of padding for its min/max/close trio; Linux
-   needs just 40px for its single close button.
+   Values: Windows keeps 172px of padding -- roughly 138px for its
+   min/max/close trio plus the slot's 34px; Linux needs 68px -- about 34px for
+   its single close button plus the same slot.
 
-   Vertically the two boxes coincide exactly: .right-expand is pinned at
-   top: 6px and 28px tall, and .right-dock-collapse is ABSOLUTELY POSITIONED
-   against this header at the same top: 6px with the same 28px height, so both
-   span the identical 6-34px band below the window top.
+   Vertically the two boxes coincide exactly, because both are viewport-fixed
+   with the SAME top: 4px and 28px height, so both span the identical 4-32px
+   band directly below the window top.
 
    macOS keeps no padding at all -- its traffic lights sit at the TOP LEFT and
    are cleared by the .platform-darwin .tab-bar inset instead. */
@@ -3026,22 +3059,35 @@ pre {
   padding-right: 68px;
 }
 
-/* The collapse button's right offsets, IDENTICAL to the extend button's above.
+/* The collapse button's platform right offsets -- COPIED VERBATIM from the
+   `.platform-win32 / .platform-linux .right-expand` rules above (148px on
+   Windows, 42px on Linux), not re-derived: the two controls must occupy one
+   identical box, so equal numbers are the whole point.
 
-   No inset correction is needed: `.right-dock-header` is the containing block
-   (position: relative) and its right edge sits flush with the window's right
-   edge -- the dock declares only a `border-left`, and neither #right-workspace
-   nor .right-dock-inner carries horizontal padding -- so an absolute `right`
-   here measures from the same line a fixed `right` would on .right-expand.
+   THE ID IS REQUIRED. The base placement of this button now lives in
+   `#right-workspace .right-dock-actions .right-dock-collapse` (specificity
+   1,2,0), which pins it at `right: 6px` for the ordinary case. A plain
+   `.platform-win32 .right-dock-collapse` selector (0,2,0) would LOSE to that
+   no matter where it sits in the sheet, so on Windows/Linux the button would
+   stay at 6px -- i.e. underneath the native window controls. These overrides
+   therefore repeat the same id + class chain (1,2,0, same component count,
+   so they win on source order) exactly the way the container's own
+   `.platform-* .right-dock-actions` rules are written.
+
+   No inset correction is needed: `right` on a fixed box measures from the
+   viewport's right edge, which is the same line `.right-expand` measures from,
+   so matching values mean matching positions.
 
    The two buttons are never on screen at once (.right-dock-inner is
    display: none !important while collapsed), so matching values are exactly
    what makes the control look stationary when the dock is toggled. */
-.platform-win32 .right-dock-collapse {
+.platform-win32 #right-workspace .right-dock-actions .right-dock-collapse,
+.platform-win32 .right-workspace .right-dock-actions .right-dock-collapse {
   right: 148px;
 }
 
-.platform-linux .right-dock-collapse {
+.platform-linux #right-workspace .right-dock-actions .right-dock-collapse,
+.platform-linux .right-workspace .right-dock-actions .right-dock-collapse {
   right: 42px;
 }
 
