@@ -2,6 +2,7 @@ import 'highlight.js/styles/github.css'
 import './styles.css';
 import './workingDir.css';
 import './attachment.css';
+import './skillConfig.css';
 import {
   createPrevRespIdState,
   registerPrevRespId,
@@ -14,7 +15,7 @@ import {
 import { renderMarkdownHtml } from './markdown';
 import { openFolderChooser } from './workingDir';
 import type { RemoteServer } from './workingDir';
-import { WorkingDir } from './common/common';
+import { FullSkillConfig, WorkingDir } from './common/common';
 // Message ids: shared with the main process through a dependency-free module
 // (common.ts pulls in fs/ssh2, so ./common/id is the reliable import here).
 import { generateMessageId } from './common/id';
@@ -46,7 +47,8 @@ import {
 } from './attachment';
 import { renderDiffInto } from './diffView';
 
-import { UP_ARROW_SVG, DOWN_ARROW_SVG, DOUBLE_UP_ARROW_SVG, SEND_ARROW_SVG, STOP_SVG, ICON_SKILLS, ICON_RELOAD, ICON_CLEAR, ICON_COLLAPSE_ALL, SCROLL_FIRST_ARROW_SVG, SCROLL_LAST_ARROW_SVG, appIconDataUrl } from './icons';
+import { UP_ARROW_SVG, DOWN_ARROW_SVG, DOUBLE_UP_ARROW_SVG, SEND_ARROW_SVG, STOP_SVG, ICON_SKILLS, ICON_RELOAD, ICON_CLEAR, ICON_COLLAPSE_ALL, SCROLL_FIRST_ARROW_SVG, SCROLL_LAST_ARROW_SVG, appIconDataUrl, ICON_SETTINGS } from './icons';
+import { openSkillConfigDialog } from './skillConfig';
 /**
  * Destination for a 'Save' action taken from the chat log or an image preview:
  * the folder pointed at by the HIGHLIGHT in the Files tab, expressed the way the
@@ -157,6 +159,8 @@ declare global {
       listEntries(dir: string): Promise<{ name: string; type: 'file' | 'folder' }[]>;
       listRemoteDir(serverName: string, remotePath?: string): Promise<{ path: string; dirs: string[]; error: string }>;
       getRemoteServers(): Promise<RemoteServer[]>;
+      getSkillConfigs(): Promise<FullSkillConfig>;
+      saveSkillConfigs(config: FullSkillConfig): Promise<{ ok: boolean; error?: string }>;
       getWorkingDir(modelName: string): Promise<string>;
       setWorkingDir(dir: string, modelName: string): Promise<boolean>;
       onBroadcast(cb: (data: AxleBroadcast) => void): () => void;
@@ -3131,6 +3135,23 @@ function renderTabs(): void {
   // bar's drag region and no tooltip ever appeared.
   appIcon.title = 'Open Axle';
   tabBar.prepend(appIcon);
+
+  // Settings icon button pinned IMMEDIATELY to the right of the app icon. It
+  // opens the Skill Configuration dialog (src/skillConfig.ts), where the
+  // access_db / curl / ssh / scp skill configs are added, edited and removed.
+  // Sized the same as the app icon (see .tabbar-settings in styles.css) and
+  // inserted right after it so the two read as one unit at the strip's left
+  // end on every rebuild.
+  const settingsBtn = document.createElement('button');
+  settingsBtn.className = 'tabbar-settings';
+  settingsBtn.type = 'button';
+  settingsBtn.innerHTML = ICON_SETTINGS;
+  settingsBtn.title = 'Skill settings';
+  settingsBtn.setAttribute('aria-label', 'Skill settings');
+  settingsBtn.addEventListener('click', () => {
+    void openSkillConfigDialog();
+  });
+  tabBar.insertBefore(settingsBtn, appIcon.nextSibling);
 
   for (const model of models) {
     const isActive = model.name === currentModelName;

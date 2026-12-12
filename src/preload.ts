@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer, IpcRendererEvent } from 'electron';
-import { WorkingDir } from './common/common';
+import { FullSkillConfig, WorkingDir } from './common/common';
 
 /** Model configuration shape (must match src/core/llm.ts). */
 export interface ModelConfig {
@@ -622,6 +622,23 @@ const axleApi = {
    */
   getRemoteServers: (): Promise<RemoteServer[]> =>
     ipcRenderer.invoke('axle:getRemoteServers'),
+
+  /**
+   * Read the FULL `.skill.config` document (every skill entry and all of its
+   * config items). Used by the Skill Configuration dialog
+   * (src/skillConfig.ts) to populate its four tabs.
+   */
+  getSkillConfigs: (): Promise<FullSkillConfig> =>
+    ipcRenderer.invoke('axle:getSkillConfigs'),
+
+  /**
+   * Persist the FULL `.skill.config` document, overwriting the file. The
+   * dialog sends the whole document in one call so the on-disk shape stays
+   * complete and consistent. Resolves { ok: true } on success or
+   * { ok: false, error } when the write fails.
+   */
+  saveSkillConfigs: (config: FullSkillConfig): Promise<{ ok: boolean; error?: string }> =>
+    ipcRenderer.invoke('axle:saveSkillConfigs', config),
 
   /**
    * Subscribe to broadcasts pushed from the main process. Each payload

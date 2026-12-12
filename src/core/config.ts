@@ -381,6 +381,26 @@ export function getFullSkillConfig(): FullSkillConfig {
   return config;
 }
 
+/**
+ * Persist a {@link FullSkillConfig} to `.axle/.skill.config`, overwriting the
+ * file. The document is written with 2-space indentation so it stays diffable
+ * and human-editable, exactly matching the format {@link getFullSkillConfig}
+ * reads back. When the file does not exist yet it is created.
+ *
+ * This is the write half of the Skill Configuration dialog: the renderer sends
+ * the whole document (every skill and all of its config items) in one call, so
+ * the on-disk shape is always the complete, consistent file.
+ */
+export function saveFullSkillConfig(config: FullSkillConfig): void {
+  const appHome = getAppHome();
+  const configPath = path.join(appHome, ".skill.config");
+  const normalized: FullSkillConfig = {
+    skill_configs: config.skill_configs ?? [],
+  };
+  const json = JSON.stringify(normalized, null, 2);
+  fs.writeFileSync(configPath, json, 'utf-8');
+}
+
 export function getFullWorkingPath(workingDir: WorkingDir | undefined): string {
   let cwd = '';
   if (workingDir?.kind === 'remote') {

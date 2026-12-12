@@ -3,7 +3,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { AxleAgent } from './core/agent';
 import { QueuedConduit, Protocol } from './core/conduit';
-import { LlmConfig, ModelConfig } from './core/config';
+import { LlmConfig, ModelConfig, getFullSkillConfig, saveFullSkillConfig } from './core/config';
 import { logger } from './core/logger';
 import { Tail } from './core/tail';
 import { getRemoteServers, resolveSkillConfig } from './core/executor';
@@ -1989,6 +1989,29 @@ function registerIpc(): void {
       return getRemoteServers();
     } catch {
       return [];
+    }
+  });
+
+  // Return the FULL `.skill.config` document (every skill entry and all of its
+  // config items) for the Skill Configuration dialog (src/skillConfig.ts).
+  // Falls back to an empty document so the dialog always opens.
+  ipcMain.handle('axle:getSkillConfigs', () => {
+    try {
+      return getFullSkillConfig();
+    } catch {
+      return { skill_configs: [] };
+    }
+  });
+
+  // Persist the FULL `.skill.config` document sent by the Skill Configuration
+  // dialog, overwriting the file. Returns { ok: true } on success or
+  // { ok: false, error } when the write fails, so the dialog can report it.
+  ipcMain.handle('axle:saveSkillConfigs', (_e, config: ReturnType<typeof getFullSkillConfig>) => {
+    try {
+      saveFullSkillConfig(config);
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
     }
   });
 

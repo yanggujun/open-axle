@@ -438,6 +438,39 @@ h1 {
   -webkit-user-drag: none;
 }
 
+/* Settings icon button, pinned IMMEDIATELY to the right of the app icon in
+   renderTabs(). It is sized to match .tabbar-app-icon (aligned to the tabs'
+   full height, a ~30px square) so the pair reads as one unit at the left end
+   of the strip, and it is reset to a plain icon button so the gear inherits
+   the tab-bar text colour. */
+.tab-bar .tabbar-settings {
+  flex: 0 0 auto;
+  align-self: stretch;
+  width: 30px;
+  min-width: 30px;
+  margin-right: 6px;
+  padding: 0;
+  background: none;
+  border: none;
+  color: #cccccc;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  border-radius: 4px;
+  -webkit-app-region: no-drag;
+  -webkit-user-drag: none;
+}
+
+.tab-bar .tabbar-settings:hover {
+  color: #ffffff;
+  background: #3a3a3d;
+}
+
+.tab-bar .tabbar-settings:active {
+  background: #45454a;
+}
+
 .tab-button {
   display: flex;
   align-items: center;
