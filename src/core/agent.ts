@@ -511,7 +511,14 @@ export class AxleAgent {
       }
     } else if (textType === TextType.JSON || textType == TextType.TRAILING_JSON) {
       result = await this.execute(payload, msgId) as ExecutionResponse | string;
-      if (text) {
+      // Skill modules are loaded at runtime via createRequire()/require(), so
+      // they resolve their OWN copy of ExecutionResponse and `instanceof`
+      // returns false even for a valid result. Use the structural guard.
+      const isSequential =
+        ExecutionResponse.isExecutionResponse(result) && result.sequential === true;
+      // A sequential result is handed back to the LLM to decide what to do
+      // next, so its trailing text must NOT be printed to the UI here.
+      if (!isSequential && text) {
         this.conduit.sendMessage(msgId, `${text}`, 'md', undefined, this.session);
       }
     } else {
@@ -575,7 +582,8 @@ export class AxleAgent {
         const executor = executors[action];
         try {
           const response: ExecutionResponse = await executor(jsonPayload, this.runtime);
-          return response;
+          const normalized = new ExecutionResponse(response.content, response.format, true, false, response.format, response.mimeType, response.persist);
+          return normalized;
         } catch (err) {
           // A failing executor must never leave the UI waiting for a message.
           const reason = err instanceof Error ? err.message : String(err);
@@ -584,7 +592,7 @@ export class AxleAgent {
           return new ExecutionResponse(`Error executing ${action}: ${reason}`, '', false, true);
         }
       } else {
-        logger.log('[${this.name}]: no action is defined');
+        logger.log(`[${this.name}]: no action is defined`);
         const data = extractJson(jsonPayload);
         if (data) {
           const props: Record<string, any> = {};
