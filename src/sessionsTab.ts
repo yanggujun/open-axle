@@ -50,7 +50,7 @@ import type { RightTabContext, RightTabInstance } from './rightWorkspace';
 import type { StoredSession, StoredTurn } from './preload';
 import { actionTipRows, attachHoverTip, hideHoverTip } from './hoverTip';
 import { openSessionDetail } from './sessionDetail';
-import { attachTurnDetailButton } from './turnDetail';
+import { attachTurnDetailButton, type TurnDetailEntry } from './turnDetail';
 
 /** The dock tab id used to open this view. */
 export const SESSIONS_TAB_ID = 'sessions';
@@ -827,6 +827,16 @@ function setCvsCollapsed(fold: ConversationFold, collapsed: boolean): void {
  * instead of leaving an empty box.
  */
 function renderSessionBody(body: HTMLElement, session: StoredSession): void {
+  // Every turn of the session, in drawing order, so the turn dialog opened from
+  // any of them can step between neighbours with its header arrows (see
+  // src/turnDetail.ts).
+  const turnEntries: TurnDetailEntry[] = [];
+  for (const cvs of session.conversations) {
+    for (const turn of cvs.turns) {
+      turnEntries.push({ turn: turn, sessionId: session.sessionId, cvsId: cvs.cvsId });
+    }
+  }
+
   let turnCount = 0;
 
   for (const cvs of session.conversations) {
@@ -858,7 +868,7 @@ function renderSessionBody(body: HTMLElement, session: StoredSession): void {
     group.appendChild(turns);
 
     for (const turn of cvs.turns) {
-      turns.appendChild(buildTurnBlock(turn, session.sessionId, cvs.cvsId));
+      turns.appendChild(buildTurnBlock(turn, session.sessionId, cvs.cvsId, turnEntries));
       turnCount += 1;
     }
 
@@ -906,7 +916,12 @@ const MAX_MESSAGE_CHARS = 300;
  * Hovering it reveals a 'details' button that opens the full turn dialog (see
  * src/turnDetail.ts), which draws every field of the turn without clipping.
  */
-function buildTurnBlock(turn: StoredTurn, sessionId: string, cvsId: string): HTMLElement {
+function buildTurnBlock(
+  turn: StoredTurn,
+  sessionId: string,
+  cvsId: string,
+  turns: TurnDetailEntry[]
+): HTMLElement {
   const block = document.createElement('div');
   block.className = 'session-turn';
   // The turn's message id travels in the markup, like a session row's
@@ -932,7 +947,12 @@ function buildTurnBlock(turn: StoredTurn, sessionId: string, cvsId: string): HTM
   // Hovering the turn also reveals a 'details' button in its top-right corner:
   // it opens the full turn dialog (src/turnDetail.ts), which draws every field
   // of the turn without clipping anything.
-  attachTurnDetailButton(block, { turn: turn, sessionId: sessionId, cvsId: cvsId });
+  attachTurnDetailButton(block, {
+    turn: turn,
+    sessionId: sessionId,
+    cvsId: cvsId,
+    turns: turns,
+  });
   return block;
 }
 

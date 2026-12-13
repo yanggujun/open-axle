@@ -23,21 +23,45 @@
  * The turn is passed in MEMORY rather than re-read by id: the caller already
  * holds the whole object, so there is nothing to fetch and nothing to fail.
  *
+ * Searching: the header carries the same search box the session dialog has,
+ * focused with Ctrl+F. It highlights every match inside the rendered text
+ * (never inside the chrome), reports 'n/total' and steps through the matches
+ * with Enter, the arrow buttons or Shift+Enter, scrolling the active one into
+ * view.
+ *
+ * Navigating: the header's up/down buttons step to the PREVIOUS and NEXT turn of
+ * the ordered list the dialog was opened with - the turns the host drew, in
+ * drawing order. Stepping re-opens the dialog on the neighbour, so only one
+ * modal is ever on screen. Without such a list (or when the open turn is not in
+ * it) both buttons are disabled.
+ *
  * Presentation lives in src/turnDetail.css (.turn-detail-*).
  */
 
 import './turnDetail.css';
 import { hideHoverTip } from './hoverTip';
+import { CHEVRON_DOWN_SVG, CHEVRON_UP_SVG } from './icons';
 import type { StoredProtocol, StoredTurn } from './preload';
 
-/** What the dialog needs to open. */
-export interface TurnDetailOptions {
+/** One turn the header's up/down buttons can step to. */
+export interface TurnDetailEntry {
   /** The turn to draw. */
   turn: StoredTurn;
   /** Id of the session the turn belongs to, shown as metadata. */
   sessionId?: string;
   /** Conversation the turn belongs to, shown as metadata. */
   cvsId?: string;
+}
+
+/** What the dialog needs to open. */
+export interface TurnDetailOptions extends TurnDetailEntry {
+  /**
+   * Ordered turns the header's up/down buttons step through, in the order the
+   * host drew them. When it is omitted (or the open turn is not in it) both
+   * buttons are disabled, so the dialog still opens for a caller that has no
+   * list to walk.
+   */
+  turns?: TurnDetailEntry[];
 }
 
 /** What {@link attachTurnDetailButton} needs. */
@@ -143,6 +167,7 @@ export function attachTurnDetailButton(target: HTMLElement, options: TurnDetailB
       turn: options.turn,
       sessionId: options.sessionId,
       cvsId: options.cvsId,
+      turns: options.turns,
     });
   });
 
@@ -161,7 +186,7 @@ export function openTurnDetail(options: TurnDetailOptions): void {
   // One dialog at a time: the previous one owns a document-level key handler.
   closeTurnDetail();
 
-  const { turn, sessionId, cvsId } = options;
+  const { turn, sessionId, cvsId, turns } = options;
 
   const previousFocus = document.activeElement;
   openRestoreFocus = () => {
@@ -200,6 +225,99 @@ export function openTurnDetail(options: TurnDetailOptions): void {
   titles.appendChild(subtitle);
   header.appendChild(titles);
 
+  // ------------------------------------------------------- turn steppers
+  // The up/down buttons step through the ORDERED list the dialog was opened
+  // from - the turns the host drew, in drawing order - so 'up' walks towards
+  // the previous turn and 'down' towards the next one. The list is optional:
+  // without it, or when the open turn is not in it, both buttons stay disabled
+  // and the dialog behaves exactly as before.
+  const turnList = turns ?? [];
+  let currentIndex = turnList.findIndex((entry) => entry.turn === turn);
+  if (currentIndex < 0 && turn.msgId && turn.msgId.length > 0) {
+    currentIndex = turnList.findIndex((entry) => entry.turn.msgId === turn.msgId);
+  }
+
+  // Re-open the dialog on a neighbouring turn. Opening replaces the current
+  // dialog (openTurnDetail closes it first), so only one modal is on screen;
+  // the same ordered list travels along, which keeps stepping working.
+  const stepTo = (index: number): void => {
+    const entry = turnList[index];
+    if (!entry) {
+      return;
+    }
+    openTurnDetail({
+      turn: entry.turn,
+      sessionId: entry.sessionId,
+      cvsId: entry.cvsId,
+      turns: turnList,
+    });
+  };
+
+  const prevTurnBtn = document.createElement('button');
+  prevTurnBtn.type = 'button';
+  prevTurnBtn.className = 'turn-detail-nav-btn';
+  prevTurnBtn.title = 'Previous turn';
+  prevTurnBtn.setAttribute('aria-label', 'Previous turn');
+  prevTurnBtn.innerHTML = CHEVRON_UP_SVG;
+  prevTurnBtn.disabled = currentIndex <= 0;
+  prevTurnBtn.addEventListener('click', () => stepTo(currentIndex - 1));
+
+  const nextTurnBtn = document.createElement('button');
+  nextTurnBtn.type = 'button';
+  nextTurnBtn.className = 'turn-detail-nav-btn';
+  nextTurnBtn.title = 'Next turn';
+  nextTurnBtn.setAttribute('aria-label', 'Next turn');
+  nextTurnBtn.innerHTML = CHEVRON_DOWN_SVG;
+  nextTurnBtn.disabled = currentIndex < 0 || currentIndex >= turnList.length - 1;
+  nextTurnBtn.addEventListener('click', () => stepTo(currentIndex + 1));
+
+  // ---------------------------------------------------------------- search
+  // Same layout as the session detail header: the MATCH steppers sit in their
+  // own group LEFT of the box, and the TURN steppers sit INSIDE the box, after
+  // the input and its counter.
+  const searchNavWrap = document.createElement('div');
+  searchNavWrap.className = 'turn-detail-nav';
+
+  const searchWrap = document.createElement('div');
+  searchWrap.className = 'turn-detail-search';
+
+  const searchInput = document.createElement('input');
+  searchInput.type = 'text';
+  searchInput.className = 'turn-detail-search-input';
+  searchInput.placeholder = 'Search (Ctrl+F)';
+  searchInput.setAttribute('aria-label', 'Search the turn detail');
+
+  const searchCount = document.createElement('span');
+  searchCount.className = 'turn-detail-search-count';
+  searchCount.textContent = '';
+
+  const prevBtn = document.createElement('button');
+  prevBtn.type = 'button';
+  prevBtn.className = 'turn-detail-search-btn';
+  prevBtn.title = 'Previous match (Shift+Enter)';
+  prevBtn.setAttribute('aria-label', 'Previous match');
+  prevBtn.textContent = '\u25B2';
+
+  const nextBtn = document.createElement('button');
+  nextBtn.type = 'button';
+  nextBtn.className = 'turn-detail-search-btn';
+  nextBtn.title = 'Next match (Enter)';
+  nextBtn.setAttribute('aria-label', 'Next match');
+  nextBtn.textContent = '\u25BC';
+
+  // Match arrows LEFT of the box, in their own group.
+  searchNavWrap.appendChild(prevBtn);
+  searchNavWrap.appendChild(nextBtn);
+  header.appendChild(searchNavWrap);
+
+  // The box and its counter, followed by the TURN arrows.
+  searchWrap.appendChild(searchInput);
+  searchWrap.appendChild(searchCount);
+  searchWrap.appendChild(prevTurnBtn);
+  searchWrap.appendChild(nextTurnBtn);
+  header.appendChild(searchWrap);
+
+  // ---------------------------------------------------------------- close
   const closeBtn = document.createElement('button');
   closeBtn.type = 'button';
   closeBtn.className = 'turn-detail-close';
@@ -214,7 +332,102 @@ export function openTurnDetail(options: TurnDetailOptions): void {
   const body = document.createElement('div');
   body.className = 'turn-detail-body';
   dialog.appendChild(body);
-  renderTurn(body, turn, sessionId, cvsId);
+
+  // Every searchable text block, with its ORIGINAL text, so a new query is
+  // applied over the untouched text instead of stacking marks on marks. The
+  // renderer registers each block as it draws it.
+  const blocks: { el: HTMLElement; text: string }[] = [];
+  renderTurn(body, turn, sessionId, cvsId, blocks);
+
+  // ------------------------------------------------------------ search state
+  let marks: HTMLElement[] = [];
+  let markIndex = -1;
+
+  const updateCount = (): void => {
+    if (marks.length === 0) {
+      searchCount.textContent = searchInput.value.length > 0 ? '0/0' : '';
+      return;
+    }
+    searchCount.textContent = `${markIndex + 1}/${marks.length}`;
+  };
+
+  /** Move the 'current' marker to marks[markIndex] and scroll it into view. */
+  const focusCurrent = (): void => {
+    for (const mark of marks) {
+      mark.classList.remove('turn-detail-mark-current');
+    }
+    if (markIndex < 0 || markIndex >= marks.length) {
+      return;
+    }
+    const mark = marks[markIndex];
+    mark.classList.add('turn-detail-mark-current');
+    mark.scrollIntoView({ block: 'center' });
+  };
+
+  /** Rebuild every block's text with the matches of `query` highlighted. */
+  const applySearch = (query: string): void => {
+    // Put the plain text back first, so no stale mark survives the new query.
+    for (const block of blocks) {
+      block.el.textContent = block.text;
+    }
+    marks = [];
+    markIndex = -1;
+
+    const needle = query.trim().toLowerCase();
+    if (needle.length > 0) {
+      for (const block of blocks) {
+        const haystack = block.text.toLowerCase();
+        let from = 0;
+        let at = haystack.indexOf(needle, from);
+        if (at === -1) {
+          continue;
+        }
+
+        const frag = document.createDocumentFragment();
+        while (at !== -1) {
+          if (at > from) {
+            frag.appendChild(document.createTextNode(block.text.slice(from, at)));
+          }
+          const mark = document.createElement('mark');
+          mark.className = 'turn-detail-mark';
+          mark.textContent = block.text.slice(at, at + needle.length);
+          frag.appendChild(mark);
+          marks.push(mark);
+          from = at + needle.length;
+          at = haystack.indexOf(needle, from);
+        }
+        frag.appendChild(document.createTextNode(block.text.slice(from)));
+        block.el.textContent = '';
+        block.el.appendChild(frag);
+      }
+    }
+
+    if (marks.length > 0) {
+      markIndex = 0;
+      focusCurrent();
+    }
+    updateCount();
+  };
+
+  /** Step through the matches, wrapping around at both ends. */
+  const stepSearch = (delta: number): void => {
+    if (marks.length === 0) {
+      return;
+    }
+    markIndex = (markIndex + delta + marks.length) % marks.length;
+    focusCurrent();
+    updateCount();
+  };
+
+  searchInput.addEventListener('input', () => applySearch(searchInput.value));
+  searchInput.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      stepSearch(event.shiftKey ? -1 : 1);
+    }
+  });
+  prevBtn.addEventListener('click', () => stepSearch(-1));
+  nextBtn.addEventListener('click', () => stepSearch(1));
 
   // ------------------------------------------------------------ dismissal
   closeBtn.addEventListener('click', () => closeTurnDetail());
@@ -231,6 +444,12 @@ export function openTurnDetail(options: TurnDetailOptions): void {
     if (event.key === 'Escape') {
       event.preventDefault();
       closeTurnDetail();
+      return;
+    }
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'f') {
+      event.preventDefault();
+      searchInput.focus();
+      searchInput.select();
     }
   };
   document.addEventListener('keydown', onKeyDown, true);
@@ -245,12 +464,16 @@ export function openTurnDetail(options: TurnDetailOptions): void {
  * Draw the whole turn into `body`: metadata, request, response, then every
  * recorded message. Nothing is clipped - a long text scrolls inside its own
  * block, and a payload that may be a whole file is disclosed on demand.
+ *
+ * `blocks` receives every drawn text element with its text, which is what the
+ * header search re-renders with highlights.
  */
 function renderTurn(
   body: HTMLElement,
   turn: StoredTurn,
   sessionId: string | undefined,
-  cvsId: string | undefined
+  cvsId: string | undefined,
+  blocks: { el: HTMLElement; text: string }[]
 ): void {
   // ------------------------------------------------------------- meta
   const meta = buildSection('Turn');
@@ -266,13 +489,18 @@ function renderTurn(
   request.appendChild(buildMetaRow('from', requestFrom && requestFrom.length > 0 ? requestFrom : '(unknown)'));
 
   const requestText = turn.request ? turn.request.content : '';
-  request.appendChild(buildTextBlock('content', requestText, 'request'));
+  request.appendChild(buildTextBlock('content', requestText, 'request', blocks));
 
   // Attachments are carried by the STORED turn, but the renderer-side mirror
   // narrows the request to its content and origin, so they are read from the
   // raw object instead of the declared type.
   for (const attachment of readAttachments(turn)) {
-    const block = buildTextBlock(`attachment (${attachment.format || 'unknown format'})`, attachment.content, 'request');
+    const block = buildTextBlock(
+      `attachment (${attachment.format || 'unknown format'})`,
+      attachment.content,
+      'request',
+      blocks
+    );
     request.appendChild(block);
   }
   body.appendChild(request);
@@ -281,7 +509,7 @@ function renderTurn(
   const response = buildSection('Response');
   const responseHalf = turn.response;
   response.appendChild(buildMetaRow('resp id', responseHalf && responseHalf.respId ? responseHalf.respId : '(none)'));
-  response.appendChild(buildTextBlock('content', responseHalf ? responseHalf.content : '', 'response'));
+  response.appendChild(buildTextBlock('content', responseHalf ? responseHalf.content : '', 'response', blocks));
 
   const binary = responseHalf ? responseHalf.binary : null;
   if (binary) {
@@ -301,7 +529,7 @@ function renderTurn(
     messageSection.appendChild(empty);
   } else {
     messages.forEach((protocol, index) => {
-      messageSection.appendChild(buildMessage(protocol, index));
+      messageSection.appendChild(buildMessage(protocol, index, blocks));
     });
   }
   body.appendChild(messageSection);
@@ -343,9 +571,15 @@ function buildMetaRow(key: string, value: string): HTMLElement {
  *
  * The text is written with textContent, never innerHTML, so a payload holding
  * '<' or '&' is shown verbatim instead of being parsed as markup; an empty text
- * says so rather than leaving an unexplained empty box.
+ * says so rather than leaving an unexplained empty box. The value element is
+ * registered in `blocks` so the header search can highlight it.
  */
-function buildTextBlock(label: string, text: string, kind: 'request' | 'response' | 'message'): HTMLElement {
+function buildTextBlock(
+  label: string,
+  text: string,
+  kind: 'request' | 'response' | 'message',
+  blocks: { el: HTMLElement; text: string }[]
+): HTMLElement {
   const block = document.createElement('div');
   block.className = `turn-detail-block turn-detail-block-${kind}`;
 
@@ -359,6 +593,8 @@ function buildTextBlock(label: string, text: string, kind: 'request' | 'response
 
   block.appendChild(tag);
   block.appendChild(value);
+
+  blocks.push({ el: value, text: value.textContent ?? '' });
   return block;
 }
 
@@ -415,7 +651,11 @@ function hasMiscContent(misc: unknown): boolean {
 }
 
 /** One recorded protocol message, with every field it carries. */
-function buildMessage(protocol: StoredProtocol, index: number): HTMLElement {
+function buildMessage(
+  protocol: StoredProtocol,
+  index: number,
+  blocks: { el: HTMLElement; text: string }[]
+): HTMLElement {
   const item = document.createElement('div');
   item.className = 'turn-detail-message';
 
@@ -435,10 +675,10 @@ function buildMessage(protocol: StoredProtocol, index: number): HTMLElement {
   item.appendChild(head);
 
   if (typeof protocol.message === 'string' && protocol.message.length > 0) {
-    item.appendChild(buildTextBlock('message', protocol.message, 'message'));
+    item.appendChild(buildTextBlock('message', protocol.message, 'message', blocks));
   }
   if (typeof protocol.content === 'string' && protocol.content.length > 0) {
-    item.appendChild(buildTextBlock('content', protocol.content, 'message'));
+    item.appendChild(buildTextBlock('content', protocol.content, 'message', blocks));
   }
 
   // An empty misc object records nothing to read, so it is skipped whole

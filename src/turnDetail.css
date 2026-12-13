@@ -321,3 +321,125 @@
   line-height: 1.5;
   color: #888;
 }
+
+/* ------------------------------------------------------------------ */
+/* Search box (focused with Ctrl+F) and header steppers                */
+/* ------------------------------------------------------------------ */
+/* Same header layout as the session detail dialog: the MATCH steppers  */
+/* sit in their own group LEFT of the box (.turn-detail-nav), while the */
+/* TURN steppers (.turn-detail-nav-btn) sit INSIDE the box, after the   */
+/* input and its counter.                                              */
+.turn-detail-search {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+}
+
+.turn-detail-search-input {
+  width: 200px;
+  box-sizing: border-box;
+  padding: 5px 8px;
+  border: 1px solid #444;
+  border-radius: 5px;
+  background-color: #1a1a1a;
+  color: #e0e0e0;
+  font-family: inherit;
+  font-size: 12px;
+  outline: none;
+  user-select: text;
+}
+
+.turn-detail-search-input:focus {
+  border-color: #4fc3f7;
+}
+
+.turn-detail-search-input::placeholder {
+  color: #6f6f6f;
+}
+
+/* 'n/total' match counter; a fixed width keeps the arrows from shifting. */
+.turn-detail-search-count {
+  min-width: 44px;
+  font-size: 11px;
+  color: #9e9e9e;
+  text-align: center;
+  white-space: nowrap;
+}
+
+/* Step through the matches. */
+.turn-detail-search-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid #444;
+  border-radius: 5px;
+  background: none;
+  color: #9e9e9e;
+  font-size: 10px;
+  line-height: 1;
+  cursor: pointer;
+  transition: color 0.12s ease, background-color 0.12s ease, border-color 0.12s ease;
+}
+
+.turn-detail-search-btn:hover {
+  color: #ffffff;
+  background-color: #37373a;
+  border-color: #4fc3f7;
+}
+
+/* The group holding the MATCH steppers, left of the box. */
+.turn-detail-nav {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+}
+
+/* The TURN steppers: same footprint as the match steppers, so the header
+   reads as one set. They carry the chevron svg instead of a triangle. */
+.turn-detail-nav-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid #444;
+  border-radius: 5px;
+  background: none;
+  color: #9e9e9e;
+  line-height: 1;
+  cursor: pointer;
+  transition: color 0.12s ease, background-color 0.12s ease, border-color 0.12s ease;
+}
+
+.turn-detail-nav-btn:hover:not(:disabled) {
+  color: #ffffff;
+  background-color: #37373a;
+  border-color: #4fc3f7;
+}
+
+/* At either end of the list the button has nowhere to step to. */
+.turn-detail-nav-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+/* ------------------------------------------------------------------ */
+/* Search highlights                                                   */
+/* ------------------------------------------------------------------ */
+.turn-detail-mark {
+  border-radius: 2px;
+  background-color: #7a5c00;
+  color: #ffffff;
+}
+
+/* The match the arrows are currently on, brighter than the rest. */
+.turn-detail-mark-current {
+  background-color: #b8860b;
+  outline: 1px solid #ffd54f;
+}

@@ -39,7 +39,7 @@
 import './sessionDetail.css';
 import type { StoredProtocol, StoredSession, StoredTurn } from './preload';
 import { actionTipRows, attachHoverTip, hideHoverTip } from './hoverTip';
-import { attachTurnDetailButton } from './turnDetail';
+import { attachTurnDetailButton, type TurnDetailEntry } from './turnDetail';
 
 /** Bridge methods used by this dialog (subset of window.axle). */
 import { CHEVRON_UP_SVG, CHEVRON_DOWN_SVG, CHEVRON_RIGHT_SVG, CHEVRON_ALL_UP_SVG, CHEVRON_ALL_DOWN_SVG } from './icons';
@@ -599,6 +599,16 @@ function renderSession(
   sections: ConversationSection[],
   syncCollapseAll: () => void
 ): void {
+  // Every turn of the session, in drawing order, so the turn dialog opened from
+  // any of them can step between neighbours with its header arrows (see
+  // src/turnDetail.ts).
+  const turnEntries: TurnDetailEntry[] = [];
+  for (const cvs of session.conversations) {
+    for (const turn of cvs.turns) {
+      turnEntries.push({ turn: turn, sessionId: session.sessionId, cvsId: cvs.cvsId });
+    }
+  }
+
   let turnCount = 0;
 
   for (const cvs of session.conversations) {
@@ -632,7 +642,7 @@ function renderSession(
     section.appendChild(turns);
 
     for (const turn of cvs.turns) {
-      turns.appendChild(buildTurn(turn, session.sessionId, cvs.cvsId, blocks));
+      turns.appendChild(buildTurn(turn, session.sessionId, cvs.cvsId, blocks, turnEntries));
       turnCount += 1;
     }
 
@@ -680,7 +690,8 @@ function buildTurn(
   turn: StoredTurn,
   sessionId: string,
   cvsId: string,
-  blocks: { el: HTMLElement; text: string }[]
+  blocks: { el: HTMLElement; text: string }[],
+  turns: TurnDetailEntry[]
 ): HTMLElement {
   const wrap = document.createElement('div');
   wrap.className = 'session-detail-turn';
@@ -714,6 +725,7 @@ function buildTurn(
     turn: turn,
     sessionId: sessionId,
     cvsId: cvsId,
+    turns: turns,
     onBeforeOpen: () => closeSessionDetail(),
   });
   return wrap;
