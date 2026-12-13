@@ -1,6 +1,6 @@
 import * as fs from 'fs';
 import * as path from 'path';
-import { Runtime, ExecutionResponse, extractJson, getSequential, buildConnectConfig, connect, execCommand, shellQuote, fenceCode } from '../../common/common';
+import { Runtime, ExecutionResponse, extractJson, getSequential, asSequentialResult, buildConnectConfig, connect, execCommand, shellQuote, fenceCode } from '../../common/common';
 
 // ---------------------------------------------------------------------------
 // Safety
@@ -507,14 +507,14 @@ function skillFileGrepExecuteRemote(
   return grepFromPayloadRemote(jsonPayload, runtime);
 }
 
-export function execute(jsonPayload: string, runtime: Runtime): ExecutionResponse | Promise<ExecutionResponse> {
+export async function execute(jsonPayload: string, runtime: Runtime): Promise<ExecutionResponse> {
   // Navigate the Runtime structure: the resolved working directory lives at
   // runtime.workingDir (kind, serverName, path, server).
   const workingDir = runtime?.workingDir;
   if (workingDir && workingDir.kind === 'remote') {
-    return skillFileGrepExecuteRemote(jsonPayload, runtime);
+    return asSequentialResult(await skillFileGrepExecuteRemote(jsonPayload, runtime));
   }
-  return skillFileGrepExecute(jsonPayload, runtime);
+  return asSequentialResult(await skillFileGrepExecute(jsonPayload, runtime));
 }
 
 export const ACTION_NAME = "grep_file";

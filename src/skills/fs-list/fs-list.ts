@@ -3,7 +3,7 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
-import { Runtime, ExecutionResponse, extractJson, getSequential, buildConnectConfig, connect, execCommand, shellQuote } from '../../common/common';
+import { Runtime, ExecutionResponse, extractJson, getSequential, asSequentialResult, buildConnectConfig, connect, execCommand, shellQuote } from '../../common/common';
 
 // ---------------------------------------------------------------------------
 // Safety
@@ -437,14 +437,14 @@ function skillFsListExecuteRemote(
   return listFsFromPayloadRemote(jsonPayload, runtime);
 }
 
-export function execute(jsonPayload: string, runtime: Runtime): ExecutionResponse | string | Promise<ExecutionResponse | string> {
+export async function execute(jsonPayload: string, runtime: Runtime): Promise<ExecutionResponse> {
   // Navigate the Runtime structure: the resolved working directory lives at
   // runtime.workingDir (kind, serverName, path, server).
   const workingDir = runtime?.workingDir;
   if (workingDir && workingDir.kind === 'remote') {
-    return skillFsListExecuteRemote(jsonPayload, runtime);
+    return asSequentialResult(await skillFsListExecuteRemote(jsonPayload, runtime));
   }
-  return skillFsListExecute(jsonPayload, runtime);
+  return asSequentialResult(await skillFsListExecute(jsonPayload, runtime));
 }
 
 export const ACTION_NAME = "list_fs";

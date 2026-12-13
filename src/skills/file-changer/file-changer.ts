@@ -1,7 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { execSync } from 'child_process';
-import { ExecutionResponse, extractJson, getSequential, buildConnectConfig, connect, getSftp, sftpReadFile, sftpWriteFile, sftpMkdir, remoteFileExists, remoteIsInGitRepo, Runtime } from '../../common/common';
+import { ExecutionResponse, extractJson, getSequential, asSequentialResult, buildConnectConfig, connect, getSftp, sftpReadFile, sftpWriteFile, sftpMkdir, remoteFileExists, remoteIsInGitRepo, Runtime } from '../../common/common';
 import { Client } from 'ssh2';
 
 // ---------------------------------------------------------------------------
@@ -503,14 +503,14 @@ function skillFileChangerExecuteRemote(
   return changeFileFromPayloadRemote(jsonPayload, runtime);
 }
 
-export function execute(jsonPayload: string, runtime: Runtime): ExecutionResponse | Promise<ExecutionResponse> {
+export async function execute(jsonPayload: string, runtime: Runtime): Promise<ExecutionResponse> {
   // Navigate the Runtime structure: the resolved working directory lives at
   // runtime.workingDir (kind, serverName, path, server).
   const workingDir = runtime?.workingDir;
   if (workingDir && workingDir.kind === 'remote') {
-    return skillFileChangerExecuteRemote(jsonPayload, runtime);
+    return asSequentialResult(await skillFileChangerExecuteRemote(jsonPayload, runtime));
   }
-  return skillFileChangerExecute(jsonPayload, runtime);
+  return asSequentialResult(await skillFileChangerExecute(jsonPayload, runtime));
 }
 
 export const ACTION_NAME = "change_file";

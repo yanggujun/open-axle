@@ -15,7 +15,7 @@
  *   - exports execute() and ACTION_NAME
  */
 
-import { ExecutionResponse, extractJson, fenceCode, getSequential, Runtime } from '../../common/common';
+import { ExecutionResponse, extractJson, fenceCode, getSequential, asSequentialResult, Runtime } from '../../common/common';
 import { createDbExecutor } from '../../db/db';
 import type { DbConfig, DbType, DbExecutor } from '../../db/db';
 
@@ -398,8 +398,8 @@ function skillDbAccessorExecute(jsonPayload: string, runtime: Runtime): Promise<
   return runDbFromPayload(jsonPayload, runtime);
 }
 
-export function execute(jsonPayload: string, runtime: Runtime): Promise<ExecutionResponse | string> {
-  return skillDbAccessorExecute(jsonPayload, runtime);
+export async function execute(jsonPayload: string, runtime: Runtime): Promise<ExecutionResponse> {
+  return asSequentialResult(await skillDbAccessorExecute(jsonPayload, runtime));
 }
 
 export const ACTION_NAME = 'access_db';

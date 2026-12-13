@@ -15,7 +15,7 @@
 //   mode=attach -> only reuse an ALREADY-RUNNING browser that exposes one
 //   mode=auto   -> reuse when one answers, otherwise start one (default)
 
-import { Runtime, ExecutionResponse, extractJson, getSequential } from '../../common/common';
+import { Runtime, ExecutionResponse, extractJson, getSequential, asSequentialResult } from '../../common/common';
 import { BrowserConnectOptions, BrowserInterface } from '../../browser/browser-interface';
 import { closeBrowserInterface, getBrowserInterface } from '../../browser/browser-factory';
 
@@ -478,18 +478,18 @@ async function _runOperation(data: Record<string, any>): Promise<string> {
 export async function execute(
   jsonPayload: string,
   runtime?: Runtime
-): Promise<ExecutionResponse | string> {
+): Promise<ExecutionResponse> {
   let data: Record<string, any>;
   try {
     data = _normalize(jsonPayload, runtime);
   } catch (e: any) {
-    return 'Invalid payload: ' + e.message;
+    return asSequentialResult('Invalid payload: ' + e.message);
   }
 
   try {
     const content = await _runWithRetry(data);
-    return new ExecutionResponse(content, data.prompt, data.sequential, true);
+    return asSequentialResult(new ExecutionResponse(content, data.prompt, data.sequential, true));
   } catch (e: any) {
-    return 'web-accessor error (' + data.operation + '): ' + e.message;
+    return asSequentialResult('web-accessor error (' + data.operation + '): ' + e.message);
   }
 }

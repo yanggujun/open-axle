@@ -375,6 +375,16 @@ export class AxleAgent {
           break;
         }
 
+        // Echo the auto prompt composed by the previous processActionCall.
+        // Doing it here rather than there keeps the bubble in step with the
+        // turn it belongs to: nothing is shown when a stop was just requested,
+        // and the id is the one appendRequest records below. The first
+        // iteration carries the user's own message (already rendered by the
+        // send path), hence the flag.
+        if (!isUserMessage && userInput) {
+          this.conduit.sendMessage(msgId, userInput, 'md', undefined);
+        }
+
         // Get response from agent. Both APIs return the SAME shape:
         // { text, binary }. `text` drives the normal flow; `binary`, when
         // present (responses API image output), is forwarded to the UI.
@@ -435,10 +445,19 @@ export class AxleAgent {
   private processActionCall(result: string | ExecutionResponse, msgId: string, followup: boolean, userInput: string, currentAttachments: Attachment[] | undefined) {
     if (ExecutionResponse.isExecutionResponse(result)) {
       logger.log(`[${this.name}]: continue: ${result.sequential}`);
-      const needPrint = result.print;
+      // A result that ends the turn has no next-iteration echo to display it,
+      // so it must be printed here. A sequential result IS displayed - by the
+      // auto-prompt echo at the top of the next turn - EXCEPT for the rich
+      // formats, which cannot ride in that text echo: an image needs its URI,
+      // and a diff needs misc.origin / misc.new / misc.path to be painted.
+      // Note this no longer consults result.print: the decision now follows
+      // from `sequential`, so a skill cannot accidentally hide its own output.
+      const richFormat =
+        result.format === 'image' || result.format === 'svg' || result.format === 'diff';
+      const needPrint = !result.sequential || richFormat;
       const persist = result.persist;
       let imageUri: string | undefined = undefined;
-      if (needPrint && needPrint === true && result.content) {
+      if (needPrint && result.content) {
         if (result.format === 'image') {
           imageUri = buildImageUri(result.mimeType, result.content);
           this.conduit.sendMessage(msgId, '', result.format, imageUri, this.session);
@@ -455,18 +474,18 @@ export class AxleAgent {
       if (followup) {
         const nextPrompt = result.prompt;
         userInput = nextPrompt + '\n\n';
-        let imageUri: string | undefined = undefined;
         if (result.format === 'image') {
           currentAttachments = [{ format: result.mimeType, content: result.content }];
-          imageUri = buildImageUri(result.mimeType, result.content);
         } else {
           userInput += result.content;
           currentAttachments = undefined;
         }
 
-        // the auto prompt message belongs to the next turn, generate the new msg id and it will be recorded in next turn, here the message is not recorded.
+        // The auto prompt is echoed by the loop itself at the top of the next
+        // turn (see talk()), so it is NOT sent here - sending it in both places
+        // rendered the same text twice. Only the id has to be allocated now:
+        // the echo and the appendRequest of the next turn share it.
         msgId = generateMessageId();
-        this.conduit.sendMessage(msgId, userInput, result.format, imageUri);
       }
     } else {
       followup = false;
@@ -511,14 +530,9 @@ export class AxleAgent {
       }
     } else if (textType === TextType.JSON || textType == TextType.TRAILING_JSON) {
       result = await this.execute(payload, msgId) as ExecutionResponse | string;
-      // Skill modules are loaded at runtime via createRequire()/require(), so
-      // they resolve their OWN copy of ExecutionResponse and `instanceof`
-      // returns false even for a valid result. Use the structural guard.
-      const isSequential =
-        ExecutionResponse.isExecutionResponse(result) && result.sequential === true;
       // A sequential result is handed back to the LLM to decide what to do
       // next, so its trailing text must NOT be printed to the UI here.
-      if (!isSequential && text) {
+      if (text) {
         this.conduit.sendMessage(msgId, `${text}`, 'md', undefined, this.session);
       }
     } else {
@@ -582,8 +596,7 @@ export class AxleAgent {
         const executor = executors[action];
         try {
           const response: ExecutionResponse = await executor(jsonPayload, this.runtime);
-          const normalized = new ExecutionResponse(response.content, response.format, true, false, response.format, response.mimeType, response.persist);
-          return normalized;
+          return response;
         } catch (err) {
           // A failing executor must never leave the UI waiting for a message.
           const reason = err instanceof Error ? err.message : String(err);

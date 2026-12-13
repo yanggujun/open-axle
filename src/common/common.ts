@@ -118,6 +118,33 @@ export function getSequential(payload: Record<string, any>): [boolean, string] {
   }
   return [sequential, nextPrompt];
 }
+
+/**
+ * Normalize a skill executor result so the action result is ALWAYS handed back
+ * to the LLM for the next turn, and never printed to the UI by the executor
+ * itself. content/prompt/format/mimeType/persist/misc are preserved; only
+ * `sequential` and `print` are forced.
+ *
+ * Returns a NEW ExecutionResponse (never mutates the input) so callers that
+ * keep a reference to the original (e.g. for logging) are unaffected.
+ */
+export function asSequentialResult(result: ExecutionResponse | string | null | undefined): ExecutionResponse {
+  if (ExecutionResponse.isExecutionResponse(result)) {
+    const normalized = new ExecutionResponse(
+      result.content,
+      result.prompt,
+      true,
+      false,
+      result.format,
+      result.mimeType,
+      result.persist
+    );
+    normalized.misc = result.misc ?? {};
+    return normalized;
+  }
+  const content = result === null || result === undefined ? '' : String(result);
+  return new ExecutionResponse(content, '', true, false, 'md', '', true);
+}
 /**
  * Translate a resolved skill-config server entry into an ssh2 ConnectConfig,
  * supporting both password and private-key authentication.

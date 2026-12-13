@@ -1,7 +1,7 @@
 import * as http from 'http';
 import * as https from 'https';
 import { URL } from 'url';
-import { ExecutionResponse, extractJson, getSequential, Runtime } from '../../common/common';
+import { ExecutionResponse, extractJson, getSequential, asSequentialResult, Runtime } from '../../common/common';
 
 // ---------------------------------------------------------------------------
 // Safety
@@ -391,8 +391,8 @@ function skillCurlExecute(jsonPayload: string, runtime: Runtime): Promise<Execut
   return runCurlFromPayload(jsonPayload, runtime);
 }
 
-export function execute(jsonPayload: string, runtime: Runtime): Promise<ExecutionResponse | string> {
-  return skillCurlExecute(jsonPayload, runtime);
+export async function execute(jsonPayload: string, runtime: Runtime): Promise<ExecutionResponse> {
+  return asSequentialResult(await skillCurlExecute(jsonPayload, runtime));
 }
 
 export const ACTION_NAME = "curl";

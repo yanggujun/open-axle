@@ -1,6 +1,6 @@
 import * as fs from 'fs';
 import * as path from 'path';
-import { Runtime, ExecutionResponse, extractJson, getSequential, buildConnectConfig, connect, getSftp, sftpMkdir, sftpWriteFile, remoteFileExists } from '../../common/common';
+import { Runtime, ExecutionResponse, extractJson, getSequential, asSequentialResult, buildConnectConfig, connect, getSftp, sftpMkdir, sftpWriteFile, remoteFileExists } from '../../common/common';
 
 // ---------------------------------------------------------------------------
 // Safety
@@ -236,14 +236,14 @@ function skillFileCreatorExecuteRemote(
   return createFileFromPayloadRemote(jsonPayload, runtime);
 }
 
-export function execute(jsonPayload: string, runtime: Runtime): ExecutionResponse | string | Promise<ExecutionResponse | string> {
+export async function execute(jsonPayload: string, runtime: Runtime): Promise<ExecutionResponse> {
   // Navigate the Runtime structure: the resolved working directory lives at
   // runtime.workingDir (kind, serverName, path, server).
   const workingDir = runtime?.workingDir;
   if (workingDir && workingDir.kind === 'remote') {
-    return skillFileCreatorExecuteRemote(jsonPayload, runtime);
+    return asSequentialResult(await skillFileCreatorExecuteRemote(jsonPayload, runtime));
   }
-  return skillFileCreatorExecute(jsonPayload, runtime);
+  return asSequentialResult(await skillFileCreatorExecute(jsonPayload, runtime));
 }
 
 export const ACTION_NAME = "create_file";

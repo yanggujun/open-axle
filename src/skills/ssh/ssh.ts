@@ -1,6 +1,6 @@
 import * as fs from 'fs';
 import { Client, ConnectConfig } from 'ssh2';
-import { Runtime, ExecutionResponse, extractJson, getSequential } from '../../common/common';
+import { Runtime, ExecutionResponse, extractJson, getSequential, asSequentialResult } from '../../common/common';
 
 // ---------------------------------------------------------------------------
 // Safety
@@ -424,8 +424,8 @@ function skillSshExecute(jsonPayload: string, runtime: Runtime): Promise<Executi
   return runSshFromPayload(jsonPayload, runtime);
 }
 
-export function execute(jsonPayload: string, runtime: Runtime): Promise<ExecutionResponse | string> {
-  return skillSshExecute(jsonPayload, runtime);
+export async function execute(jsonPayload: string, runtime: Runtime): Promise<ExecutionResponse> {
+  return asSequentialResult(await skillSshExecute(jsonPayload, runtime));
 }
 
 export const ACTION_NAME = "ssh";
