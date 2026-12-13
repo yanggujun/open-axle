@@ -1982,6 +1982,25 @@ function registerIpc(): void {
     }
   });
 
+  // Return the per-model working-directory history used by the folder-selection
+  // dialog's history drop-down. The history belongs to the AGENT (it lives in
+  // <appHome>/settings/<model>.json and is written by AxleAgent.cd), so resolve
+  // the agent instead of reading the file here: a single writer/reader pair
+  // keeps the in-memory and on-disk copies in step.
+  ipcMain.handle('axle:getWorkingDirHistory', (_e, modelName?: string) => {
+    try {
+      const agent = resolveAgent(modelName);
+      if (agent) {
+        return agent.getWorkingDirHistory();
+      }
+    } catch (e) {
+      console.error('[axle] Failed to read working dir history:', e);
+    }
+    // Always answer with a well-formed (empty) history so the drop-down can
+    // render its 'no entries yet' state instead of failing to open.
+    return { local: [], remote: [] };
+  });
+
   // Return the configured remote servers (from the 'ssh'/'scp' skills in
   // .skill.config) for the folder-selection dialog's 'remote' tab drop-down.
   ipcMain.handle('axle:getRemoteServers', () => {

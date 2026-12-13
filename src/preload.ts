@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer, IpcRendererEvent } from 'electron';
-import { FullSkillConfig, WorkingDir } from './common/common';
+import { FullSkillConfig, WorkingDir, WorkingDirHistory } from './common/common';
 
 /** Model configuration shape (must match src/core/llm.ts). */
 export interface ModelConfig {
@@ -610,6 +610,14 @@ const axleApi = {
   getWorkingDirInfo: (
     modelName?: string
   ): Promise<WorkingDir> => ipcRenderer.invoke('axle:getWorkingDirInfo', modelName),
+
+  /**
+   * Return this model's working-directory history (local and remote lists,
+   * most recently used first). Used by the folder-selection dialog to populate
+   * the history drop-down next to the path label.
+   */
+  getWorkingDirHistory: (modelName?: string): Promise<WorkingDirHistory> =>
+    ipcRenderer.invoke('axle:getWorkingDirHistory', modelName),
 
   /** Set/persist the working directory for a model. */
   setWorkingDir: (dir: string, modelName: string): Promise<boolean> =>

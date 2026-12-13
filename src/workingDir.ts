@@ -6,7 +6,7 @@
 // workingDir.css; the window.axle bridge typings are declared globally in
 // renderer.ts.
 
-import { WorkingDir } from "./common/common";
+import { WorkingDir, WorkingDirHistory, WorkingDirHistoryEntry } from "./common/common";
 
 /**
  * A remote server entry discovered from the 'ssh' / 'scp' skills in
@@ -76,13 +76,29 @@ export function openFolderChooser(modelName: string): Promise<string | null> {
   const dialogBody = document.createElement('div');
   dialogBody.className = 'dir-dialog-body';
 
+  // History drop-down state, declared BEFORE the panes are built: buildPathRow()
+  // runs during the construction below and pushes its menu closers into
+  // closeHistoryMenus, so these must already be initialised here. Declaring
+  // them further down (next to the helpers that use them, or beside
+  // `currentPath`) would leave them in the temporal dead zone at the moment the
+  // first buildPathRow() call runs, throwing a ReferenceError every time the
+  // dialog opens.
+  let historyPromise: Promise<WorkingDirHistory> | null = null;
+  const closeHistoryMenus: Array<() => void> = [];
+
   // ---- 'Local' pane: the original directory browser ----
   const localPane = document.createElement('div');
   localPane.className = 'dir-dialog-pane dir-dialog-pane-local';
 
-  const pathLabel = document.createElement('div');
+  // The path is shown in a READ-ONLY input so the user can see (and copy) it
+  // but never type it: a directory is chosen either from the list below or
+  // from the history drop-down, and the value is always driven by the code.
+  const pathLabel = document.createElement('input');
+  pathLabel.type = 'text';
   pathLabel.className = 'dir-dialog-path';
-  localPane.appendChild(pathLabel);
+  pathLabel.readOnly = true;
+  pathLabel.title = 'Use the \u25be button to pick a directory from the history';
+  buildPathRow(localPane, pathLabel, 'local');
 
   const list = document.createElement('div');
   list.className = 'dir-dialog-list';
@@ -110,15 +126,172 @@ export function openFolderChooser(modelName: string): Promise<string | null> {
 
   // Remote path label + directory list, mirroring the local pane. The list is
   // populated over SSH via window.axle.listRemoteDir once a server is chosen.
-  const remotePathLabel = document.createElement('div');
+  // Same read-only input treatment for the remote pane: the remote path is
+  // driven by the directory browser / history drop-down, never typed by hand.
+  const remotePathLabel = document.createElement('input');
+  remotePathLabel.type = 'text';
   remotePathLabel.className = 'dir-dialog-path';
-  remotePane.appendChild(remotePathLabel);
+  remotePathLabel.readOnly = true;
+  remotePathLabel.title = 'Use the \u25be button to pick a directory from the history';
+  buildPathRow(remotePane, remotePathLabel, 'remote');
 
   const remoteList = document.createElement('div');
   remoteList.className = 'dir-dialog-list';
   remotePane.appendChild(remoteList);
 
   dialogBody.appendChild(remotePane);
+
+  // ---- History drop-down (per model; local and remote kept separate) ----
+  // `historyPromise` and `closeHistoryMenus` are declared above, BEFORE the
+  // panes were built (buildPathRow pushes its menu closers into the latter),
+  // so this block only holds the helpers that use them.
+  dialogBody.addEventListener('click', () => {
+    for (const close of closeHistoryMenus) {
+      close();
+    }
+  });
+
+  function loadHistory(): Promise<WorkingDirHistory> {
+    if (!historyPromise) {
+      historyPromise = window.axle.getWorkingDirHistory(modelName).catch((e) => {
+        console.error('Failed to load working dir history:', e);
+        return { local: [], remote: [] } as WorkingDirHistory;
+      });
+    }
+    return historyPromise;
+  }
+
+  // 'ssh://server/path' -> { serverName, path }. Mirrors parsePath in the main
+  // process: collapse duplicate slashes and strip a trailing one.
+  function parseRemoteDir(dir: string): { serverName: string; path: string } | null {
+    const match = /^ssh:\/\/([^/]+)(\/.*)?$/i.exec(dir.trim());
+    if (!match) {
+      return null;
+    }
+    const serverName = match[1].trim();
+    if (!serverName) {
+      return null;
+    }
+    let remotePath = (match[2] ?? '/').replace(/\/{2,}/g, '/');
+    if (remotePath.length > 1 && remotePath.endsWith('/')) {
+      remotePath = remotePath.slice(0, -1);
+    }
+    if (!remotePath.startsWith('/')) {
+      remotePath = '/' + remotePath;
+    }
+    return { serverName, path: remotePath };
+  }
+
+  /**
+   * Wraps a 'dir-dialog-path' input in a row with a history drop-down button
+   * and its (initially hidden) menu. `mode` selects which history list the
+   * menu shows, so the Local pane lists local dirs and the Remote pane lists
+   * ssh:// dirs.
+   */
+  function buildPathRow(container: HTMLElement, label: HTMLElement, mode: 'local' | 'remote'): void {
+    const row = document.createElement('div');
+    row.className = 'dir-dialog-path-row';
+
+    const historyBtn = document.createElement('button');
+    historyBtn.type = 'button';
+    historyBtn.className = 'dir-dialog-history-btn';
+    historyBtn.textContent = '\u25be';
+    historyBtn.title = 'Pick a directory from the history';
+    historyBtn.setAttribute('aria-haspopup', 'menu');
+    historyBtn.setAttribute('aria-expanded', 'false');
+
+    const menu = document.createElement('div');
+    menu.className = 'dir-dialog-history-menu hidden';
+    menu.setAttribute('role', 'menu');
+
+    const closeMenu = (): void => {
+      menu.classList.add('hidden');
+      historyBtn.setAttribute('aria-expanded', 'false');
+    };
+    closeHistoryMenus.push(closeMenu);
+
+    const toggleMenu = (): void => {
+      if (!menu.classList.contains('hidden')) {
+        closeMenu();
+        return;
+      }
+      void openMenu();
+    };
+
+    const pick = async (entry: WorkingDirHistoryEntry): Promise<void> => {
+      closeMenu();
+      if (mode === 'remote') {
+        const parsed = parseRemoteDir(entry.dir);
+        if (!parsed) {
+          return;
+        }
+        // Switch to the Remote tab, make sure the server is selectable (it may
+        // have been removed from .skill.config since it was recorded), then
+        // browse the recorded path. The user still confirms with 'Select this
+        // folder', so picking from history never changes the model by itself.
+        showTab('remote');
+        await loadRemoteServers();
+        const hasOption = Array.from(remoteSelect.options).some((o) => o.value === parsed.serverName);
+        if (!hasOption) {
+          const opt = document.createElement('option');
+          opt.value = parsed.serverName;
+          opt.textContent = parsed.serverName;
+          remoteSelect.appendChild(opt);
+        }
+        remoteSelect.disabled = false;
+        remoteSelect.value = parsed.serverName;
+        await loadRemoteDir(parsed.path);
+        return;
+      }
+      showTab('local');
+      await loadDir(entry.dir);
+    };
+
+    const openMenu = async (): Promise<void> => {
+      const history = await loadHistory();
+      const entries = mode === 'remote' ? history.remote : history.local;
+      menu.innerHTML = '';
+      if (entries.length === 0) {
+        const empty = document.createElement('div');
+        empty.className = 'dir-dialog-history-empty';
+        empty.textContent =
+          mode === 'remote' ? 'No remote directories yet.' : 'No local directories yet.';
+        menu.appendChild(empty);
+      } else {
+        for (const entry of entries) {
+          const item = document.createElement('button');
+          item.type = 'button';
+          item.className = 'dir-dialog-history-item';
+          item.setAttribute('role', 'menuitem');
+          item.textContent = entry.dir;
+          item.title = entry.dir;
+          item.addEventListener('click', (ev: MouseEvent) => {
+            ev.stopPropagation();
+            void pick(entry);
+          });
+          menu.appendChild(item);
+        }
+      }
+      menu.classList.remove('hidden');
+      historyBtn.setAttribute('aria-expanded', 'true');
+    };
+
+    historyBtn.addEventListener('click', (ev: MouseEvent) => {
+      ev.stopPropagation();
+      toggleMenu();
+    });
+
+    // The read-only path input is a second, larger target for the same menu.
+    label.addEventListener('click', (ev: MouseEvent) => {
+      ev.stopPropagation();
+      toggleMenu();
+    });
+
+    row.appendChild(label);
+    row.appendChild(historyBtn);
+    row.appendChild(menu);
+    container.appendChild(row);
+  }
 
   const footer = document.createElement('div');
   footer.className = 'dir-dialog-footer';
@@ -255,7 +428,7 @@ export function openFolderChooser(modelName: string): Promise<string | null> {
     const result = await window.axle.listRemoteDir(server, dir || undefined);
 
     if (result.error) {
-      remotePathLabel.textContent = '';
+      remotePathLabel.value = '';
       const errEl = document.createElement('div');
       errEl.className = 'dir-dialog-remote-error';
       errEl.textContent = result.error;
@@ -264,7 +437,7 @@ export function openFolderChooser(modelName: string): Promise<string | null> {
     }
 
     remoteCurrentPath = result.path || dir;
-    remotePathLabel.textContent = remoteCurrentPath;
+    remotePathLabel.value = remoteCurrentPath;
 
     // 'Up' navigation, mirroring the local pane.
     const up = document.createElement('button');
@@ -321,7 +494,7 @@ export function openFolderChooser(modelName: string): Promise<string | null> {
 
   async function loadDir(dir: string): Promise<void> {
     currentPath = dir;
-    pathLabel.textContent = dir;
+    pathLabel.value = dir;
     const dirs = await window.axle.listDir(dir);
     list.innerHTML = '';
 

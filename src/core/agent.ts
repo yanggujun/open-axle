@@ -6,7 +6,8 @@ import { generateMessageId } from '../common/id';
 import { ExecutionResponse } from '../common/common';
 import { getFullWorkingPath, getFullSkillConfig, parsePath } from './config';
 import { Runtime } from '../common/common';
-import { WorkingDir } from '../common/common';
+import { WorkingDir, WorkingDirHistory } from '../common/common';
+import { AxleSettings } from './settings';
 import { FullSkillConfig } from '../common/common';
 import { TextType } from './parser';
 import { logger, truncateLogContent} from './logger';
@@ -38,11 +39,18 @@ export class AxleAgent {
 
   private session: AxleSession | undefined;
 
+  /** Per-model settings (working-directory history), keyed by this.name. */
+  private settings: AxleSettings;
+
   constructor(
     modelConfig: ModelConfig,
     conduit: Conduit
   ) {
     this.name = modelConfig.name;
+    // Built here, not as a field initializer: class-field initializers run
+    // before the constructor body, so this.name would still be undefined and
+    // every model would share the settings file of the name "undefined".
+    this.settings = new AxleSettings(this.name);
     this.modelName = modelConfig.model;
     this.skillsFolder = modelConfig.skillsFolder ?? "skills";
     this.prompt = new AxlePrompt(this.skillsFolder);
@@ -83,6 +91,10 @@ export class AxleAgent {
     // parsePath resolves the remote server config (ssh -> scp fallback)
     // internally, so the returned WorkingDir is fully self-describing.
     const parsed = parsePath(dir);
+    // Record the history FIRST, before the awaits below, so a caller that
+    // queries the history right after cd() sees the new entry. Recording is a
+    // no-op when the directory is not valid.
+    this.settings.recordWorkingDir(parsed);
     if (parsed.kind === 'remote') {
       // Encode the remote location into a normalized `ssh://<serverName><path>`
       // form so downstream consumers can detect the remote context consistently.
@@ -124,6 +136,17 @@ export class AxleAgent {
    */
   getWorkingDir(): WorkingDir | null {
     return this.workingDir ?? null;
+  }
+
+  /**
+   * Expose this model's working-directory history (local and remote lists,
+   * most recently used first). The history is owned by {@link AxleSettings}
+   * and appended by {@link AxleAgent.cd}, so this never reads the file
+   * directly: a single writer/reader pair keeps the in-memory and on-disk
+   * copies in step.
+   */
+  getWorkingDirHistory(): WorkingDirHistory {
+    return this.settings.getWorkingDirHistory();
   }
 
   /**

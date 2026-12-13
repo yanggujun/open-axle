@@ -15,7 +15,7 @@ import {
 import { renderMarkdownHtml } from './markdown';
 import { openFolderChooser } from './workingDir';
 import type { RemoteServer } from './workingDir';
-import { FullSkillConfig, WorkingDir } from './common/common';
+import { FullSkillConfig, WorkingDir, WorkingDirHistory } from './common/common';
 // Message ids: shared with the main process through a dependency-free module
 // (common.ts pulls in fs/ssh2, so ./common/id is the reliable import here).
 import { generateMessageId } from './common/id';
@@ -167,6 +167,7 @@ declare global {
       setWorkingDir(dir: string, modelName: string): Promise<boolean>;
       onBroadcast(cb: (data: AxleBroadcast) => void): () => void;
       getWorkingDirInfo(modelName: string): Promise<WorkingDir>;
+      getWorkingDirHistory(modelName?: string): Promise<WorkingDirHistory>;
     };
     /**
      * Images pasted into the active chat box, as base64 payloads ready to be

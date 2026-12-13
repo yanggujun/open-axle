@@ -2147,3 +2147,116 @@
 .files-item.dragging .files-item-name {
   cursor: grabbing;
 }
+
+/* ------------------------------------------------------------------------
+ * Working-directory history drop-down (see src/workingDir.ts).
+ *
+ * The path is shown in a read-only <input> so it can be read and copied but
+ * never typed: a directory is chosen from the list below or from the history
+ * menu, and the value is always written by the code. The menu is filled
+ * lazily on first open from the model's history (AxleSettings), which is why
+ * it starts hidden.
+ * ---------------------------------------------------------------------- */
+
+.dir-dialog-path-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* The path input: keep the surrounding typography, drop the native chrome.
+   `input.dir-dialog-path` deliberately outranks the plain `.dir-dialog-path`
+   rule above so the <input> never renders as a form field. */
+.dir-dialog-path-row input.dir-dialog-path {
+  flex: 1 1 auto;
+  min-width: 0;
+  width: 100%;
+  box-sizing: border-box;
+  padding: 2px 0;
+  font: inherit;
+  color: inherit;
+  background: transparent;
+  border: none;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  overflow: hidden;
+  /* Clicking the path opens the same history menu as the button. */
+  cursor: pointer;
+}
+
+/* A read-only input is still focusable, so keep a visible focus ring. */
+.dir-dialog-path-row input.dir-dialog-path:focus {
+  outline: 1px solid rgba(255, 255, 255, 0.35);
+  outline-offset: 1px;
+  border-radius: 3px;
+}
+
+.dir-dialog-history-btn {
+  flex: 0 0 auto;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  line-height: 1;
+  font-size: 11px;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+
+.dir-dialog-history-btn:hover,
+.dir-dialog-history-btn[aria-expanded='true'] {
+  background: rgba(255, 255, 255, 0.12);
+}
+
+/* Closed by default; workingDir.ts shows it by removing the 'hidden' class. */
+.dir-dialog-history-menu {
+  display: none;
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  z-index: 10;
+  min-width: 260px;
+  max-width: 70vw;
+  max-height: 260px;
+  overflow-y: auto;
+  padding: 4px;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: 6px;
+  background: #252526;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+}
+
+.dir-dialog-history-menu:not(.hidden) {
+  display: block;
+}
+
+.dir-dialog-history-item {
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+  padding: 5px 8px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+
+.dir-dialog-history-item:hover,
+.dir-dialog-history-item:focus {
+  background: rgba(255, 255, 255, 0.12);
+}
+
+.dir-dialog-history-empty {
+  padding: 6px 8px;
+  opacity: 0.65;
+  font-style: italic;
+}

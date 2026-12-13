@@ -797,6 +797,29 @@ export class WorkingDir {
   }
 }
 
+/** One entry of the working-directory history: the dir in canonical form. */
+export interface WorkingDirHistoryEntry {
+  dir: string;
+}
+
+/**
+ * The working-directory history, split into local and remote lists so the two
+ * kinds of location never mix. Each list is most-recently-used first. These
+ * are persisted per model by AxleSettings (see src/core/settings.ts).
+ */
+export interface WorkingDirHistory {
+  local: WorkingDirHistoryEntry[];
+  remote: WorkingDirHistoryEntry[];
+}
+
+/**
+ * Per-model settings document, persisted as
+ * `<appHome>/settings/<base64url(agentName)>.json` (see AxleSettings).
+ */
+export interface Settings {
+  history: WorkingDirHistory;
+}
+
 /**
  * A single `{ name, value }` configuration item inside a skill entry of the
  * `.skill.config` file, exactly the shape consumed by {@link getSkillConfig}.
