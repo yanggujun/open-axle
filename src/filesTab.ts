@@ -342,6 +342,69 @@ let clipboardEntry: {
 } | null = null;
 
 /**
+ * The entry the user CUT (Ctrl/Cmd+X), or null when nothing is pending a move.
+ *
+ * A cut is NOT a clipboard copy: nothing is transported, the entry simply stays
+ * where it is and the NEXT Paste MOVES it (axle:moveEntry) into the directory
+ * the paste targets, exactly like a drag-and-drop. It is kept apart from
+ * clipboardEntry so Cut and Copy never overwrite each other silently, and
+ * updateActionButtons() can enable Paste for either source.
+ *
+ * The pending cut is consumed by the move itself and dropped when the same
+ * entry is copied, deleted or renamed, or when the gesture is cancelled with
+ * Escape, so a stale entry can never be moved by surprise.
+ */
+let cutEntry: {
+  /** The entry's own name, used to name the pasted child. */
+  name: string;
+  /** Entry kind; both files and folders can be cut. */
+  type: 'file' | 'folder';
+  /** Full source path: an absolute local path or an 'ssh://<server>/...' URL. */
+  path: string;
+} | null = null;
+
+/** True when `entry` is the entry a pending cut would MOVE. */
+function isCutEntry(entry: SelectedEntry): boolean {
+  return Boolean(cutEntry && cutEntry.path === entry.path);
+}
+
+/**
+ * Paint (or un-paint) the '.cut' dimming on `row` for `entry`.
+ *
+ * The marker is re-applied on every repaint - markSelected() and
+ * restoreSelectedRow() both call it - so a poll-driven re-render can never make
+ * the pending cut look like an ordinary selection.
+ */
+function applyCutMarker(row: HTMLElement, entry: SelectedEntry): void {
+  if (isCutEntry(entry)) {
+    row.classList.add('cut');
+  } else {
+    row.classList.remove('cut');
+  }
+}
+
+/**
+ * Drop the pending cut: the dimmed row returns to normal and the toolbar is
+ * re-evaluated, so Paste stops advertising a move that can no longer happen.
+ * Idempotent, so it is safe to call defensively from every path that invalidates
+ * a cut (copy, delete, rename, Escape).
+ */
+function clearCutState(): void {
+  const had = Boolean(cutEntry);
+  cutEntry = null;
+  // The listing is live DOM: a single query removes the dimming from whichever
+  // row carries it, even when a poll repaint rebuilt that row meanwhile.
+  if (bodyEl) {
+    for (const el of Array.from(bodyEl.querySelectorAll('.files-item.cut'))) {
+      el.classList.remove('cut');
+    }
+  }
+  if (had) {
+    updateActionButtons();
+  }
+}
+
+/**
  * How many LOCAL files the OPERATING SYSTEM clipboard currently holds. Cached so
  * the Paste button can be enabled/disabled synchronously: reading the OS
  * clipboard is asynchronous, and the toolbar is repainted on every selection.
@@ -553,6 +616,9 @@ function restoreSelectedRow(row: HTMLElement, key: string, entry: SelectedEntry)
   }
   selectedRowEl = row;
   row.classList.add('selected');
+  // A pending cut must survive the repaint too, otherwise the dimming would
+  // vanish on the next poll tick while Paste still intends to move the entry.
+  applyCutMarker(row, entry);
   buildRowActions(row, entry);
   return true;
 }
@@ -576,6 +642,10 @@ function markSelected(row: HTMLElement, key: string, entry: SelectedEntry): void
   selectedRowEl = row;
   selectedEntry = entry;
   row.classList.add('selected');
+  // Keep the pending-cut dimming correct when the SELECTION moves: a row that is
+  // not the cut entry loses the marker, and the cut row shows it again when the
+  // user re-selects it.
+  applyCutMarker(row, entry);
   buildRowActions(row, entry);
   updateActionButtons();
 }
@@ -594,12 +664,17 @@ function updateActionButtons(): void {
   actionButtons.newFile.disabled = !hasDir;
   actionButtons.newFolder.disabled = !hasDir;
   actionButtons.copyFile.disabled = !(hasDir && entry);
-  // Paste has something to do when either clipboard is populated. The in-memory
-  // entry covers REMOTE sources (which cannot ride the OS clipboard); the OS
-  // clipboard is only consulted while a LOCAL directory is shown, because that
-  // is the only place its local paths can be written to.
+  // Paste has something to do when a CUT is pending, either clipboard is
+  // populated, or the OS clipboard holds local files. The in-memory entry covers
+  // REMOTE sources (which cannot ride the OS clipboard); the OS clipboard is only
+  // consulted while a LOCAL directory is shown, because that is the only place
+  // its local paths can be written to. A pending cut is checked FIRST because
+  // Paste then MOVES the entry instead of copying it.
   const localListing = currentKind !== 'remote';
-  const hasPasteSource = Boolean(clipboardEntry) || (localListing && systemClipboardCount > 0);
+  const hasPasteSource =
+    Boolean(cutEntry) ||
+    Boolean(clipboardEntry) ||
+    (localListing && systemClipboardCount > 0);
   actionButtons.paste.disabled = !(hasDir && hasPasteSource);
   // Renaming acts on the selected entry in the directory it already lives in,
   // so it needs a selection exactly like Delete does.
@@ -617,8 +692,9 @@ function newEntryDir(): string {
 
 /**
  * Where a create/paste action lands: the HIGHLIGHTED folder when a folder row is
- * selected, otherwise the directory on screen (the remote directory currently
- * listed, or the local root).
+ * selected, the CONTAINING folder of the HIGHLIGHTED file when a file row is
+ * selected, and otherwise the directory on screen (the remote directory
+ * currently listed, or the local root).
  *
  * A highlighted row always belongs to the listing on screen (clearDirTracking
  * drops the selection whenever the listing reloads), so `remote` here always
@@ -633,6 +709,19 @@ function targetLocation(): { dir: string; remote: boolean; server: string } | nu
       dir: entry.remote
         ? joinRemotePath(entry.dir, entry.name)
         : joinPath(entry.dir, entry.name),
+      remote: entry.remote,
+      server: entry.remote ? entry.server || remoteServerName : ''
+    };
+  }
+
+  // A FILE: create in the directory that HOLDS it. entry.dir is already in the
+  // form the bridge expects (an absolute local path, or a remote path without
+  // the ssh:// prefix), so nothing is joined on - only the file's own name must
+  // not become part of the destination.
+  if (entry) {
+    if (!entry.dir) return null;
+    return {
+      dir: entry.dir,
       remote: entry.remote,
       server: entry.remote ? entry.server || remoteServerName : ''
     };
@@ -952,6 +1041,11 @@ async function copySelectedEntry(): Promise<void> {
   const entry = selectedEntry;
   if (!entry) return;
 
+  // A COPY supersedes a pending CUT: the two gestures are alternatives, and
+  // leaving the cut armed would make the next Paste MOVE a file the user had
+  // since decided to copy instead.
+  clearCutState();
+
   const axle = getAxle();
   const canUseSystemClipboard = typeof axle?.setClipboardFiles === 'function';
 
@@ -984,6 +1078,102 @@ async function copySelectedEntry(): Promise<void> {
   systemClipboardCount = 0;
   // Paste becomes available as soon as something is on the clipboard.
   updateActionButtons();
+}
+
+/**
+ * Arm a MOVE of the selected entry (Ctrl/Cmd+X, and the Cut item).
+ *
+ * Cut is the third clipboard gesture: nothing is transported when the key is
+ * pressed, the entry simply stays where it is and the NEXT Paste MOVES it into
+ * the targeted directory through axle:moveEntry - the very channel a drag-and-drop
+ * uses, so the gesture works for LOCAL and REMOTE entries alike.
+ *
+ * Cut and Copy are ALTERNATIVES: arming a cut drops the in-memory copy so Paste
+ * can never be ambiguous about which of the two it should act on. The OPERATING
+ * SYSTEM clipboard is left alone (it genuinely still holds those files) but a
+ * pending cut takes precedence in Paste while it is armed.
+ */
+async function cutSelectedEntry(): Promise<void> {
+  const entry = selectedEntry;
+  if (!entry) return;
+
+  // One gesture at a time: an armed cut replaces a remembered copy.
+  clipboardEntry = null;
+  cutEntry = {
+    name: entry.name,
+    type: entry.type,
+    path: entry.path
+  };
+
+  // Dim the row immediately; a poll-driven repaint re-applies it.
+  if (selectedRowEl) {
+    applyCutMarker(selectedRowEl, entry);
+  }
+  updateActionButtons();
+}
+
+/**
+ * MOVE the pending cut entry INTO the target directory (Paste after a Cut).
+ *
+ * This is the same operation as a drag-and-drop - the entry keeps its own name,
+ * both ends must live in the same world, and an existing destination name is
+ * refused by main - so the renderer only builds the destination path.
+ *
+ * The cut is CONSUMED only when the move succeeds: a refusal (destination taken,
+ * cross-server move, folder dropped inside itself) leaves the cut armed so the
+ * user can retarget with another Paste instead of having to press Ctrl+X again.
+ */
+async function pasteCutEntry(
+  clip: { name: string; type: 'file' | 'folder'; path: string },
+  location: { dir: string; remote: boolean; server: string },
+  axle: Partial<FilesBridge>
+): Promise<void> {
+  if (typeof axle.moveEntry !== 'function') {
+    window.alert('Moving entries is unavailable: the application bridge is not ready.');
+    return;
+  }
+
+  // The destination is a DIRECTORY - the entry keeps its own name - and remote
+  // targets need the ssh:// prefix main parses.
+  const destDir = location.remote ? 'ssh://' + location.server + location.dir : location.dir;
+  const modelName = currentModelName ?? undefined;
+
+  let result: { ok: boolean; error?: string; path?: string };
+  try {
+    result = await axle.moveEntry(clip.path, destDir, modelName);
+  } catch (e) {
+    window.alert(e instanceof Error ? e.message : String(e));
+    return;
+  }
+
+  if (!result || !result.ok) {
+    // Keep the cut armed: the user can paste again somewhere else.
+    window.alert((result && result.error) || 'Unable to move the entry.');
+    return;
+  }
+
+  // The move happened: the pending cut is spent.
+  clearCutState();
+
+  // A moved FOLDER must be forgotten under its OLD path, or the poll loop would
+  // keep listing a directory that no longer exists there.
+  if (clip.type === 'folder') {
+    if (clip.path.indexOf('ssh://') === 0) {
+      const withoutScheme = clip.path.slice('ssh://'.length);
+      const cut = withoutScheme.indexOf('/');
+      const server = cut === -1 ? withoutScheme : withoutScheme.slice(0, cut);
+      const dir = cut === -1 ? '/' : withoutScheme.slice(cut);
+      forgetSubtree(dirKey('remote', dir, server));
+    } else {
+      forgetSubtree(dirKey('local', clip.path));
+    }
+  }
+
+  // Reveal the DESTINATION (opening it when it was collapsed) and repaint in
+  // place, so the entry is visible where it arrived rather than only at its old
+  // location - the same trick Paste and drag-and-drop use.
+  ensureExpanded(location);
+  await refreshListingInPlace();
 }
 
 /**
@@ -1060,7 +1250,25 @@ async function pastePathList(
 
 async function pasteClipboard(): Promise<void> {
   const axle = getAxle();
-  if (!axle || typeof axle.copyEntry !== 'function') {
+  if (!axle) {
+    window.alert('Pasting is unavailable: the application bridge is not ready.');
+    return;
+  }
+
+  // A pending CUT wins over BOTH clipboards: Paste then MOVES the entry instead
+  // of copying anything. The move rides axle:moveEntry, so the copyEntry guard
+  // below must not stand in its way - hence this branch comes first.
+  if (cutEntry) {
+    const cutLocation = targetLocation();
+    if (!cutLocation) {
+      window.alert('No directory is open.');
+      return;
+    }
+    await pasteCutEntry(cutEntry, cutLocation, axle);
+    return;
+  }
+
+  if (typeof axle.copyEntry !== 'function') {
     window.alert('Pasting is unavailable: the application bridge is not ready.');
     return;
   }
@@ -1157,6 +1365,11 @@ async function deleteSelectedEntry(): Promise<void> {
     selectedEntry = null;
     selectedFileKey = null;
     selectedRowEl = null;
+    // A deleted entry can no longer be moved: disarm a pending cut so Paste
+    // never tries to move a path that does not exist any more.
+    if (cutEntry && cutEntry.path === entry.path) {
+      clearCutState();
+    }
     updateActionButtons();
     // Re-list in place so the folders the user has opened stay open; the deleted
     // row simply disappears from its parent (refreshFiles would collapse the
@@ -1266,6 +1479,14 @@ async function renameSelectedEntry(): Promise<void> {
         ? dirKey('remote', joinRemotePath(entry.dir, entry.name), server)
         : dirKey('local', joinPath(entry.dir, entry.name))
     );
+  }
+
+  // A pending CUT follows the rename: the armed move must keep pointing at the
+  // entry's NEW path, or the next Paste would try to move the old path, which no
+  // longer exists. The dimming is re-applied by the repaint below, because the
+  // rebuilt selection now matches this path.
+  if (cutEntry && cutEntry.path === entry.path) {
+    cutEntry = { name: newName, type: entry.type, path: destPath };
   }
 
   // Keep the renamed entry selected: the repaint below re-applies the highlight
@@ -3272,12 +3493,15 @@ export function buildFilesView(ctx: RightTabContext): RightTabInstance {
   }
   void probeClipboardCount();
 
-  // ---- Ctrl/Cmd + C / V clipboard shortcuts ----
+  // ---- Ctrl/Cmd + C / X / V clipboard shortcuts ----
   //
   // Ctrl+C (or Cmd+C on macOS) copies the SELECTED entry through the very same
   // path as the Copy button, so a LOCAL entry is published to the OPERATING
   // SYSTEM clipboard (pasting into Explorer/Finder works) and a REMOTE entry is
-  // kept in memory. Ctrl+V pastes into the shown directory exactly like the
+  // kept in memory. Ctrl+X arms a MOVE of the selected entry instead: nothing is
+  // transported, the row is dimmed, and the next Ctrl+V relocates it through
+  // axle:moveEntry exactly like a drag-and-drop (Escape cancels). Ctrl+V pastes
+  // into the shown directory exactly like the
   // Paste button, preferring the OS clipboard for local targets. The card is
   // made focusable and takes focus on a click inside the listing, so the
   // shortcuts only act on the Files tab while it holds focus. Editing text in
@@ -3341,13 +3565,29 @@ export function buildFilesView(ctx: RightTabContext): RightTabInstance {
       return;
     }
 
-    // ---- Ctrl/Cmd + C / V clipboard shortcuts ----
+    // Escape cancels a PENDING CUT, the usual way out of a move the user has
+    // armed but not committed. It sits before the modifier guard below because
+    // Escape carries no Ctrl/Cmd. A cut armed elsewhere is left untouched when
+    // nothing is pending, so Escape keeps its other meanings in the app.
+    if (ev.key === 'Escape' && cutEntry) {
+      ev.preventDefault();
+      clearCutState();
+      return;
+    }
+
+    // ---- Ctrl/Cmd + C / X / V clipboard shortcuts ----
     if (!(ev.ctrlKey || ev.metaKey) || ev.altKey) return;
     const key = ev.key.toLowerCase();
     if (key === 'c') {
       if (!selectedEntry) return;
       ev.preventDefault();
       void copySelectedEntry();
+    } else if (key === 'x') {
+      // Cut arms a MOVE: nothing is transported until Paste, which then relocates
+      // the entry through axle:moveEntry instead of copying it.
+      if (!selectedEntry) return;
+      ev.preventDefault();
+      void cutSelectedEntry();
     } else if (key === 'v') {
       ev.preventDefault();
       void pasteClipboard();

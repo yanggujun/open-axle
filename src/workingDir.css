@@ -506,6 +506,15 @@
   background-color: rgba(79, 195, 247, 0.26);
 }
 
+/* Pending CUT (Ctrl/Cmd+X, src/filesTab.ts cutSelectedEntry). The entry stays
+   where it is until Paste MOVES it, but its name is dimmed and italicised so the
+   armed move is obvious. The marker is re-applied on every repaint
+   (applyCutMarker) and cleared when the move happens or the cut is cancelled. */
+.files-item.cut .files-item-name {
+  opacity: 0.45;
+  font-style: italic;
+}
+
 .files-item.selected .files-item-name {
   color: #4fc3f7;
   font-weight: bold;
