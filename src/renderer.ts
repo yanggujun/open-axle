@@ -3898,6 +3898,16 @@ async function init(): Promise<void> {
     showWorkspaces();
     renderTabs();
     switchToModel(models[0].name);
+    // Focus the initial model's chat box so the user can type straight away
+    // on startup without having to click into it first. requestAnimationFrame
+    // defers it until after the panel has been laid out, which is more
+    // reliable than focusing an element that was just created.
+    const initialWs = workspaceMap.get(models[0].name);
+    if (initialWs) {
+      requestAnimationFrame(() => {
+        initialWs.messageInput.focus();
+      });
+    }
   }
 }
 
