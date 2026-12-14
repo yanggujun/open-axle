@@ -2071,6 +2071,20 @@ function registerIpc(): void {
   ipcMain.handle('axle:saveSkillConfigs', (_e, config: ReturnType<typeof getFullSkillConfig>) => {
     try {
       saveFullSkillConfig(config);
+
+      // The skill configuration lives on each agent's Runtime, so the agents
+      // that are already running would keep serving the PRE-save document.
+      // Reload it from disk for every ACTIVE agent (the `agents` map holds
+      // exactly those - inactive models have no agent) so the next skill
+      // execution sees the edited configuration.
+      for (const [modelName, agent] of Array.from(agents.entries())) {
+        try {
+          agent.reloadSkillConfig();
+        } catch (error) {
+          console.error('[axle] Failed to reload skill config for', modelName, error);
+        }
+      }
+
       return { ok: true };
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : String(err) };

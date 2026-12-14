@@ -166,6 +166,20 @@ export class AxleAgent {
   }
 
   /**
+   * Re-read `.skill.config` from disk and store it on the {@link Runtime}.
+   *
+   * Called after the Skill Configuration dialog saves: the config lives on the
+   * agent's Runtime (not in the skills themselves), so every live agent has to
+   * pick up the edited document before its next skill execution. Rebuilding
+   * through {@link buildRuntime} keeps the WorkingDir half of the Runtime
+   * untouched while replacing the fullSkillConfig with the fresh one.
+   */
+  reloadSkillConfig(): void {
+    this.buildRuntime();
+    logger.log(`[${this.name}]: Reloaded skill configuration.`);
+  }
+
+  /**
    * List the summarized sessions stored for this agent's model.
    *
    * The summaries live in the model's CSV store, so reading them only needs an
