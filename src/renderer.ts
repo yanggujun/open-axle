@@ -269,6 +269,32 @@ let currentModelName: string | null = null;
 const workspaceMap = new Map<string, Workspace>();
 
 /**
+ * Empty ONE model's rendered chat log.
+ *
+ * The single home of the on-screen half of 'Clear the chat log': wiping the
+ * bubbles, the floating jump buttons and any bubble still queued for reveal,
+ * then nudging the Sessions tab so it re-lists the (now fresh) live session.
+ * The Clear button pairs it with `window.axle.clear()`, and a NEW LLM
+ * CONFIGURATION saved from the edit dialog calls it too, because the main
+ * process clears and rebuilds that model's agent - so the backend history is
+ * reset either way and the screen has to match.
+ */
+function clearChatLogView(ws: Workspace): void {
+  // The log is emptied, so the floating jump button (which needs at least one
+  // user message) and every collapse toggle disappear with it.
+  hideScrollToUser(ws);
+  // A bubble may still be waiting for its turn in the reveal queue; never
+  // drop it unseen.
+  flushMessageReveal(ws.chatLog);
+  ws.chatLog.innerHTML = '';
+  // The live session starts over, so a Sessions tab left on screen would
+  // otherwise still list the pre-clear snapshot. refreshRightTab routes to
+  // the tab's refresh(), which reloads ONLY while that tab is visible - so
+  // this is a no-op when another dock tab (or no tab) is active.
+  refreshRightTab(SESSIONS_TAB_ID);
+}
+
+/**
  * Render markdown for the chat log.
  *
  * The markdown-it instance, its options and its table renderer rules live in
@@ -2025,19 +2051,10 @@ function buildWorkspace(model: ModelConfig): Workspace {
   });
 
   btnClear.addEventListener('click', () => {
-    // The log is emptied, so the floating jump button (which needs at least one
-    // user message) and every collapse toggle disappear with it.
-    hideScrollToUser(ws);
-    // A bubble may still be waiting for its turn in the reveal queue; never
-    // drop it unseen.
-    flushMessageReveal(chatLog);
-    chatLog.innerHTML = '';
+    // Empty the rendered log first (see clearChatLogView), then ask the agent
+    // to reset its own history - the two halves of 'Clear the chat log'.
+    clearChatLogView(ws);
     window.axle.clear(modelName);
-    // The live session starts over, so a Sessions tab left on screen would
-    // otherwise still list the pre-clear snapshot. refreshRightTab routes to
-    // the tab's refresh(), which reloads ONLY while that tab is visible - so
-    // this is a no-op when another dock tab (or no tab) is active.
-    refreshRightTab(SESSIONS_TAB_ID);
   });
 
   // 'Collapse all' handler. It does NOT touch the DOM structure itself: every
@@ -3095,6 +3112,15 @@ function openModelDialog(mode: ModelDialogMode, modelName: string, anchor?: HTML
         console.error('[axle] Failed to update the model configuration:', err);
         handle?.setStatus('Failed to save the configuration.', true);
         return;
+      }
+
+      // Saving a configuration makes the main process CLEAR and REBUILD this
+      // model's agent (see replaceAgent in src/main.ts), so the backend
+      // history is gone. Empty the rendered chat to match - otherwise the old
+      // conversation would stay on screen while the agent behind it is new.
+      const editedWs = workspaceMap.get(modelName);
+      if (editedWs) {
+        clearChatLogView(editedWs);
       }
 
       closeEditDialog();

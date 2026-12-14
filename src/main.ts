@@ -200,6 +200,25 @@ function createAgentFor(model: ModelConfig): AxleAgent {
 }
 
 /**
+ * Drop the agent bound to `model.name` (if one exists) and build a fresh one
+ * from the supplied configuration. The old agent is cleared first so its
+ * session is flushed and its conversation history is reset before the new
+ * instance takes over.
+ */
+function replaceAgent(model: ModelConfig): void {
+  const existing = agents.get(model.name);
+  if (existing) {
+    try {
+      existing.clear();
+    } catch (error) {
+      console.error('[axle] Failed to clear the agent for', model.name, error);
+    }
+    agents.delete(model.name);
+  }
+  agents.set(model.name, createAgentFor(model));
+}
+
+/**
  * Initialize one AxleAgent per ACTIVE model configured in .llm.config.
  * Inactive (closed) models are skipped. If no active models exist, no agents
  * are created and the renderer shows the config page.
@@ -449,10 +468,22 @@ function registerIpc(): void {
 
       // Register an agent for a newly added ACTIVE model so its tab's controls
       // (Get Skills / Reload / Clear / Send) target the correct model instead
-      // of falling back to another tab's agent.
+      // of falling back to another tab's agent. An agent that already exists
+      // for this model name is cleared and replaced, so a re-saved
+      // configuration takes effect immediately.
       const added = llmConfig.getModel(model.name) ?? model;
-      if (added.active !== false && !agents.has(added.name)) {
-        agents.set(added.name, createAgentFor(added));
+      if (added.active !== false) {
+        replaceAgent(added);
+      } else {
+        const stale = agents.get(added.name);
+        if (stale) {
+          try {
+            stale.clear();
+          } catch (error) {
+            console.error('[axle] Failed to clear the agent for', added.name, error);
+          }
+          agents.delete(added.name);
+        }
       }
 
       return llmConfig.getModels() ?? [];
@@ -504,9 +535,21 @@ function registerIpc(): void {
         throw new Error('Unable to update the model.');
       }
 
-      // Rebuild this model's agent so the new settings are picked up.
+      // Rebuild this model's agent so the new settings are picked up. The
+      // existing agent is cleared and removed before the replacement is
+      // created, so its conversation starts fresh with the new config.
       if (updated.active !== false) {
-        agents.set(name, createAgentFor(updated));
+        replaceAgent(updated);
+      } else {
+        const stale = agents.get(name);
+        if (stale) {
+          try {
+            stale.clear();
+          } catch (error) {
+            console.error('[axle] Failed to clear the agent for', name, error);
+          }
+          agents.delete(name);
+        }
       }
 
       return llmConfig.getModels() ?? [];
