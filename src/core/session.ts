@@ -22,6 +22,7 @@ import { generateMessageId } from '../common/id';
 import { getAppHome } from './config';
 import { logger } from './logger';
 import { Attachment } from '../common/common';
+import { TokenUsage, emptyTokenUsage, addTokenUsage } from '../common/token';
 
 /**
  * Size limit of a model's live CSV store, in bytes, before a flush rolls it.
@@ -63,6 +64,11 @@ export interface TurnResponse {
   respId: string | null;
   content: string;
   binary: BinaryResponse | null;
+  /**
+   * Token usage of this turn, as reported by the model. `null` until the
+   * response is recorded, and also for turns stored before usage was tracked.
+   */
+  usage?: TokenUsage | null;
 }
 
 /** One request/response exchange (chat) of a conversation. */
@@ -193,6 +199,75 @@ export class AxleSession {
     return cvs;
   }
 
+  /**
+   * Sum the token usage of every turn of the wrapped session.
+   *
+   * Turns that carry no usage (recorded before usage was tracked, or whose
+   * response never arrived) count as zero. The cache-hit percentage is
+   * recomputed from the ACCUMULATED totals rather than averaged per turn, so a
+   * large- prompt turn weighs as much as it should.
+   */
+  totalUsage(): TokenUsage {
+    const turns: Turn[] = [];
+    for (const cvs of this.session.conversations) {
+      for (const turn of cvs.turns) {
+        turns.push(turn);
+      }
+    }
+    return AxleSession.sumUsage(turns);
+  }
+
+  /**
+   * Sum the token usage of the turns of the LATEST conversation only, i.e. the
+   * conversation the agent is currently extending.
+   *
+   * A session holds one conversation per user message, so this is the figure
+   * the UI shows as 'last conversation'. An empty session reports zero usage.
+   */
+  lastConversationUsage(): TokenUsage {
+    const cvs = this.latestConversation();
+    if (cvs === undefined) {
+      return emptyTokenUsage();
+    }
+    return AxleSession.sumUsage(cvs.turns);
+  }
+
+  /**
+   * The token usage of the LATEST turn of the session, i.e. the most recent
+   * request/response exchange the agent recorded.
+   *
+   * This is the figure the UI shows as 'last turn'. A turn that carries no
+   * usage (a turn stored before usage was tracked, or one whose response never
+   * arrived) reports zero usage, as does an empty session.
+   */
+  lastTurnUsage(): TokenUsage {
+    const turn = this.latestTurn();
+    if (turn === undefined) {
+      return emptyTokenUsage();
+    }
+    return turn.response?.usage ?? emptyTokenUsage();
+  }
+
+  /**
+   * Fold the token usage of `turns` into one {@link TokenUsage}.
+   *
+   * `addTokenUsage` adds one turn at a time and recomputes the cache-hit
+   * percentage from the running totals, so the sum is order independent and a
+   * turn without usage simply counts as zero. Shared by {@link totalUsage} and
+   * {@link lastConversationUsage} so both report the identical shape.
+   */
+  private static sumUsage(turns: Turn[]): TokenUsage {
+    let total = emptyTokenUsage();
+    for (const turn of turns) {
+      const usage = turn.response?.usage;
+      if (!usage) {
+        continue;
+      }
+      total = addTokenUsage(total, usage);
+    }
+    return total;
+  }
+
   /** Append an existing conversation to the wrapped session and return it. */
   appendConversation(cvs: Conversation): Conversation {
     this.session.conversations.push(cvs);
@@ -215,7 +290,7 @@ export class AxleSession {
     const turn: Turn = {
       msgId,
       request: { content: request, attachments: attachments ?? null, from: from },
-      response: { respId: null, content: '', binary: null },
+      response: { respId: null, content: '', binary: null, usage: null },
       messages: [],
     };
     cvs.turns.push(turn);
@@ -230,11 +305,17 @@ export class AxleSession {
    * error is thrown: a response can only be attached to the turn created by
    * its own request. `respId` stays null for the completion api.
    */
-  appendResponse(msgId: string, respId: string | null, response: string, binary: BinaryResponse | null): void {
+  appendResponse(
+    msgId: string,
+    respId: string | null,
+    response: string,
+    binary: BinaryResponse | null,
+    usage?: TokenUsage | null
+  ): void {
     const turn = this.requireTurn(msgId);
-    turn.response = { respId, content: response, binary: binary };
+    turn.response = { respId, content: response, binary: binary, usage: usage ?? null };
     logger.log(
-      `[${this.model}]: [session] ${this.sessionId}: append response ${msgId} (respId=${respId ?? 'none'}, ${response.length} chars${binary ? ', with binary' : ''})`
+      `[${this.model}]: [session] ${this.sessionId}: append response ${msgId} (respId=${respId ?? 'none'}, ${response.length} chars${binary ? ', with binary' : ''}${usage ? `, tokens=${usage.totalTokens}` : ''})`
     );
   }
 
@@ -328,6 +409,9 @@ export class AxleSession {
     // field can never contain the ',' that separates CSV columns.
     const encodedDescription = AxleSession.encodeDescription(description);
     const content = AxleSession.zip(`${this.sessionId}.json`, this.serialize()).toString('base64');
+    // No usage column: each turn's token usage is a field of the turn itself
+    // (turn.response.usage) and therefore travels inside the zipped session
+    // payload, so the CSV keeps its original four columns.
     const row = [this.sessionId, this.session.timestamp, encodedDescription, content].map(AxleSession.csvField);
     const line = `${row.join(',')}\n`;
 

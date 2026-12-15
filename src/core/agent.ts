@@ -1,5 +1,11 @@
 import { Conduit, Protocol } from './conduit';
 import { Model, ChatResult } from './model';
+import {
+  TokenUsage,
+  TokenUsageSnapshot,
+  emptyTokenUsage,
+  addTokenUsage,
+} from '../common/token';
 import { discoverExecutors, validate, ExecutorMap, parseActionJson } from './executor';
 import { Attachment, buildImageUri, extractJson } from '../common/common';
 import { generateMessageId } from '../common/id';
@@ -38,6 +44,15 @@ export class AxleAgent {
   private _stopRequested = false;
 
   private session: AxleSession | undefined;
+
+  /**
+   * Accumulated token usage across every chat turn of this agent, i.e. since
+   * the model became active. The SESSION only knows about the live session
+   * (flush() starts a fresh one), so this running total is the only place the
+   * 'model total' figure can come from; the per-turn figures are read from the
+   * session itself (see {@link AxleAgent.tokenUsageSnapshot}).
+   */
+  totalTokenUsage: TokenUsage = emptyTokenUsage();
 
   /** Per-model settings (working-directory history), keyed by this.name. */
   private settings: AxleSettings;
@@ -363,6 +378,64 @@ export class AxleAgent {
     return skills;
   }
 
+  /**
+   * Snapshot every token-usage figure the UI shows for this model.
+   *
+   * The three SESSION-scoped figures come from the live session, which records
+   * each turn's usage on its own response: `lastTurnUsage()` for the latest
+   * turn, `totalUsage()` for the whole session and `lastConversationUsage()`
+   * for the conversation the agent is currently extending. `modelTotal` is the
+   * agent's own {@link totalTokenUsage}, i.e. everything used since the model
+   * became active - it cannot come from the session, whose flush() starts a
+   * fresh one. An agent that never talked reports zeroed usage everywhere.
+   */
+  tokenUsageSnapshot(): TokenUsageSnapshot {
+    const session = this.session;
+    // The three SESSION-scoped figures all come from the session itself, which
+    // records each turn's usage on its response: the latest turn, the whole
+    // current session and the conversation being extended. Only the running
+    // model total has to be held here, because flush() replaces the session
+    // with a fresh one and the earlier spending would otherwise be lost.
+    const lastTurn = session ? session.lastTurnUsage() : emptyTokenUsage();
+    const sessionTotal = session ? session.totalUsage() : emptyTokenUsage();
+    const lastConversation = session ? session.lastConversationUsage() : emptyTokenUsage();
+    let sessionTurns = 0;
+    let conversationTurns = 0;
+    if (session) {
+      for (const cvs of session.conversations) {
+        sessionTurns += cvs.turns.length;
+      }
+      const conversations = session.conversations;
+      const latest = conversations[conversations.length - 1];
+      conversationTurns = latest ? latest.turns.length : 0;
+    }
+    return {
+      lastTurn,
+      lastConversation,
+      sessionTotal,
+      modelTotal: this.totalTokenUsage,
+      sessionId: session ? session.sessionId : '',
+      sessionTurns,
+      conversationTurns,
+    };
+  }
+
+  /**
+   * Record the token usage of ONE chat turn: it becomes the agent's
+   * {@link lastTokenUsage} and is added to the running {@link totalTokenUsage}.
+   * A result that carries no usage counts as zero.
+   */
+  private recordTokenUsage(chatResult: ChatResult): void {
+    const usage = chatResult.usage ?? emptyTokenUsage();
+    // addTokenUsage recomputes the cache-hit percentage from the ACCUMULATED
+    // totals rather than averaging per-turn percentages, so a turn with a huge
+    // prompt outweighs a turn with a tiny one as it should.
+    this.totalTokenUsage = addTokenUsage(this.totalTokenUsage, usage);
+    logger.log(
+      `[${this.name}]: Token usage this turn: prompt=${usage.promptTokens} (cached=${usage.cachedPromptTokens}, ${usage.cacheHitPercent}%), completion=${usage.completionTokens} (reasoning=${usage.reasoningTokens}), total=${usage.totalTokens}; accumulated total=${this.totalTokenUsage.totalTokens} (cache hit ${this.totalTokenUsage.cacheHitPercent}%)`
+    );
+  }
+
   async talk(input: { 
                       userinput: string; 
                       attachments?: { 
@@ -432,6 +505,7 @@ export class AxleAgent {
                                                     prevRespId: previousResponseId,
                                                     messageId: msgId
                                                   });
+        this.recordTokenUsage(chatResult);
         previousResponseId = undefined;
         isUserMessage = false;
         const response = chatResult.text;
@@ -439,7 +513,7 @@ export class AxleAgent {
         if (chatResult.binary) {
           binary = {type: "image/png", content: chatResult.binary};
         }
-        this.session.appendResponse(msgId, chatResult.respId, response, binary);
+        this.session.appendResponse(msgId, chatResult.respId, response, binary, chatResult.usage);
 
         // If the model produced an image, push it to the UI as an 'image'
         // message (rendered as a clickable bubble in the chat log).

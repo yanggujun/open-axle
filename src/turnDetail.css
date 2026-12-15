@@ -443,3 +443,54 @@
   background-color: #b8860b;
   outline: 1px solid #ffd54f;
 }
+
+/* ------------------------------------------------------------------ */
+/* Token usage (the last section of the dialog body)                    */
+/* ------------------------------------------------------------------ */
+/* One compact table of metric rows, matching the .turn-detail-meta     */
+/* monospace style used for the turn metadata above.                    */
+.turn-detail-usage {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 10px;
+  border: 1px solid #333;
+  border-radius: 6px;
+  background-color: #202021;
+}
+
+.turn-detail-usage-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.turn-detail-usage-key {
+  flex: 0 0 auto;
+  min-width: 120px;
+  color: #888;
+  user-select: none;
+}
+
+.turn-detail-usage-value {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: #e0e0e0;
+  font-variant-numeric: tabular-nums;
+  word-break: break-all;
+}
+
+/* The total is the figure the eye looks for first: emphasized and accented. */
+.turn-detail-usage-row-total {
+  margin-top: 2px;
+  padding-top: 2px;
+  border-top: 1px solid #333;
+  font-weight: bold;
+}
+
+.turn-detail-usage-row-total .turn-detail-usage-value {
+  color: #4fc3f7;
+}

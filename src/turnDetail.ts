@@ -42,6 +42,7 @@ import './turnDetail.css';
 import { hideHoverTip } from './hoverTip';
 import { CHEVRON_DOWN_SVG, CHEVRON_UP_SVG } from './icons';
 import type { StoredProtocol, StoredTurn } from './preload';
+import type { TokenUsage } from './common/token';
 
 /** One turn the header's up/down buttons can step to. */
 export interface TurnDetailEntry {
@@ -533,6 +534,126 @@ function renderTurn(
     });
   }
   body.appendChild(messageSection);
+
+  // ------------------------------------------------------ token usage
+  // LAST on purpose: the figures are a summary of the turn, so they sit at
+  // the end of the dialog after everything that was exchanged.
+  body.appendChild(buildUsageSection(turn));
+}
+
+/**
+ * Read the token usage of a turn, or null when the turn carries none.
+ *
+ * The value is read DEFENSIVELY from the raw stored object: turns written
+ * before usage was tracked have no `usage` field at all (and a malformed one
+ * must not break the dialog), while a partial value is normalized so every
+ * field is a finite number. A usage whose every counter is zero is treated as
+ * absent - it records nothing worth showing.
+ */
+function readUsage(turn: StoredTurn): TokenUsage | null {
+  const raw = turn.response as unknown as Record<string, unknown> | undefined;
+  if (!raw) {
+    return null;
+  }
+  const usage = raw['usage'];
+  if (usage === null || typeof usage !== 'object') {
+    return null;
+  }
+  const record = usage as Record<string, unknown>;
+  const num = (key: string): number => {
+    const value = record[key];
+    return typeof value === 'number' && Number.isFinite(value) ? value : 0;
+  };
+  const promptTokens = num('promptTokens');
+  const completionTokens = num('completionTokens');
+  const totalTokens = num('totalTokens') || promptTokens + completionTokens;
+  const cachedPromptTokens = num('cachedPromptTokens');
+  const uncachedPromptTokens =
+    num('uncachedPromptTokens') || Math.max(0, promptTokens - cachedPromptTokens);
+  const reasoningTokens = num('reasoningTokens');
+  const percent =
+    promptTokens > 0 ? Math.round((cachedPromptTokens / promptTokens) * 10000) / 100 : 0;
+  if (promptTokens === 0 && completionTokens === 0 && totalTokens === 0) {
+    return null;
+  }
+  return {
+    promptTokens,
+    completionTokens,
+    totalTokens,
+    cachedPromptTokens,
+    uncachedPromptTokens,
+    cacheHitPercent: Math.min(100, Math.max(0, percent)),
+    reasoningTokens,
+  };
+}
+
+/** Format a token count with thousands separators. */
+function formatTokenCount(value: number): string {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    return '0';
+  }
+  return Math.round(value).toLocaleString();
+}
+
+/**
+ * Build the 'Token usage' section of a turn.
+ *
+ * The cache split is only drawn when the API reported cached tokens - a model
+ * without prompt caching reports zeros there and 'cached 0 (0%)' would just be
+ * noise. Reasoning tokens follow the same rule. A turn with no usage at all
+ * says so instead of showing an empty table.
+ */
+function buildUsageSection(turn: StoredTurn): HTMLElement {
+  const section = buildSection('Token usage');
+  const usage = readUsage(turn);
+  if (!usage) {
+    const empty = document.createElement('div');
+    empty.className = 'turn-detail-empty';
+    empty.textContent = 'This turn recorded no token usage.';
+    section.appendChild(empty);
+    return section;
+  }
+
+  const table = document.createElement('div');
+  table.className = 'turn-detail-usage';
+
+  const row = (label: string, value: string): HTMLElement => {
+    const line = document.createElement('div');
+    line.className = 'turn-detail-usage-row';
+
+    const name = document.createElement('span');
+    name.className = 'turn-detail-usage-key';
+    name.textContent = label;
+
+    const amount = document.createElement('span');
+    amount.className = 'turn-detail-usage-value';
+    amount.textContent = value;
+
+    line.appendChild(name);
+    line.appendChild(amount);
+    return line;
+  };
+
+  table.appendChild(row('Input (prompt)', formatTokenCount(usage.promptTokens)));
+  if (usage.cachedPromptTokens > 0 || usage.cacheHitPercent > 0) {
+    table.appendChild(
+      row(
+        'Cached input',
+        `${formatTokenCount(usage.cachedPromptTokens)} (${usage.cacheHitPercent}%)`
+      )
+    );
+    table.appendChild(row('Uncached input', formatTokenCount(usage.uncachedPromptTokens)));
+  }
+  table.appendChild(row('Output (completion)', formatTokenCount(usage.completionTokens)));
+  if (usage.reasoningTokens > 0) {
+    table.appendChild(row('of which reasoning', formatTokenCount(usage.reasoningTokens)));
+  }
+  const totalLine = row('Total', formatTokenCount(usage.totalTokens));
+  totalLine.classList.add('turn-detail-usage-row-total');
+  table.appendChild(totalLine);
+
+  section.appendChild(table);
+  return section;
 }
 
 /** One titled section of the dialog. */

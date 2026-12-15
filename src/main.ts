@@ -32,6 +32,7 @@ import {
 // Message ids live in a dependency-free module so the RENDERER can mint ids
 // with the very same implementation.
 import { generateMessageId } from './common/id';
+import { TokenUsageSnapshot, emptyTokenUsage } from './common/token';
 
 // Webpack entry points (defined by electron-forge's webpack plugin)
 declare const MAIN_WINDOW_WEBPACK_ENTRY: string;
@@ -689,6 +690,29 @@ function registerIpc(): void {
       return false;
     }
     return await agent.deleteMessage(messageId);
+  });
+
+  // Token usage for the odometer tooltip: one snapshot per call, taken from the
+  // agent bound to `modelName` (the active model). Everything the UI shows is
+  // computed here so the renderer never has to reach into session internals:
+  // the last turn, the latest conversation, the whole current session and the
+  // running total since the model became active. A model with no agent yet
+  // reports a zeroed snapshot instead of failing, so the tooltip can open
+  // before the first message is sent.
+  ipcMain.handle('axle:token-usage', (_e, modelName?: string): TokenUsageSnapshot => {
+    const agent = resolveAgent(modelName);
+    if (!agent) {
+      return {
+        lastTurn: emptyTokenUsage(),
+        lastConversation: emptyTokenUsage(),
+        sessionTotal: emptyTokenUsage(),
+        modelTotal: emptyTokenUsage(),
+        sessionId: '',
+        sessionTurns: 0,
+        conversationTurns: 0,
+      };
+    }
+    return agent.tokenUsageSnapshot();
   });
 
   // Turn a renderer-supplied image file name into a SAFE bare file name for

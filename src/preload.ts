@@ -1,5 +1,8 @@
 import { contextBridge, ipcRenderer, IpcRendererEvent } from 'electron';
 import { FullSkillConfig, WorkingDir, WorkingDirHistory } from './common/common';
+// Type-only: the snapshot shape travels over IPC, only the renderer needs to
+// name it, so no runtime import is pulled into the preload bundle.
+import type { TokenUsage, TokenUsageSnapshot } from './common/token';
 
 /** Model configuration shape (must match src/core/llm.ts). */
 export interface ModelConfig {
@@ -237,6 +240,11 @@ export interface StoredTurnResponse {
   respId: string | null;
   content: string;
   binary: StoredBinaryResponse | null;
+  /**
+   * Token usage of this turn, as reported by the model. Absent/null on turns
+   * stored before usage was tracked, so readers must treat it as optional.
+   */
+  usage?: TokenUsage | null;
 }
 
 /** One request/response exchange of a stored conversation. */
@@ -329,6 +337,17 @@ const axleApi = {
    */
   deleteMessage: (messageId: string, modelName?: string): Promise<boolean> =>
     ipcRenderer.invoke('axle:deleteMessage', messageId, modelName),
+
+  /**
+   * Read the token-usage snapshot of the agent bound to `modelName`.
+   *
+   * Returns the four figures the odometer tooltip shows — the last turn, the
+   * latest conversation, the whole current session and the model total since
+   * it became active — all in the same {@link TokenUsage} shape. A model with
+   * no agent yet resolves a zeroed snapshot instead of failing.
+   */
+  getTokenUsage: (modelName?: string): Promise<TokenUsageSnapshot> =>
+    ipcRenderer.invoke('axle:token-usage', modelName),
 
   /**
    * Save a model-returned image (given as an image data URL) into the agent's

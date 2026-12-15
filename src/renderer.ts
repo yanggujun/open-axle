@@ -2,6 +2,7 @@ import 'highlight.js/styles/github.css'
 import './styles.css';
 import './workingDir.css';
 import './attachment.css';
+import type { TokenUsage, TokenUsageSnapshot } from './common/token';
 import './skillConfig.css';
 import {
   createPrevRespIdState,
@@ -48,6 +49,7 @@ import {
   type PastedImage,
 } from './attachment';
 import { renderDiffInto } from './diffView';
+import { createTokenUsageControl } from './tokenUsage';
 
 import { UP_ARROW_SVG, DOWN_ARROW_SVG, DOUBLE_UP_ARROW_SVG, SEND_ARROW_SVG, STOP_SVG, ICON_SKILLS, ICON_RELOAD, ICON_CLEAR, ICON_COLLAPSE_ALL, SCROLL_FIRST_ARROW_SVG, SCROLL_LAST_ARROW_SVG, appIconDataUrl, ICON_SETTINGS } from './icons';
 import { openSkillConfigDialog } from './skillConfig';
@@ -147,6 +149,8 @@ declare global {
       talk(text: string, modelName?: string, attachments?: { format: string; content: string }[], prevRespId?: string, messageId?: string): Promise<void>;
       /** Delete one request/response pair, addressed by its message id. */
       deleteMessage(messageId: string, modelName?: string): Promise<boolean>;
+      /** Token-usage snapshot of the model's agent (odometer tooltip). */
+      getTokenUsage(modelName?: string): Promise<TokenUsageSnapshot>;
       saveImage(dataUrl: string, modelName?: string, fileName?: string, targetDir?: string): Promise<{ ok: boolean; path?: string; fileName?: string; error?: string }>;
       savePromptFile(content: string, modelName?: string, fileName?: string, asSkill?: boolean, targetDir?: string): Promise<{ ok: boolean; path?: string; fileName?: string; error?: string }>;
       switchAgent(modelName: string): Promise<boolean>;
@@ -1548,6 +1552,11 @@ function buildWorkspace(model: ModelConfig): Workspace {
   // every pending image (thumbnail + name + size + '×' remove), with a
   // 'Clear all' action in its footer.
   const attachment = createAttachmentState();
+  // Token-usage odometer: an icon button sitting right AFTER the attachment
+  // button. Hovering it opens a popup with three tabs (last turn / last
+  // conversation / session total) plus the model's running total; the figures
+  // are fetched from the main process each time the popup opens.
+  const tokenUsage = createTokenUsageControl(modelName);
   // 'Previous response id' control: a second icon button in the same tool row.
   // It opens a one-field popover; the value is read at send time and cleared
   // right after the message is handed to the agent.
@@ -1560,6 +1569,7 @@ function buildWorkspace(model: ModelConfig): Workspace {
   const inputTools = document.createElement('div');
   inputTools.className = 'input-tools collapsed';
   inputTools.appendChild(attachment.button);
+  inputTools.appendChild(tokenUsage.button);
   inputTools.appendChild(prevResp.button);
   inputTools.appendChild(btnSkills);
   inputTools.appendChild(btnReload);
@@ -1760,6 +1770,7 @@ function buildWorkspace(model: ModelConfig): Workspace {
   // The popover is absolutely positioned against .input-area, so it floats
   // above the chat box without consuming layout space.
   inputArea.appendChild(attachment.popup);
+  inputArea.appendChild(tokenUsage.popup);
   inputArea.appendChild(prevResp.popup);
   panel.appendChild(inputArea);
 

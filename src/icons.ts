@@ -668,6 +668,16 @@ export const PREV_RESP_ARROW_SVG =
   '<path d="M4 9h9.5a5.5 5.5 0 0 1 0 11H12"/>' +
   '</svg>';
 
+/** Token-usage tool button glyph: an odometer (dial with a needle). */
+export const ODOMETER_SVG =
+  '<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false" ' +
+  'fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">' +
+  '<path d="M4.2 17.5a8.5 8.5 0 1 1 15.6 0"/>' +
+  '<path d="M12 13.5 15.8 9"/>' +
+  '<circle cx="12" cy="13.5" r="1.4"/>' +
+  '<path d="M5.6 20.6h12.8"/>' +
+  '</svg>';
+
 /* ============================================================
    Files-tab action button glyphs
    ------------------------------------------------------------

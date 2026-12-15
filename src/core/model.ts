@@ -2,6 +2,7 @@ import OpenAI from 'openai';
 import { logger } from './logger';
 import { AxlePrompt } from './prompt';
 import { Attachment } from '../common/common';
+import { TokenUsage, emptyTokenUsage, buildTokenUsage } from '../common/token';
 
 export interface ChatInput {
   userinput: string;
@@ -158,6 +159,8 @@ export interface ChatResult {
   text: string;
   binary: string | null;
   respId: string | null;
+  /** Tokens consumed by this turn, normalized across both APIs. */
+  usage: TokenUsage;
 }
 
 /**
@@ -351,7 +354,8 @@ export class Model {
           const errResult: ChatResult = {
             text: errText,
             binary: null,
-            respId: null
+            respId: null,
+            usage: emptyTokenUsage()
           };
           if (!this.responses) {
             this.recordTurn(userMessage, attachments, errText, messageId);
@@ -379,7 +383,8 @@ export class Model {
         return {
           text: choice.message.content,
           binary: null,
-          respId: null
+          respId: null,
+          usage: this.extractCompletionUsage(response)
         };
       }
     }
@@ -450,7 +455,8 @@ export class Model {
     return {
       text: this.extractResponsesText(response),
       binary: this.extractResponsesImage(response),
-      respId: this.previousRespId
+      respId: this.previousRespId,
+      usage: this.extractResponsesUsage(response)
     };
   }
 
@@ -498,6 +504,73 @@ export class Model {
       }
     }
     return null;
+  }
+
+  /**
+   * Normalize the completion-API `usage` block into a {@link TokenUsage}. Reads
+   * `prompt_tokens` / `completion_tokens` / `total_tokens`, plus the cache and
+   * reasoning detail blocks (`prompt_tokens_details.cached_tokens`,
+   * `completion_tokens_details.reasoning_tokens`). A model or gateway that does
+   * not report those details simply yields 0 for them; a missing `usage` block
+   * yields a zeroed usage, so the caller always gets a usable object.
+   */
+  private extractCompletionUsage(resp: any): TokenUsage {
+    const usage = resp?.usage;
+    if (!usage) {
+      return emptyTokenUsage();
+    }
+    const promptTokens = typeof usage.prompt_tokens === 'number' ? usage.prompt_tokens : 0;
+    const completionTokens =
+      typeof usage.completion_tokens === 'number' ? usage.completion_tokens : 0;
+    const cachedPromptTokens =
+      typeof usage.prompt_tokens_details?.cached_tokens === 'number'
+        ? usage.prompt_tokens_details.cached_tokens
+        : 0;
+    const reasoningTokens =
+      typeof usage.completion_tokens_details?.reasoning_tokens === 'number'
+        ? usage.completion_tokens_details.reasoning_tokens
+        : 0;
+    const totalTokens =
+      typeof usage.total_tokens === 'number' ? usage.total_tokens : undefined;
+    return buildTokenUsage(
+      promptTokens,
+      completionTokens,
+      cachedPromptTokens,
+      reasoningTokens,
+      totalTokens
+    );
+  }
+
+  /**
+   * Normalize the responses-API `usage` block into a {@link TokenUsage}, so both
+   * APIs report the same shape. Reads `input_tokens` / `output_tokens` /
+   * `total_tokens`, plus `input_tokens_details.cached_tokens` and
+   * `output_tokens_details.reasoning_tokens`. Absent detail blocks yield 0.
+   */
+  private extractResponsesUsage(resp: any): TokenUsage {
+    const usage = resp?.usage;
+    if (!usage) {
+      return emptyTokenUsage();
+    }
+    const promptTokens = typeof usage.input_tokens === 'number' ? usage.input_tokens : 0;
+    const completionTokens = typeof usage.output_tokens === 'number' ? usage.output_tokens : 0;
+    const cachedPromptTokens =
+      typeof usage.input_tokens_details?.cached_tokens === 'number'
+        ? usage.input_tokens_details.cached_tokens
+        : 0;
+    const reasoningTokens =
+      typeof usage.output_tokens_details?.reasoning_tokens === 'number'
+        ? usage.output_tokens_details.reasoning_tokens
+        : 0;
+    const totalTokens =
+      typeof usage.total_tokens === 'number' ? usage.total_tokens : undefined;
+    return buildTokenUsage(
+      promptTokens,
+      completionTokens,
+      cachedPromptTokens,
+      reasoningTokens,
+      totalTokens
+    );
   }
 
   /**
