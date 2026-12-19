@@ -233,19 +233,40 @@ export class AxleSession {
   }
 
   /**
-   * The token usage of the LATEST turn of the session, i.e. the most recent
-   * request/response exchange the agent recorded.
+   * The token usage of the LATEST COMPLETED turn of the session, i.e. the most
+   * recent request/response exchange the agent recorded.
    *
-   * This is the figure the UI shows as 'last turn'. A turn that carries no
-   * usage (a turn stored before usage was tracked, or one whose response never
-   * arrived) reports zero usage, as does an empty session.
+   * This is the figure the UI shows as 'last turn'. While a turn is still in
+   * progress its response has not been recorded yet, so the figures of the
+   * previous turn are reported instead of a placeholder zero: the popup keeps
+   * showing the last figure that was actually billed. A turn that carries no
+   * usage (stored before usage was tracked) reports zero usage, as does a
+   * session without any recorded response.
    */
   lastTurnUsage(): TokenUsage {
-    const turn = this.latestTurn();
-    if (turn === undefined) {
-      return emptyTokenUsage();
+    for (let index = this.session.conversations.length - 1; index >= 0; index--) {
+      const cvs = this.session.conversations[index];
+      for (let turnIndex = cvs.turns.length - 1; turnIndex >= 0; turnIndex--) {
+        const turn = cvs.turns[turnIndex];
+        if (!AxleSession.hasResponse(turn)) {
+          continue;
+        }
+        return turn.response.usage ?? emptyTokenUsage();
+      }
     }
-    return turn.response?.usage ?? emptyTokenUsage();
+    return emptyTokenUsage();
+  }
+
+  /**
+   * Whether the response half of `turn` has already been recorded.
+   *
+   * {@link appendRequest} creates the turn with `respId: null`, empty content,
+   * no binary and no usage, so that combination means the turn is still in
+   * progress. `respId` alone cannot tell: the completion api keeps it null even
+   * for a recorded response.
+   */
+  private static hasResponse(turn: Turn): boolean {
+    return turn.response.content !== '' || turn.response.binary !== null || (turn.response.usage ?? null) !== null;
   }
 
   /**
