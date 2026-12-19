@@ -30,10 +30,15 @@ import {
   type RightWorkspaceApi,
 } from './rightWorkspace';
 import { LOGS_TAB_ID, buildLogView } from './logView';
-import { FILES_TAB_ID, buildFilesView, refreshFiles, setFilesModelName, setFilesChangeDirHandler, setFilesSetDirHandler, setFilesInsertToChatHandler, getFilesHighlightedFolder } from './filesTab';
+import { FILES_TAB_ID, buildFilesView, refreshFiles, setFilesModelName, setFilesChangeDirHandler, setFilesSetDirHandler, setFilesInsertToChatHandler, setFilesCmdOpenHandler, getFilesHighlightedFolder } from './filesTab';
 import { SESSIONS_TAB_ID, buildSessionsView, setSessionsModelName } from './sessionsTab';
 import { attachHoverTip, textTipRows } from './hoverTip';
-import { setViewSpaceModelName, closeViewSpace } from './viewSpace';
+import {
+  setViewSpaceModelName,
+  closeViewSpace,
+  openCmdViewSpace,
+  setViewSpaceWorkingDirProvider
+} from './viewSpace';
 import {
   createAttachmentState,
   registerAttachment,
@@ -3730,6 +3735,21 @@ function setupRightWorkspace(): void {
   // Register the typed-path handler invoked by the Files tab's editable path
   // box; it verifies the typed directory and applies it to the active model.
   setFilesSetDirHandler((p: string) => applyTypedDir(p));
+
+  // Register the handler behind the Files tab's '<<' (Open command line)
+  // button: it reveals the view space directly in command-line mode. The view
+  // space owns the command line, so the Files tab only forwards the request.
+  setFilesCmdOpenHandler(() => openCmdViewSpace());
+
+  // Tell the view space where its command line should start. The working
+  // directory is per model and is displayed in that model's workspace header,
+  // so it is read from there on EVERY open - a cd picked up after startup is
+  // then what the next command session runs in, instead of the directory that
+  // happened to be current when this module loaded.
+  setViewSpaceWorkingDirProvider(() => {
+    const ws = currentModelName ? workspaceMap.get(currentModelName) : undefined;
+    return ws && ws.dirLabel ? ws.dirLabel.textContent || undefined : undefined;
+  });
 
   // Register the 'insert into chat' handler invoked by a highlighted Files-tab
   // row's copy button: insert the entry's path into the chat box of the model

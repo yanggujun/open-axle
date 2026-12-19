@@ -1,3 +1,8 @@
+// The embedded command line: this module owns the spawned processes and
+// streams their output to the renderer (see src/cmdSession.ts for why the
+// session runs on pipes instead of a pty).
+import { CmdSessionManager } from './cmdSession';
+import type { CmdDataEvent } from './common/cmd';
 import { app, BrowserWindow, Menu, ipcMain, dialog, clipboard, ClipboardItem } from 'electron';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -3954,6 +3959,51 @@ function registerIpc(): void {
     }
     return true;
   });
+
+  // ---- Embedded command line ----
+  //
+  // The command line shown in the view space is run HERE, not in the renderer:
+  // the renderer is sandboxed (contextIsolation, no nodeIntegration) so it
+  // cannot spawn a process. src/cmdSession.ts owns the children and pushes
+  // their output over 'axle:cmdData'; src/cmdPane.ts is the xterm.js frontend.
+  //
+  // Everything runs on PIPES rather than a pseudo-terminal, which is the whole
+  // reason the feature ships through `npx open-axle` without a native addon:
+  // node-pty is built against one NODE_MODULE_VERSION, and an npx install runs
+  // with --ignore-scripts, so no rebuild could ever happen on the consumer's
+  // machine. See the header of src/cmdSession.ts for the full reasoning.
+  //
+  // The manager is created once and its events are fanned out to the window
+  // that asked for them, exactly like the log tail above. Killing every session
+  // when the process exits keeps a build from outliving the app.
+  const cmdSessions = new CmdSessionManager((event: CmdDataEvent): void => {
+    if (win && !win.isDestroyed()) {
+      win.webContents.send('axle:cmdData', event);
+    }
+  });
+  process.on('exit', () => cmdSessions.stopAll());
+
+  // Open a command session in the caller's working directory. Only LOCAL
+  // directories are accepted: an ssh:// working directory has no local process
+  // to start, and CmdSessionManager.start() reports that as a plain error the
+  // pane prints instead of silently running the build in the wrong tree.
+  ipcMain.handle('axle:cmdStart', (_e, cwd?: string) => cmdSessions.start(cwd));
+
+  // Submit one command line, or - with appendInput - write it to the stdin of
+  // the command that is already running (an empty string is Enter). The output
+  // arrives asynchronously over 'axle:cmdData'; this only reports acceptance.
+  ipcMain.handle(
+    'axle:cmdRun',
+    (_e, sessionId: string, line: string, appendInput?: boolean) =>
+      cmdSessions.run(sessionId, line, appendInput === true)
+  );
+
+  // Ctrl+C: SIGINT to the running command's process group, so a build's whole
+  // process tree stops rather than only the shell's direct child.
+  ipcMain.handle('axle:cmdInterrupt', (_e, sessionId: string) => cmdSessions.interrupt(sessionId));
+
+  // Leaving the cmd view releases its session (and whatever it is running).
+  ipcMain.handle('axle:cmdStop', (_e, sessionId: string): boolean => cmdSessions.stop(sessionId));
 
   // Persist the working directory for a model and update its agent if alive.
   ipcMain.handle('axle:setWorkingDir', (_e, dir: string, modelName: string) => {

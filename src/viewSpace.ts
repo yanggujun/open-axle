@@ -61,6 +61,12 @@ import { getFileIcon } from './icons';
 // openFileEditor / openVimTextPane, which is also what covers the floating
 // dialogs opened by openModal.
 import { registerRefreshTarget, setFileRefreshActive } from './fileRefresh';
+// COMMAND LINE MODE: the other thing this area can show. The pane is an
+// xterm.js terminal driven over IPC by src/cmdSession.ts (pipes, no pty), so a
+// build can be run beside the files it produces. Mounting it here keeps the
+// mode switch, the header buttons and the panel host in one place.
+import { openCmdPane } from './cmdPane';
+import type { CmdPaneHandle } from './cmdPane';
 
 // ---------------------------------------------------------------------------
 // Renderer bridge used by the file path box
@@ -448,10 +454,78 @@ let modalBtn: HTMLButtonElement | null = null;
 let vimBtn: HTMLButtonElement | null = null;
 let closeBtn: HTMLButtonElement | null = null;
 let resizerEl: HTMLElement | null = null;
+/** Header toggle that switches this area between file tabs and the command line. */
+let cmdBtn: HTMLButtonElement | null = null;
 
 const tabs: ViewTab[] = [];
 let activeKey: string | null = null;
 let wired = false;
+
+// ---------------------------------------------------------------------------
+// CMD MODE: the command line, the other thing this area can show
+// ---------------------------------------------------------------------------
+
+/**
+ * Which of the area's two faces is on screen.
+ *
+ *   'file'  the file tabs (the original behaviour; the default)
+ *   'cmd'   the embedded command line, with the tab strip hidden
+ *
+ * The mode is a property of the AREA, not of a tab: switching to 'cmd' hides
+ * every tab's panel without discarding any tab, and switching back shows the
+ * active one again. That is what makes the toggle cheap and lossless - a
+ * half-edited buffer neither reloads nor prompts when the command line is
+ * glanced at.
+ */
+let viewMode: 'file' | 'cmd' = 'file';
+
+/** The live command pane, or null while cmd mode has not been mounted. */
+let cmdPane: CmdPaneHandle | null = null;
+/** The xterm host element; ONE per area, removed when cmd mode is left. */
+let cmdPanelEl: HTMLDivElement | null = null;
+
+/**
+ * Directory the command line starts in, supplied by src/renderer.ts.
+ *
+ * The renderer owns the model/working-directory relationship (it is what
+ * listens to a cd and to a model switch), so this module asks instead of
+ * importing it: a provider keeps the dependency arrow pointing one way, the
+ * same trick the path box uses for its search base.
+ */
+let cmdWorkingDirProvider: (() => string | undefined) | null = null;
+
+/**
+ * Register how to resolve the command line's starting directory.
+ *
+ * Called once from src/renderer.ts. The provider is evaluated on EVERY open, so
+ * a cd performed after startup is picked up by the next cmd session instead of
+ * the directory that was current when the module loaded.
+ */
+export function setViewSpaceWorkingDirProvider(provider: () => string | undefined): void {
+  cmdWorkingDirProvider = provider;
+}
+
+/** Current working directory for a new session (empty when unresolved). */
+function resolveCmdWorkingDir(): string | undefined {
+  if (!cmdWorkingDirProvider) return undefined;
+  try {
+    return cmdWorkingDirProvider();
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The command-line glyph: a terminal prompt - a chevron and the cursor bar.
+ *
+ * Drawn as path data rather than an imported icon because buildIcon() below
+ * wraps paths in this module's own 16x16 / 1.5-stroke shell, exactly like the
+ * vim and modal glyphs beside it, so the three header buttons read as one set.
+ */
+const ICON_CMDLINE = ['M3.2 4.6 6.9 8 3.2 11.4', 'M8.4 11.4h4.4'];
+
+/** Tooltip / accessible name of the command-line toggle. */
+const CMD_BUTTON_LABEL = 'Command line';
 
 /** Current pixel width of the area (0 = never sized, use the stylesheet). */
 let widthPx = 0;
@@ -614,6 +688,176 @@ function toggleVimView(): void {
   remountTextTabs();
 }
 
+// ---------------------------------------------------------------------------
+// Cmd mode
+// ---------------------------------------------------------------------------
+
+/**
+ * Repaint the header to match the mode on screen.
+ *
+ * In cmd mode the tab strip is HIDDEN and the command line's own header row
+ * takes the width, so the file tabs really do disappear (they are only hidden,
+ * not closed: switching back restores every tab, unsaved edits included). The
+ * path box belongs to a FILE, so it is hidden in cmd mode as well - cmd mode is
+ * not about a file - while the action buttons stay put so the way back is in
+ * the same place.
+ *
+ * aria-pressed on the toggle is what carries the state, exactly like the vim
+ * button: the pressed styling lives in src/workingDir.css
+ * (.view-space-cmd-toggle[aria-pressed="true"]).
+ */
+function syncModeUi(): void {
+  const cmd = viewMode === 'cmd';
+
+  if (tabsEl) {
+    tabsEl.classList.toggle('hidden', cmd);
+  }
+
+  if (rootEl) {
+    rootEl.classList.toggle('cmd-mode', cmd);
+  }
+
+  if (cmdBtn) {
+    cmdBtn.classList.toggle('active', cmd);
+    cmdBtn.setAttribute('aria-pressed', cmd ? 'true' : 'false');
+    cmdBtn.title = cmd
+      ? CMD_BUTTON_LABEL + ' is on \u2014 click for file tabs'
+      : CMD_BUTTON_LABEL + ' (currently file tabs)';
+  }
+
+  // The path box describes the active FILE, and there is none in cmd mode.
+  if (cmd) {
+    if (pathBox) pathBox.exitSearch();
+    const box = rootEl ? rootEl.querySelector('.path-box-header') : null;
+    if (box) box.classList.add('hidden');
+  } else {
+    const box = rootEl ? rootEl.querySelector('.path-box-header') : null;
+    if (box) box.classList.remove('hidden');
+    updatePathBox();
+  }
+}
+
+/**
+ * Dispose the command pane if one is mounted, releasing its session.
+ *
+ * Every teardown path uses this: leaving cmd mode, closing the area, changing
+ * the working directory and switching models. The IPC session dies with the
+ * pane, so no build keeps running behind a view that is no longer shown.
+ */
+function disposeCmdPane(): void {
+  if (cmdPane) {
+    const pane = cmdPane;
+    cmdPane = null;
+    try {
+      pane.dispose();
+    } catch {
+      // Disposal is best effort; the session is stopped inside anyway.
+    }
+  }
+  if (cmdPanelEl) {
+    cmdPanelEl.remove();
+    cmdPanelEl = null;
+  }
+}
+
+/**
+ * Show the command line, mounting the pane on first use.
+ *
+ * The pane is mounted into its own panel appended to #view-space-panels, so it
+ * shares the stacking rules (position:absolute; inset:0) with the file panels
+ * rather than inventing a second layout. Every file panel is hidden for as long
+ * as cmd mode is on; nothing is disposed.
+ */
+function mountCmdPane(): void {
+  if (!panelsEl) return;
+
+  if (!cmdPanelEl) {
+    cmdPanelEl = document.createElement('div');
+    cmdPanelEl.className = 'view-space-panel view-space-panel-cmd';
+    panelsEl.appendChild(cmdPanelEl);
+  }
+  cmdPanelEl.style.display = 'block';
+
+  if (!cmdPane) {
+    cmdPane = openCmdPane({
+      parent: cmdPanelEl,
+      cwd: resolveCmdWorkingDir()
+    });
+  } else {
+    // Re-entering cmd mode: the pane survived its own session, so simply put
+    // the keyboard back and re-measure the terminal for the new width.
+    cmdPane.refit();
+    cmdPane.focus();
+  }
+}
+
+/**
+ * Switch this area between its two faces.
+ *
+ * 'file' restores the tab strip and the active tab's panel; 'cmd' hides every
+ * file panel and shows the command line. The area is revealed in both
+ * directions, so a caller can switch from a closed area with one call.
+ */
+function setViewMode(mode: 'file' | 'cmd'): void {
+  if (!ensureDom()) return;
+
+  viewMode = mode;
+
+  if (mode === 'cmd') {
+    // Reveal first: the terminal measures its host, and a hidden panel would
+    // hand it a zero-sized box.
+    show();
+    for (const tab of tabs) {
+      tab.panelEl.style.display = 'none';
+    }
+    mountCmdPane();
+    syncModeUi();
+    return;
+  }
+
+  // Leaving cmd mode: the pane and its session go away, the file panels come
+  // back exactly as they were.
+  disposeCmdPane();
+  syncModeUi();
+
+  const active = activeKey ? tabs.find((t) => t.key === activeKey) : undefined;
+  if (active) {
+    activate(active.key);
+  } else {
+    hideIfEmpty();
+  }
+}
+
+/**
+ * Header toggle: flip between the file tabs and the command line.
+ *
+ * Clicking it while the area is CLOSED opens straight into cmd mode, because a
+ * toggle that did nothing until a file was opened would be a dead control.
+ */
+function toggleCmdView(): void {
+  if (!ensureDom()) return;
+  setViewMode(viewMode === 'cmd' ? 'file' : 'cmd');
+}
+
+/**
+ * Open the view space directly in cmd mode.
+ *
+ * Public entry point for the '<<' button in the Files tab
+ * (src/filesTab.ts -> setFilesCmdOpenHandler): it reveals this area and shows
+ * the command line, whatever mode the area was in. Unlike the header toggle
+ * this never closes anything - the button is a request to SEE the command
+ * line, not a switch.
+ */
+export function openCmdViewSpace(): void {
+  if (!ensureDom()) return;
+  setViewMode('cmd');
+}
+
+/** True when the command line is the face currently on screen. */
+export function isCmdViewOpen(): boolean {
+  return viewMode === 'cmd' && !!rootEl && !rootEl.classList.contains('hidden');
+}
+
 /**
  * Resolve the markup from src/index.html and install the one-time listeners.
  *
@@ -735,8 +979,31 @@ function ensureDom(): boolean {
     if (actions) actions.insertBefore(vimBtn, modalBtn);
   }
 
+  // COMMAND LINE TOGGLE: inserted immediately LEFT of the vim button, so the
+  // header reads [tabs ...] [path box] [cmd] [vim] [modal] [close]. Built here
+  // for the same reason the vim glyph is: the icon is path data and the state
+  // lives in this module. A TOGGLE like its neighbour - it latches
+  // (aria-pressed) while the command line is the face on screen.
+  if (modalBtn) {
+    cmdBtn = document.createElement('button');
+    cmdBtn.type = 'button';
+    cmdBtn.className = 'view-space-btn view-space-cmd-toggle';
+    cmdBtn.setAttribute('aria-pressed', 'false');
+    cmdBtn.appendChild(buildIcon(ICON_CMDLINE));
+    cmdBtn.addEventListener('click', () => toggleCmdView());
+    const actions = modalBtn.parentElement;
+    if (actions) {
+      if (vimBtn) {
+        actions.insertBefore(cmdBtn, vimBtn);
+      } else {
+        actions.insertBefore(cmdBtn, modalBtn);
+      }
+    }
+  }
+
   updatePathBox();
   syncVimButton();
+  syncModeUi();
 
   wired = true;
   return true;
@@ -788,9 +1055,20 @@ function show(): void {
   setFileRefreshActive(true);
 }
 
-/** Hide the area again once the last tab is gone. */
+/**
+ * Hide the area again once the last tab is gone.
+ *
+ * CMD MODE IS THE EXCEPTION: the command line is not a tab, so an area showing
+ * it has nothing to close - collapsing it when a file tab was closed elsewhere
+ * (a file deleted on disk, a dialog closing its tab) would take the running
+ * build's pane with it. The command line keeps the area open on its own; only
+ * leaving cmd mode with no tabs left collapses it.
+ */
 function hideIfEmpty(): void {
   if (!rootEl) return;
+  if (viewMode === 'cmd') {
+    return;
+  }
   if (tabs.length === 0) {
     rootEl.classList.add('hidden');
     activeKey = null;
@@ -980,8 +1258,21 @@ function setTabDirty(tab: ViewTab, dirty: boolean): void {
     : tab.filePath;
 }
 
-/** Make one tab the visible one. */
+/**
+ * Make one tab the visible one.
+ *
+ * ACTIVATING A FILE ALWAYS MEANS FILE MODE. Opening a file (or clicking one of
+ * its tabs) while the command line is on screen has to show that file, so cmd
+ * mode is left here - its pane and session are released and the header repaints
+ * - instead of leaving the tab hidden behind a terminal the user no longer
+ * asked for.
+ */
 function activate(key: string): void {
+  if (viewMode === 'cmd') {
+    viewMode = 'file';
+    disposeCmdPane();
+    syncModeUi();
+  }
   activeKey = key;
   for (const tab of tabs) {
     const isActive = tab.key === key;
@@ -1279,6 +1570,13 @@ function destroyViewSpace(): void {
   activeKey = null;
   widthPx = 0;
 
+  // The command line belongs to the model being LEFT BEHIND: its session runs
+  // in that model's working directory, so it is released with the tabs and the
+  // incoming model starts on file tabs like every other fresh view space.
+  disposeCmdPane();
+  viewMode = 'file';
+  syncModeUi();
+
   // The area this thread was serving no longer has any tab of its own, so the
   // 500 ms refresh thread is destroyed with it. The INCOMING model starts it
   // again the next time it reveals the area (see show()).
@@ -1364,6 +1662,15 @@ export function closeViewSpace(): void {
   }
   tabs.length = 0;
   activeKey = null;
+
+  // CLOSING THE AREA ALSO CLOSES THE COMMAND LINE. This is the header's ×
+  // button and the working-directory change path: the session runs in the
+  // directory that is being left, so its pane and its process go with it and
+  // the header returns to file mode for the next reveal.
+  disposeCmdPane();
+  viewMode = 'file';
+  syncModeUi();
+
   // CLOSING the area destroys the 500 ms refresh thread, exactly as emptying
   // it does. This is the header's × button and the working-directory change
   // path, so the thread must stop here even though hideIfEmpty() would also

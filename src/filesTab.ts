@@ -3213,6 +3213,42 @@ function openMiscMenu(): void {
   miscDismissers.push(onCtx(window, 'blur', () => closeMiscMenu(), false));
 }
 
+/**
+ * Handler invoked by the '<<' button that sits LEFT of the Change Dir button.
+ *
+ * Registered by src/renderer.ts (setFilesCmdOpenHandler) and does one thing:
+ * reveal the view space directly in command-line mode. The button lives in this
+ * tab because the working directory it runs in is chosen here, but the view
+ * space owns the command line itself - this module only forwards the request
+ * and never imports the view space (which would import the files tab back
+ * through its own path box).
+ */
+let cmdOpenHandler: (() => void) | null = null;
+
+/**
+ * Register the handler behind the '<<' (Open command line) button.
+ *
+ * Optional on purpose: without a handler the button is a harmless no-op, which
+ * is exactly how every other renderer-supplied action in this tab behaves
+ * (see setFilesChangeDirHandler / setFilesSetDirHandler).
+ */
+export function setFilesCmdOpenHandler(handler: () => void): void {
+  cmdOpenHandler = handler;
+}
+
+/**
+ * The '<<' glyph of the Open command line button: two chevrons pointing left.
+ *
+ * A PATH FRAGMENT, not a complete <svg>, because the Files tab's buttons (this
+ * one and Change Dir next to it) share ONE 18x18 inline shell with a 1.4 stroke
+ * and round joins - see FILE_MORE_ACTIONS_ICON_PATH and the buttons built in
+ * buildFilesView. Keeping the shell identical is what makes the new button sit
+ * flush with the three-dot button it is placed beside.
+ */
+const CMD_OPEN_ICON_PATH =
+  '<path d="M7.2 3.6 3.6 8l3.6 4.4"/>' +
+  '<path d="M11.6 3.6 8 8l3.6 4.4"/>';
+
 export function buildFilesView(ctx: RightTabContext): RightTabInstance {
   const root = document.createElement('div');
   root.className = 'files-card';
@@ -3253,6 +3289,38 @@ export function buildFilesView(ctx: RightTabContext): RightTabInstance {
   changeDirBtn.addEventListener('click', () => {
     if (changeDirHandler) changeDirHandler();
   });
+
+  // '<<' (Open command line) button, immediately LEFT of the Change Dir button.
+  //
+  // It reuses the Change Dir button's class so the two are pixel-identical in
+  // size, colour, hover state and hit area - only the glyph and the title
+  // differ - and the extra files-cmd-open class exists purely so the stylesheet
+  // can target this button on its own if it ever needs to.
+  //
+  // The button reveals the view space in COMMAND-LINE mode (the handler is
+  // registered by src/renderer.ts through setFilesCmdOpenHandler). Placing it
+  // here is deliberate: the command line runs in the working directory this row
+  // shows, so the two controls belong side by side.
+  const cmdOpenBtn = document.createElement('button');
+  cmdOpenBtn.className = 'files-change-dir files-cmd-open';
+  cmdOpenBtn.style.display = 'inline-flex';
+  cmdOpenBtn.style.alignItems = 'center';
+  cmdOpenBtn.style.justifyContent = 'center';
+  cmdOpenBtn.innerHTML =
+    '<svg viewBox="0 0 16 16" width="18" height="18" fill="none" ' +
+    'stroke="currentColor" stroke-width="1.4" stroke-linecap="round" ' +
+    'stroke-linejoin="round" aria-hidden="true">' +
+    CMD_OPEN_ICON_PATH +
+    '</svg>';
+  cmdOpenBtn.title = 'Open the command line in the view space';
+  cmdOpenBtn.setAttribute('aria-label', 'Open the command line');
+  cmdOpenBtn.addEventListener('click', () => {
+    if (cmdOpenHandler) {
+      cmdOpenHandler();
+    }
+  });
+  pathRow.appendChild(cmdOpenBtn);
+
   pathRow.appendChild(changeDirBtn);
 
   // Editable current-dir box: the user can type a directory and press Enter.

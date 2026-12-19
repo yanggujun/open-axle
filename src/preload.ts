@@ -3,6 +3,12 @@ import { FullSkillConfig, WorkingDir, WorkingDirHistory } from './common/common'
 // Type-only: the snapshot shape travels over IPC, only the renderer needs to
 // name it, so no runtime import is pulled into the preload bundle.
 import type { TokenUsage, TokenUsageSnapshot } from './common/token';
+// Command-line session types. Type-only, like the token import above: the
+// embedded command line is run by MAIN (src/cmdSession.ts), so the preload
+// bundle only needs the shapes that travel back over IPC. 'common/cmd' is
+// deliberately dependency-free (no fs, no child_process) so this import cannot
+// pull main-process code into the sandbox.
+import type { CmdDataEvent, CmdRunResult, CmdStartResult } from './common/cmd';
 
 /** Model configuration shape (must match src/core/llm.ts). */
 export interface ModelConfig {
@@ -937,6 +943,58 @@ const axleApi = {
     modelName?: string
   ): Promise<{ ok: boolean; error?: string; path?: string }> =>
     ipcRenderer.invoke('axle:moveEntry', srcPath, destDirPath, modelName),
+
+  // ---- Embedded command line -------------------------------------------------
+  //
+  // The command line in the view space runs through the MAIN process
+  // (src/cmdSession.ts), because this renderer is sandboxed and cannot spawn a
+  // process. A session is opened once when the cmd view is shown and released
+  // when it is left; every command is one spawn with PIPES (no node-pty), so
+  // nothing native has to be installed or rebuilt. See src/cmdPane.ts for the
+  // xterm.js frontend and src/cmdSession.ts for the built-ins (`cd`, `export`,
+  // `clear`) that replace the shell state a pipe does not carry.
+
+  /**
+   * Open a command session in `cwd` (the active model's working directory).
+   *
+   * Only LOCAL directories are accepted: a remote ssh:// working directory has
+   * no local process to start, and the call resolves { ok: false, error } with a
+   * message the pane prints. `sessionId` is what every later call refers to.
+   */
+  cmdStart: (cwd?: string): Promise<CmdStartResult> =>
+    ipcRenderer.invoke('axle:cmdStart', cwd),
+
+  /**
+   * Submit one command line, or - with `appendInput` - write `line` to the
+   * stdin of the command that is currently running (an empty string is Enter).
+   * Output arrives through onCmdData; this call only reports whether the line
+   * was accepted.
+   */
+  cmdRun: (sessionId: string, line: string, appendInput?: boolean): Promise<CmdRunResult> =>
+    ipcRenderer.invoke('axle:cmdRun', sessionId, line, appendInput),
+
+  /**
+   * Interrupt the running command (Ctrl+C): SIGINT to its process group, so the
+   * whole build tree stops, not only the shell's direct child.
+   */
+  cmdInterrupt: (sessionId: string): Promise<CmdRunResult> =>
+    ipcRenderer.invoke('axle:cmdInterrupt', sessionId),
+
+  /** End a command session, killing whatever it is running. */
+  cmdStop: (sessionId: string): Promise<boolean> => ipcRenderer.invoke('axle:cmdStop', sessionId),
+
+  /**
+   * Subscribe to command-line events pushed from the main process: output
+   * chunks ('data'), command completion ('exit'), a `cd` ('cwd'), a `clear`,
+   * and spawn failures ('error'). Mirrors onBroadcast / onLogData: returns an
+   * unsubscribe function, and every event carries the sessionId so several
+   * panes can share the channel.
+   */
+  onCmdData: (callback: (event: CmdDataEvent) => void): (() => void) => {
+    const listener = (_event: IpcRendererEvent, data: CmdDataEvent) => callback(data);
+    ipcRenderer.on('axle:cmdData', listener);
+    return () => ipcRenderer.removeListener('axle:cmdData', listener);
+  },
 };
 
 export type AxleApi = typeof axleApi;
