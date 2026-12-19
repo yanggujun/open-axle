@@ -53,7 +53,7 @@ import { openVimTextPane, buildVimLogoSvg } from './vimTextPane';
 // glance by the SAME mark the file carries in the tree it was opened from,
 // instead of only by its name. getFileIcon() returns a plain SVG document
 // string resolved per file name and then per extension, with its own fallback.
-import { getFileIcon } from './icons';
+import { getFileIcon, PLUS_ICON_SVG } from './icons';
 // The 500 ms refresh thread (src/fileRefresh.ts). This area owns its LIFETIME -
 // the thread runs only while the area is extended - and it registers the two
 // panels it builds itself (a rendered markdown document and an image viewer).
@@ -162,6 +162,16 @@ function baseNameOf(filePath: string): string {
  *               so the source stays editable.
  */
 export type ViewFileKind = 'text' | 'image' | 'markdown';
+
+/**
+ * What a TAB can hold: one of the file viewers, or a COMMAND LINE.
+ *
+ * Kept apart from {@link ViewFileKind} on purpose. classifyViewFile and the
+ * openers below describe FILES, and a command line is not a file - widening the
+ * file union would let every 'if (kind === ...)' chain that decides a viewer
+ * fall through to the wrong branch.
+ */
+export type ViewTabKind = ViewFileKind | 'cmd';
 
 /** A file to show, with its payload already loaded by the caller. */
 export interface ViewSpaceEntry {
@@ -351,8 +361,18 @@ interface ViewTab {
   key: string;
   filePath: string;
   fileName: string;
-  kind: ViewFileKind;
+  /** A file viewer, or a command line ('cmd'). */
+  kind: ViewTabKind;
   readOnly: boolean;
+  /**
+   * Command-line tabs only: the model the terminal was OPENED under.
+   *
+   * Held rather than read from `currentModelName` at mount time because a
+   * terminal survives a model switch - an ssh:// directory must keep resolving
+   * its credentials against the model whose skill config named the server, and
+   * not against whichever model happens to be in focus later.
+   */
+  cmdModel?: string | null;
   /** Retained so the header action can re-open this file in a modal dialog. */
   entry: ViewSpaceEntry;
   /**
@@ -403,6 +423,16 @@ interface ViewTab {
     getContent?: () => string;
     getSavedContent?: () => string;
     markSaved?: (content: string) => void;
+    /**
+     * Re-measure this viewer after its panel became visible again.
+     *
+     * A command line is the one surface that needs it: xterm measures its host
+     * when it is created and its ResizeObserver does not fire for a panel that
+     * goes from display:none back to block until the browser reflows. Every
+     * file viewer tracks its own box (Monaco automaticLayout, the image
+     * viewer's own ResizeObserver), so they simply do not implement this.
+     */
+    refit?: () => void;
     /**
      * Put the keyboard back inside this viewer.
      *
@@ -457,32 +487,62 @@ let resizerEl: HTMLElement | null = null;
 /** Header toggle that switches this area between file tabs and the command line. */
 let cmdBtn: HTMLButtonElement | null = null;
 
+/**
+ * The '+' button that sits AFTER the last terminal tab while cmd mode is on.
+ *
+ * It is the command-line counterpart of the model tab bar's add button: the
+ * strip shows the open terminals and this trailing control creates another
+ * one. It lives in the strip permanently (only its visibility toggles) and is
+ * kept LAST, which is why tabs are inserted BEFORE it rather than appended.
+ */
+let cmdAddBtn: HTMLButtonElement | null = null;
+
+/**
+ * Which of the area's two faces is on screen.
+ *
+ *   'file'  the file tabs
+ *   'cmd'   the command lines (terminal tabs), with a trailing '+' button
+ *
+ * A MODE, exactly as before: the header toggle flips it, the path box is hidden
+ * while it is 'cmd', and only the tabs of the active face are displayed. What
+ * changed is that a command line is a TAB now, so several terminals can be open
+ * at once and their sessions keep running across mode switches, area closes and
+ * model switches.
+ */
+let viewMode: 'file' | 'cmd' = 'file';
+
 const tabs: ViewTab[] = [];
 let activeKey: string | null = null;
 let wired = false;
 
 // ---------------------------------------------------------------------------
-// CMD MODE: the command line, the other thing this area can show
+// COMMAND-LINE TABS: the terminals, as ordinary tabs in this area
 // ---------------------------------------------------------------------------
-
+//
+// A command line used to be a MODE of the area (one terminal, the tab strip
+// hidden). It is now a TAB like any other: several terminals can be open at
+// once, they interleave with the file tabs, and each one owns its own session.
+//
+// LIFETIME - the one rule that differs from a file tab. A terminal's session
+// outlives this area: closing the view space or switching models disposes the
+// FILE tabs only, so a build started in a terminal keeps streaming until the
+// user closes THAT terminal's tab. The `tab.kind === 'cmd'` guards in
+// closeViewSpace / destroyViewSpace are what enforce that.
 /**
- * Which of the area's two faces is on screen.
+ * Sequence number used to name and key command-line tabs.
  *
- *   'file'  the file tabs (the original behaviour; the default)
- *   'cmd'   the embedded command line, with the tab strip hidden
+ * A command line has no path to identify it, so it gets a stable per-area
+ * number ('Terminal 1', 'Terminal 2', ...) that is never reused. Command-line
+ * tabs are otherwise IDENTICAL to file tabs: they live in `tabs`, they have a
+ * button in the strip and a panel in the panels host, and activating one is
+ * the same operation as activating a file.
  *
- * The mode is a property of the AREA, not of a tab: switching to 'cmd' hides
- * every tab's panel without discarding any tab, and switching back shows the
- * active one again. That is what makes the toggle cheap and lossless - a
- * half-edited buffer neither reloads nor prompts when the command line is
- * glanced at.
+ * NOTE: a command line's SESSION outlives the view space. Closing the area or
+ * switching models disposes the FILE tabs only - a terminal keeps running
+ * until its own tab is closed, which is when its pane (and, through it, the
+ * main-process session) is finally released.
  */
-let viewMode: 'file' | 'cmd' = 'file';
-
-/** The live command pane, or null while cmd mode has not been mounted. */
-let cmdPane: CmdPaneHandle | null = null;
-/** The xterm host element; ONE per area, removed when cmd mode is left. */
-let cmdPanelEl: HTMLDivElement | null = null;
+let cmdTabSeq = 0;
 
 /**
  * Directory the command line starts in, supplied by src/renderer.ts.
@@ -524,7 +584,7 @@ function resolveCmdWorkingDir(): string | undefined {
  */
 const ICON_CMDLINE = ['M3.2 4.6 6.9 8 3.2 11.4', 'M8.4 11.4h4.4'];
 
-/** Tooltip / accessible name of the command-line toggle. */
+/** Tooltip / accessible name of the command-line mode toggle. */
 const CMD_BUTTON_LABEL = 'Command line';
 
 /** Current pixel width of the area (0 = never sized, use the stylesheet). */
@@ -573,6 +633,21 @@ const buildIcon = (paths: string[]): SVGSVGElement => {
     svg.appendChild(pathEl);
   }
   return svg;
+};
+
+/**
+ * The '+' glyph of the model tab bar's add button.
+ *
+ * The MARKUP is NOT restated here: it is PLUS_ICON_SVG in src/icons.ts, the same
+ * one src/renderer.ts parses for #add-tab-btn. The `menu-icon` class it carries
+ * is what .tab-button.add-tab sizes to 16x16 with a 2.4 stroke, so the
+ * command-line strip's add button is the model tab bar's button, not merely a
+ * look-alike. This wrapper only turns the shared string into an element.
+ */
+const buildPlusIcon = (): SVGSVGElement => {
+  const tpl = document.createElement('template');
+  tpl.innerHTML = PLUS_ICON_SVG;
+  return tpl.content.firstElementChild as SVGSVGElement;
 };
 
 // ---------------------------------------------------------------------------
@@ -706,35 +781,195 @@ function toggleVimView(): void {
  * button: the pressed styling lives in src/workingDir.css
  * (.view-space-cmd-toggle[aria-pressed="true"]).
  */
+/**
+ * Repaint the header and the strip to match the mode on screen.
+ *
+ * Both faces now use the SAME strip: file mode lists the file tabs, cmd mode
+ * lists the terminal tabs (and the trailing '+'). Only the tabs of the active
+ * face are displayed; nothing is disposed, so flipping the toggle is lossless
+ * for both the buffers and the running shells.
+ *
+ * aria-pressed on the toggle carries the state, exactly like the vim button:
+ * the pressed styling lives in src/workingDir.css
+ * (.view-space-cmd-toggle[aria-pressed="true"]).
+ */
 function syncModeUi(): void {
   const cmd = viewMode === 'cmd';
 
-  if (tabsEl) {
-    tabsEl.classList.toggle('hidden', cmd);
+  // Show only the tabs that belong to the active face, plus the '+' button,
+  // which belongs to the cmd face.
+  for (const tab of tabs) {
+    const isCmdTab = tab.kind === 'cmd';
+    tab.tabEl.style.display = isCmdTab === cmd ? '' : 'none';
   }
-
-  if (rootEl) {
-    rootEl.classList.toggle('cmd-mode', cmd);
+  if (cmdAddBtn) {
+    cmdAddBtn.style.display = cmd ? '' : 'none';
   }
 
   if (cmdBtn) {
     cmdBtn.classList.toggle('active', cmd);
     cmdBtn.setAttribute('aria-pressed', cmd ? 'true' : 'false');
     cmdBtn.title = cmd
-      ? CMD_BUTTON_LABEL + ' is on \u2014 click for file tabs'
+      ? CMD_BUTTON_LABEL + ' is on — click for file tabs'
       : CMD_BUTTON_LABEL + ' (currently file tabs)';
   }
 
   // The path box describes the active FILE, and there is none in cmd mode.
+  const box = rootEl ? rootEl.querySelector('.path-box-header') : null;
+  if (box) {
+    box.classList.toggle('hidden', cmd);
+  }
   if (cmd) {
     if (pathBox) pathBox.exitSearch();
-    const box = rootEl ? rootEl.querySelector('.path-box-header') : null;
-    if (box) box.classList.add('hidden');
   } else {
-    const box = rootEl ? rootEl.querySelector('.path-box-header') : null;
-    if (box) box.classList.remove('hidden');
     updatePathBox();
   }
+}
+
+/**
+ * Build the tab shell for a COMMAND LINE.
+ *
+ * Deliberately the same shape a file tab has (button + icon + label + close
+ * marker, plus an empty panel), because that is what makes a terminal a
+ * first-class tab: it sits in the same strip, it is activated the same way and
+ * its close marker walks the same path. The only difference is its identity: a
+ * terminal has no path, so `key` is a monotonic number ('cmd|3') that can never
+ * collide with a file key, and its glyph is the command-line icon the header
+ * used to carry.
+ */
+function createCmdTab(): ViewTab {
+  cmdTabSeq += 1;
+  const label = 'Terminal ' + cmdTabSeq;
+  const key = 'cmd|' + cmdTabSeq;
+
+  const tabEl = document.createElement('button');
+  tabEl.type = 'button';
+  tabEl.className = 'view-space-tab';
+  tabEl.title = label;
+
+  const iconEl = document.createElement('span');
+  iconEl.className = 'view-space-tab-icon';
+  iconEl.setAttribute('aria-hidden', 'true');
+  iconEl.appendChild(buildIcon(ICON_CMDLINE));
+
+  const labelEl = document.createElement('span');
+  labelEl.className = 'view-space-tab-label';
+  labelEl.textContent = label;
+
+  const tabClose = document.createElement('span');
+  tabClose.className = 'view-space-tab-close';
+  tabClose.textContent = '\u00d7';
+  tabClose.title = 'Close this terminal';
+  tabClose.setAttribute('role', 'button');
+  tabClose.setAttribute('aria-label', 'Close ' + label);
+
+  tabEl.appendChild(iconEl);
+  tabEl.appendChild(labelEl);
+  tabEl.appendChild(tabClose);
+
+  const panelEl = document.createElement('div');
+  panelEl.className = 'view-space-panel';
+  panelEl.style.display = 'none';
+
+  const tab: ViewTab = {
+    key,
+    filePath: '',
+    fileName: label,
+    kind: 'cmd',
+    readOnly: false,
+    // The model this terminal belongs to. Captured now, because the tab (and
+    // its session) outlives a model switch.
+    cmdModel: currentModelName,
+    // A command line has no file; the placeholder entry keeps the shape the
+    // rest of this module expects without claiming any path.
+    entry: { filePath: '', fileName: label, kind: 'text' },
+    tabEl,
+    panelEl,
+    handle: null
+  };
+
+  // The same press rule a file tab carries: pressing the button must not take
+  // the keyboard off the terminal, so the press default is cancelled. The close
+  // marker is excluded - its own handler is what closes the tab.
+  tabEl.addEventListener('mousedown', (ev) => {
+    if (ev.target === tabClose) return;
+    ev.preventDefault();
+  });
+
+  tabEl.addEventListener('click', (ev) => {
+    if (ev.target === tabClose) return;
+    activate(key);
+    if (tab.handle && typeof tab.handle.focus === 'function') {
+      tab.handle.focus();
+    }
+  });
+
+  tabClose.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    closeTab(tab);
+  });
+
+  return tab;
+}
+
+/**
+ * Mount the xterm pane into a command-line tab.
+ *
+ * The pane OWNS the session: openCmdPane starts it and the handle's dispose()
+ * is what stops it. Keeping the two together is exactly what makes closing the
+ * TAB the only thing that ends a terminal - emptying or closing the area, or
+ * switching models, leaves the tab (and so the session) alone.
+ *
+ * The directory may be an ssh:// URL: src/cmdSession.ts starts the shell ON THE
+ * HOST in that case and the pane's onTitle reports which shell was chosen, so
+ * the tab label can say that the terminal is remote.
+ */
+function mountCmdViewer(tab: ViewTab): void {
+  const cwd = resolveCmdWorkingDir();
+  const remote = typeof cwd === 'string' && cwd.toLowerCase().indexOf('ssh://') === 0;
+
+  const pane: CmdPaneHandle = openCmdPane({
+    parent: tab.panelEl,
+    cwd,
+    // The OWNING model, not whoever happens to be in focus: a terminal
+    // outlives a model switch, and an ssh:// directory must keep resolving its
+    // credentials against the model it was opened under.
+    modelName: tab.cmdModel ?? currentModelName ?? undefined,
+    onTitle: (title: string) => {
+      tab.tabEl.title =
+        tab.fileName + ' \u2014 ' + title + (cwd ? ' \u2014 ' + cwd : '');
+    }
+  });
+
+  // NOTE: tab.filePath stays EMPTY on purpose. The header's path box describes
+  // the active FILE, and a terminal has none - the directory it runs in is
+  // already written on the pane's own bar (see src/cmdPane.ts) and in the tab
+  // tooltip below. Writing a path here would make the box offer a file search
+  // rooted at the terminal's directory, which is not what it is for.
+  if (remote) {
+    // A glance at the strip should tell a remote shell from a local one: this
+    // terminal runs bash on the host, not on this machine.
+    const labelEl = tab.tabEl.querySelector('.view-space-tab-label');
+    tab.fileName = tab.fileName + ' @ssh';
+    if (labelEl) labelEl.textContent = tab.fileName;
+  }
+  tab.tabEl.title = tab.fileName + (cwd ? ' \u2014 ' + cwd : '');
+
+  tab.handle = {
+    // Disposing the pane is only HALF of closing the viewer: the other viewers
+    // report their close through onClose, which lands in handleViewerClosed ->
+    // removeTab. Without that call the first click on the close marker tore
+    // down the terminal but left the tab behind in the strip, so a second
+    // click was needed to actually close the tab. handleViewerClosed nulls
+    // tab.handle BEFORE calling removeTab, so it cannot recurse back into
+    // close().
+    close: () => {
+      pane.dispose();
+      handleViewerClosed(tab);
+    },
+    focus: () => pane.focus(),
+    refit: () => pane.refit()
+  };
 }
 
 /**
@@ -744,92 +979,144 @@ function syncModeUi(): void {
  * the working directory and switching models. The IPC session dies with the
  * pane, so no build keeps running behind a view that is no longer shown.
  */
-function disposeCmdPane(): void {
-  if (cmdPane) {
-    const pane = cmdPane;
-    cmdPane = null;
-    try {
-      pane.dispose();
-    } catch {
-      // Disposal is best effort; the session is stopped inside anyway.
-    }
+/**
+ * Open a NEW command-line tab and start its session.
+ *
+ * This is the single primitive behind every entry point: the header's terminal
+ * button, the Files tab's '<<' shortcut (through openCmdViewSpace) and anything
+ * that later wants a terminal. A command line is a TAB, so nothing about it is
+ * modal or exclusive - it interleaves with the file tabs in the strip.
+ *
+ * ORDERING MATTERS: the area is revealed and the panel shown BEFORE the pane is
+ * mounted, because xterm measures its host on construction and a display:none
+ * box would hand it a zero-sized terminal (the same rule the file viewers
+ * follow).
+ */
+/**
+ * Put a tab's button in the strip, keeping the '+' control LAST.
+ *
+ * The '+' belongs to the command-line face and must always be the final child
+ * of the strip, so a tab is inserted BEFORE it rather than appended - appending
+ * would push the '+' behind the terminals, exactly where it must not go.
+ */
+function placeTabInStrip(tab: ViewTab): void {
+  if (!tabsEl) return;
+  if (cmdAddBtn && cmdAddBtn.parentElement === tabsEl) {
+    tabsEl.insertBefore(tab.tabEl, cmdAddBtn);
+    return;
   }
-  if (cmdPanelEl) {
-    cmdPanelEl.remove();
-    cmdPanelEl = null;
+  tabsEl.appendChild(tab.tabEl);
+}
+
+export function openCmdTab(): void {
+  if (!ensureDom() || !tabsEl || !panelsEl) return;
+
+  const tab = createCmdTab();
+  tabs.push(tab);
+  placeTabInStrip(tab);
+  panelsEl.appendChild(tab.panelEl);
+
+  show();
+  // Opening a terminal IS a request to see terminals, so the area switches to
+  // the cmd face. activate() applies the mode and repaints the strip.
+  viewMode = 'cmd';
+  activate(tab.key);
+  mountCmdViewer(tab);
+
+  if (tab.handle && typeof tab.handle.focus === 'function') {
+    tab.handle.focus();
   }
 }
 
+/** The most recently opened command-line tab, if any. */
+function lastCmdTab(): ViewTab | undefined {
+  for (let i = tabs.length - 1; i >= 0; i -= 1) {
+    if (tabs[i].kind === 'cmd') {
+      return tabs[i];
+    }
+  }
+  return undefined;
+}
+
 /**
- * Show the command line, mounting the pane on first use.
+ * Show the most recent command-line tab, opening one when there is none.
  *
- * The pane is mounted into its own panel appended to #view-space-panels, so it
- * shares the stacking rules (position:absolute; inset:0) with the file panels
- * rather than inventing a second layout. Every file panel is hidden for as long
- * as cmd mode is on; nothing is disposed.
+ * Public entry point for the '<<' button in the Files tab
+ * (src/filesTab.ts -> setFilesCmdOpenHandler): a request to SEE the command
+ * line. It brings an existing terminal to the front - its session is still
+ * running - and only creates a new one when the area has never had a terminal.
  */
-function mountCmdPane(): void {
-  if (!panelsEl) return;
+export function openCmdViewSpace(): void {
+  if (!ensureDom()) return;
 
-  if (!cmdPanelEl) {
-    cmdPanelEl = document.createElement('div');
-    cmdPanelEl.className = 'view-space-panel view-space-panel-cmd';
-    panelsEl.appendChild(cmdPanelEl);
+  const existing = lastCmdTab();
+  if (existing) {
+    show();
+    activate(existing.key);
+    if (existing.handle && typeof existing.handle.focus === 'function') {
+      existing.handle.focus();
+    }
+    return;
   }
-  cmdPanelEl.style.display = 'block';
 
-  if (!cmdPane) {
-    cmdPane = openCmdPane({
-      parent: cmdPanelEl,
-      cwd: resolveCmdWorkingDir()
-    });
-  } else {
-    // Re-entering cmd mode: the pane survived its own session, so simply put
-    // the keyboard back and re-measure the terminal for the new width.
-    cmdPane.refit();
-    cmdPane.focus();
+  openCmdTab();
+}
+
+/** The most recently opened FILE tab, if any. */
+function lastFileTab(): ViewTab | undefined {
+  for (let i = tabs.length - 1; i >= 0; i -= 1) {
+    if (tabs[i].kind !== 'cmd') {
+      return tabs[i];
+    }
   }
+  return undefined;
 }
 
 /**
  * Switch this area between its two faces.
  *
- * 'file' restores the tab strip and the active tab's panel; 'cmd' hides every
- * file panel and shows the command line. The area is revealed in both
- * directions, so a caller can switch from a closed area with one call.
+ * 'cmd' shows the terminals: their tabs are displayed, the file tabs are
+ * hidden, and a terminal is opened when the area has none yet (so the toggle is
+ * never a dead control). 'file' puts the files back exactly as they were.
+ *
+ * NOTHING IS DISPOSED EITHER WAY. A terminal keeps running while the files are
+ * on screen and a half-edited buffer keeps its text while the terminals are -
+ * the mode only decides WHICH tabs the strip lists.
  */
 function setViewMode(mode: 'file' | 'cmd'): void {
   if (!ensureDom()) return;
 
-  viewMode = mode;
-
   if (mode === 'cmd') {
-    // Reveal first: the terminal measures its host, and a hidden panel would
-    // hand it a zero-sized box.
     show();
-    for (const tab of tabs) {
-      tab.panelEl.style.display = 'none';
+    const existing = lastCmdTab();
+    if (!existing) {
+      // No terminal yet: create the first one. openCmdTab() switches the mode
+      // and repaints through activate().
+      openCmdTab();
+      return;
     }
-    mountCmdPane();
-    syncModeUi();
+    activate(existing.key);
     return;
   }
 
-  // Leaving cmd mode: the pane and its session go away, the file panels come
-  // back exactly as they were.
-  disposeCmdPane();
-  syncModeUi();
-
-  const active = activeKey ? tabs.find((t) => t.key === activeKey) : undefined;
-  if (active) {
-    activate(active.key);
-  } else {
-    hideIfEmpty();
+  const existing = lastFileTab();
+  if (existing) {
+    activate(existing.key);
+    return;
   }
+
+  // No file to go back to: show the empty file face and collapse the area.
+  viewMode = 'file';
+  activeKey = null;
+  for (const tab of tabs) {
+    tab.panelEl.style.display = 'none';
+  }
+  syncModeUi();
+  hideIfEmpty();
 }
 
 /**
- * Header toggle: flip between the file tabs and the command line.
+ * Header button: flip between the file tabs and the command lines.
  *
  * Clicking it while the area is CLOSED opens straight into cmd mode, because a
  * toggle that did nothing until a file was opened would be a dead control.
@@ -839,23 +1126,13 @@ function toggleCmdView(): void {
   setViewMode(viewMode === 'cmd' ? 'file' : 'cmd');
 }
 
-/**
- * Open the view space directly in cmd mode.
- *
- * Public entry point for the '<<' button in the Files tab
- * (src/filesTab.ts -> setFilesCmdOpenHandler): it reveals this area and shows
- * the command line, whatever mode the area was in. Unlike the header toggle
- * this never closes anything - the button is a request to SEE the command
- * line, not a switch.
- */
-export function openCmdViewSpace(): void {
-  if (!ensureDom()) return;
-  setViewMode('cmd');
-}
-
-/** True when the command line is the face currently on screen. */
+/** True when a command-line tab is the one currently on screen. */
 export function isCmdViewOpen(): boolean {
-  return viewMode === 'cmd' && !!rootEl && !rootEl.classList.contains('hidden');
+  if (!rootEl || rootEl.classList.contains('hidden')) {
+    return false;
+  }
+  const active = activeTab();
+  return !!active && active.kind === 'cmd';
 }
 
 /**
@@ -988,8 +1265,13 @@ function ensureDom(): boolean {
     cmdBtn = document.createElement('button');
     cmdBtn.type = 'button';
     cmdBtn.className = 'view-space-btn view-space-cmd-toggle';
-    cmdBtn.setAttribute('aria-pressed', 'false');
     cmdBtn.appendChild(buildIcon(ICON_CMDLINE));
+    // A TOGGLE between the two faces of this area, exactly as before: pressed
+    // while the terminals are on screen. It no longer hides the tab strip (a
+    // terminal is a tab), it swaps WHICH tabs the strip lists.
+    cmdBtn.setAttribute('aria-pressed', 'false');
+    cmdBtn.title = CMD_BUTTON_LABEL;
+    cmdBtn.setAttribute('aria-label', CMD_BUTTON_LABEL);
     cmdBtn.addEventListener('click', () => toggleCmdView());
     const actions = modalBtn.parentElement;
     if (actions) {
@@ -1000,6 +1282,25 @@ function ensureDom(): boolean {
       }
     }
   }
+
+  // THE '+' BUTTON: the command-line counterpart of the model tab bar's add
+  // button. It sits AFTER the last terminal in the strip and creates another
+  // one on click. It lives in the strip permanently (only its visibility
+  // toggles with the mode) and must stay LAST, which is why tabs are inserted
+  // BEFORE it rather than appended - see placeTabInStrip().
+  cmdAddBtn = document.createElement('button');
+  cmdAddBtn.type = 'button';
+  cmdAddBtn.className = 'view-space-tab-add tab-button add-tab';
+  // The '+' glyph is the SHARED one from src/icons.ts (PLUS_ICON_SVG) that the
+  // model tab bar's add button parses too, so the two read as one control family
+  // instead of looking merely similar; .view-space-tab-add only adds the strip
+  // placement (flex item, never shrinks).
+  cmdAddBtn.appendChild(buildPlusIcon());
+  cmdAddBtn.title = 'New terminal';
+  cmdAddBtn.setAttribute('aria-label', 'New terminal');
+  cmdAddBtn.style.display = 'none';
+  cmdAddBtn.addEventListener('click', () => openCmdTab());
+  tabsEl.appendChild(cmdAddBtn);
 
   updatePathBox();
   syncVimButton();
@@ -1058,17 +1359,25 @@ function show(): void {
 /**
  * Hide the area again once the last tab is gone.
  *
- * CMD MODE IS THE EXCEPTION: the command line is not a tab, so an area showing
- * it has nothing to close - collapsing it when a file tab was closed elsewhere
- * (a file deleted on disk, a dialog closing its tab) would take the running
- * build's pane with it. The command line keeps the area open on its own; only
- * leaving cmd mode with no tabs left collapses it.
+ * A COMMAND LINE IS A TAB, so this needs no special case: while a terminal is
+ * open the area has a tab and stays up, and closing a FILE tab elsewhere (a
+ * file deleted on disk, a dialog closing its tab) can never take a running
+ * terminal down with it.
  */
 function hideIfEmpty(): void {
   if (!rootEl) return;
-  if (viewMode === 'cmd') {
-    return;
+
+  // CMD FACE WITH NO TERMINAL LEFT: a '+' on its own is not a view. Fall back
+  // to the file face when it has something to show, otherwise collapse.
+  if (viewMode === 'cmd' && !lastCmdTab()) {
+    const fallback = lastFileTab();
+    if (fallback) {
+      activate(fallback.key);
+      return;
+    }
+    viewMode = 'file';
   }
+
   if (tabs.length === 0) {
     rootEl.classList.add('hidden');
     activeKey = null;
@@ -1261,27 +1570,46 @@ function setTabDirty(tab: ViewTab, dirty: boolean): void {
 /**
  * Make one tab the visible one.
  *
- * ACTIVATING A FILE ALWAYS MEANS FILE MODE. Opening a file (or clicking one of
- * its tabs) while the command line is on screen has to show that file, so cmd
- * mode is left here - its pane and session are released and the header repaints
- * - instead of leaving the tab hidden behind a terminal the user no longer
- * asked for.
+ * Every tab takes the same path, whatever it holds: the panel is shown, the rest
+ * hidden, the strip repainted and the path box updated. Nothing is disposed -
+ * a terminal that loses sight of the screen keeps running, exactly like an
+ * edited buffer keeps its text.
+ *
+ * A COMMAND LINE needs one extra step: xterm measured its host while the panel
+ * was hidden, so it is re-measured for the width it now actually has. Its
+ * ResizeObserver does not deliver that change on its own because a display:none
+ * -> block flip only reflows once; the explicit refit() is what makes the
+ * terminal fill the panel.
  */
 function activate(key: string): void {
-  if (viewMode === 'cmd') {
-    viewMode = 'file';
-    disposeCmdPane();
-    syncModeUi();
-  }
   activeKey = key;
+  const active = tabs.find((tab) => tab.key === key);
+
+  // THE MODE FOLLOWS THE TAB. Activating a terminal shows the cmd face and
+  // activating a file shows the file face, so the strip and the panels can
+  // never disagree about what the area is displaying.
+  if (active) {
+    viewMode = active.kind === 'cmd' ? 'cmd' : 'file';
+  }
+
   for (const tab of tabs) {
     const isActive = tab.key === key;
     tab.panelEl.style.display = isActive ? 'block' : 'none';
     tab.tabEl.classList.toggle('active', isActive);
   }
+  syncModeUi();
   // Both viewers track their box themselves (Monaco through automaticLayout,
   // the image viewer through a ResizeObserver on its surface), so revealing a
-  // panel is enough: no manual relayout call is needed here.
+  // panel is enough: no manual relayout call is needed here. A terminal is the
+  // exception and is re-measured explicitly.
+  if (active && active.kind === 'cmd' && active.handle) {
+    if (typeof active.handle.refit === 'function') {
+      active.handle.refit();
+    }
+    if (typeof active.handle.focus === 'function') {
+      active.handle.focus();
+    }
+  }
 
   // The path box always describes the ACTIVE file, so it follows the switch.
   updatePathBox();
@@ -1295,6 +1623,13 @@ function activate(key: string): void {
  * back into handle.close().
  */
 function mountViewer(tab: ViewTab): void {
+  // A COMMAND LINE mounts its own pane (mountCmdViewer) - it is not a file, so
+  // it must never fall through to the image viewer at the bottom of this
+  // function.
+  if (tab.kind === 'cmd') {
+    return;
+  }
+
   const entry = tab.entry;
   // A TEXT tab has TWO interchangeable surfaces and the model's vim toggle
   // decides which one is mounted: the vim pane (src/vimTextPane.ts) while vim
@@ -1421,6 +1756,12 @@ function renderMarkdownInto(tab: ViewTab, source: string): void {
  * image viewer, whose bytes are re-read rather than re-typed.
  */
 function registerTabRefresh(tab: ViewTab): void {
+  // A command line has no file on disk to keep in step, so it joins neither
+  // list - falling through would register it as an 'image' target and make the
+  // thread try to re-read an empty path once per tick.
+  if (tab.kind === 'cmd') {
+    return;
+  }
   if (tab.kind === 'text') {
     return;
   }
@@ -1511,10 +1852,23 @@ function removeTab(tab: ViewTab): void {
   tab.panelEl.remove();
 
   if (activeKey === tab.key) {
-    const next = tabs[tabs.length - 1];
-    if (next) activate(next.key);
-    else activeKey = null;
+    // Fall back to a tab of the SAME face, so closing the last terminal leaves
+    // the area on the cmd face (with just the '+') instead of silently jumping
+    // into a file, and vice versa.
+    const sameFace = tab.kind === 'cmd' ? lastCmdTab() : lastFileTab();
+    const next = sameFace || tabs[tabs.length - 1];
+    if (next) {
+      activate(next.key);
+    } else {
+      activeKey = null;
+      if (tab.kind === 'cmd') {
+        // No terminal left: there is nothing to show on the cmd face, and the
+        // '+' alone is not a view. Leave the area when no file is open either.
+        hideIfEmpty();
+      }
+    }
   }
+  syncModeUi();
   hideIfEmpty();
 }
 
@@ -1552,7 +1906,14 @@ const vimViewByModel = new Map<string, boolean>();
  * reveals the area, instead of inheriting the layout of another model.
  */
 function destroyViewSpace(): void {
+  // FILE tabs belong to the model being left behind, so they are torn down.
+  // COMMAND-LINE tabs do NOT: a terminal keeps running until ITS OWN tab is
+  // closed, which is why a build started there is still streaming when the
+  // user comes back to it.
   for (const tab of tabs.slice()) {
+    if (tab.kind === 'cmd') {
+      continue;
+    }
     // Cancel this tab's own refresh registration BEFORE its panel goes away.
     // destroyViewSpace runs on a MODEL SWITCH, so the model being left behind
     // must not keep reading its files twice a second in the background.
@@ -1566,20 +1927,25 @@ function destroyViewSpace(): void {
     tab.tabEl.remove();
     tab.panelEl.remove();
   }
-  tabs.length = 0;
-  activeKey = null;
+  // Drop only what is gone: the FILE tabs closed above. A command-line tab is
+  // still a live tab, so it must stay in the list (and therefore keep its xterm
+  // pane and its main-process session).
+  for (let i = tabs.length - 1; i >= 0; i -= 1) {
+    if (tabs[i].tabEl.isConnected) {
+      continue;
+    }
+    tabs.splice(i, 1);
+  }
+
+  // The active tab may have been one of the files just removed.
+  if (activeKey && !tabs.some((tab) => tab.key === activeKey)) {
+    activeKey = null;
+  }
   widthPx = 0;
 
-  // The command line belongs to the model being LEFT BEHIND: its session runs
-  // in that model's working directory, so it is released with the tabs and the
-  // incoming model starts on file tabs like every other fresh view space.
-  disposeCmdPane();
-  viewMode = 'file';
-  syncModeUi();
-
-  // The area this thread was serving no longer has any tab of its own, so the
-  // 500 ms refresh thread is destroyed with it. The INCOMING model starts it
-  // again the next time it reveals the area (see show()).
+  // The area this thread was serving no longer has any FILE tab of its own, so
+  // the 500 ms refresh thread is destroyed with it. The INCOMING model starts
+  // it again the next time it reveals the area (see show()).
   setFileRefreshActive(false);
 
   if (rootEl) {
@@ -1647,6 +2013,12 @@ export function closeViewSpace(): void {
   // directly instead of walking requestClose and its discard prompt once per
   // dirty buffer. Every viewer is closed, so no Monaco model or listener leaks.
   for (const tab of tabs.slice()) {
+    // A COMMAND-LINE tab survives the area being closed: its session keeps
+    // running until the user closes THAT tab, so it is neither disposed nor
+    // removed here - only the file tabs are.
+    if (tab.kind === 'cmd') {
+      continue;
+    }
     // Drop this tab's refresh registration first, for the same reason
     // removeTab does: a MARKDOWN or IMAGE tab owns its own subscription, and a
     // tick must never be handed a panel that is about to leave the document.
@@ -1659,24 +2031,72 @@ export function closeViewSpace(): void {
     if (handle) handle.close();
     tab.tabEl.remove();
     tab.panelEl.remove();
+    const index = tabs.indexOf(tab);
+    if (index !== -1) {
+      tabs.splice(index, 1);
+    }
   }
-  tabs.length = 0;
-  activeKey = null;
 
-  // CLOSING THE AREA ALSO CLOSES THE COMMAND LINE. This is the header's ×
-  // button and the working-directory change path: the session runs in the
-  // directory that is being left, so its pane and its process go with it and
-  // the header returns to file mode for the next reveal.
-  disposeCmdPane();
-  viewMode = 'file';
-  syncModeUi();
+  // The active tab may have been one of the files just disposed.
+  if (activeKey && !tabs.some((tab) => tab.key === activeKey)) {
+    activeKey = null;
+  }
 
   // CLOSING the area destroys the 500 ms refresh thread, exactly as emptying
   // it does. This is the header's × button and the working-directory change
   // path, so the thread must stop here even though hideIfEmpty() would also
   // clear the flag: keeping it explicit makes the teardown readable on its own.
   setFileRefreshActive(false);
-  hideIfEmpty();
+
+  // Hide the area explicitly: hideIfEmpty() deliberately refuses while any tab
+  // exists, and a surviving terminal tab is exactly that. The header × is a
+  // request to close the AREA, not the terminals it is hosting.
+  if (rootEl) {
+    rootEl.classList.add('hidden');
+  }
+  if (pathBox) pathBox.exitSearch();
+  updatePathBox();
+}
+
+/**
+ * Destroy every command-line session this area holds - optionally only the ones
+ * opened for one model.
+ *
+ * Called by src/renderer.ts when the ACTIVE MODEL'S WORKING DIRECTORY changes
+ * (changeActiveDir / applyTypedDir). A terminal is BOUND to the directory it was
+ * started in: its prompt, its cwd and - for an ssh:// directory - the host it
+ * is connected to all describe a tree that is no longer current. Unlike a file
+ * tab, which can simply be re-opened, a shell that keeps running behind a
+ * directory it no longer belongs to would go on writing to the OLD place from a
+ * prompt labelled with the NEW one. The session is therefore ended, exactly as
+ * if the user had clicked each terminal's close marker.
+ *
+ * This is the ONE place a terminal is destroyed without the user asking: the
+ * usual teardown paths (closeViewSpace, destroyViewSpace) deliberately leave
+ * terminals alone so a build survives the area being closed or models being
+ * switched. A working-directory change is different in kind - it invalidates
+ * the premise every terminal was opened under.
+ *
+ * NOTE: closing the tab is what releases the session - `handle.close()` is the
+ * pane's dispose(), which stops the main-process session (SIGKILL of the
+ * process group, or the ssh channel). Nothing is left running behind.
+ */
+export function destroyCmdTabs(modelName?: string): void {
+  for (const tab of tabs.slice()) {
+    if (tab.kind !== 'cmd') {
+      continue;
+    }
+    // A model-scoped request only touches THAT model's terminals: switching
+    // models keeps terminals alive, so a terminal opened under another model
+    // may still be on the strip and must not be killed by this model's cd.
+    if (modelName && tab.cmdModel && tab.cmdModel !== modelName) {
+      continue;
+    }
+    // closeTab() nulls the handle and asks the viewer to close; a mounted pane
+    // reports back through onClose, which removes the tab. A tab that never got
+    // a pane is removed directly.
+    closeTab(tab);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1711,6 +2131,12 @@ export function closeViewSpace(): void {
  * the viewer is opened from the entry unchanged.
  */
 function openModal(tab: ViewTab): void {
+  // A command line has no file to hand to a floating dialog; without this
+  // guard the call would reach the image branch below and open a blank picture.
+  if (tab.kind === 'cmd') {
+    return;
+  }
+
   const entry = tab.entry;
 
   // THE DIALOG INHERITS THE TOGGLE. A model showing its files in vim view
@@ -2020,7 +2446,8 @@ export function openInViewSpace(entry: ViewSpaceEntry): boolean {
 
   const tab = createTabShell(entry, readOnly);
   tabs.push(tab);
-  if (tabsEl) tabsEl.appendChild(tab.tabEl);
+  // Insert BEFORE the '+' button so that control always stays LAST.
+  placeTabInStrip(tab);
   if (panelsEl) panelsEl.appendChild(tab.panelEl);
 
   // Reveal the area and the panel BEFORE mounting: both embedded viewers
@@ -2033,9 +2460,17 @@ export function openInViewSpace(entry: ViewSpaceEntry): boolean {
   return true;
 }
 
-/** True when at least one file is currently shown in the area. */
+/**
+ * True when the area is currently ON SCREEN.
+ *
+ * This used to be `tabs.length > 0`, which stopped being the same question once
+ * a COMMAND-LINE tab learned to outlive the area: the header × and a model
+ * switch now hide the area while a terminal tab is still in `tabs`, so counting
+ * tabs would report an open area that is not there. Visibility is the root's
+ * own class, and that is what callers mean by 'open'.
+ */
 export function isViewSpaceOpen(): boolean {
-  return tabs.length > 0;
+  return !!rootEl && !rootEl.classList.contains('hidden');
 }
 
 

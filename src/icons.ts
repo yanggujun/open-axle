@@ -678,6 +678,22 @@ export const ODOMETER_SVG =
   '<path d="M5.6 20.6h12.8"/>' +
   '</svg>';
 
+/**
+ * 'Plus' glyph: add a new tab.
+ *
+ * The ONE copy of the '+' both tab strips draw - the model tab bar's
+ * #add-tab-btn and the view space's command-line add button. It keeps the
+ * `menu-icon` class because that is what sizes it inside `.tab-button.add-tab`
+ * (16x16 box, 2.4 stroke, see src/styles.css).
+ */
+export const PLUS_ICON_SVG =
+  '<svg class="menu-icon" viewBox="0 0 24 24" width="14" height="14" ' +
+  'aria-hidden="true" focusable="false" fill="none" stroke="currentColor" ' +
+  'stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' +
+  '<path d="M12 5v14"/>' +
+  '<path d="M5 12h14"/>' +
+  '</svg>';
+
 /* ============================================================
    Files-tab action button glyphs
    ------------------------------------------------------------

@@ -14,18 +14,15 @@
  * already read.
  */
 import { FullSkillConfig, SkillConfigEntry, SkillConfigItem } from './common/common';
-import { ICON_SETTINGS, FILE_DELETE_ICON_PATH, FILE_COPY_ICON_PATH } from './icons';
+import { ICON_SETTINGS, FILE_DELETE_ICON_PATH, FILE_COPY_ICON_PATH, PLUS_ICON_SVG } from './icons';
 
 /**
- * Add-item glyph: the SAME plus the tab-bar '+' button draws (two rounded
- * strokes in a 24-unit viewBox), so the dialog's add affordance reads
- * identically to the model tab bar. `currentColor` lets it inherit the
- * button's accent blue and hover state.
+ * Add-item glyph: the SHARED plus from src/icons.ts, the very one the tab-bar
+ * '+' button draws, so the dialog's add affordance reads identically to the
+ * model tab bar. `currentColor` lets it inherit the button's accent blue and
+ * hover state. (No local copy: one definition, so the three can never drift.)
  */
-const PLUS_SVG =
-  '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" ' +
-  'stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" ' +
-  'focusable="false"><path d="M12 5v14"/><path d="M5 12h14"/></svg>';
+const PLUS_SVG = PLUS_ICON_SVG;
 
 /**
  * Delete glyph: the shared bin-with-a-lid artwork from icons.ts

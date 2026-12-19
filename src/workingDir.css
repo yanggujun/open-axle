@@ -1542,6 +1542,35 @@
   background: var(--tab-close-hover-bg, #4a4a4a);
 }
 
+/* The '+' that follows the last terminal tab while cmd mode is on.
+
+   IT IS THE MODEL TAB BAR'S ADD BUTTON, not a look-alike: the element carries
+   the SAME classes (`tab-button add-tab`) and the SAME inline SVG glyph, so
+   every visual property - geometry, colours, the 16x16 2.4-stroke icon and the
+   accent hover - comes from the .tab-button.add-tab rules in src/styles.css.
+   This rule only says how the control sits in THIS strip: a fixed-size flex
+   item that never shrinks, so a long run of terminals cannot squash it, and
+   flush with the tabs' bottom edge. Nothing about its appearance is restated
+   here, so the two buttons cannot drift apart. */
+.view-space-tab-add {
+  flex: 0 0 auto;
+  margin: 0;
+}
+
+.view-space-tab-add:focus-visible {
+  outline: 1px solid #4fc3f7;
+  outline-offset: 1px;
+}
+
+/* Pressed look of the command-line MODE toggle: the same treatment the active
+   tab carries (.view-space-tab.active), so the accent colour means the same
+   thing on the header as it does in the strip. */
+.view-space-cmd-toggle.active,
+.view-space-cmd-toggle[aria-pressed='true'] {
+  color: #4fc3f7;
+  background: #1a1a1a;
+}
+
 /* Header action buttons (one-shot modal action + close).
 
    The header uses `align-items: flex-end`, so these 22px buttons keep their own
@@ -1641,36 +1670,10 @@
    drawn in the same chrome as the file tabs rather than beside them.
    ========================================================================== */
 
-/* The tab strip's .hidden class. The area's own .view-space.hidden rule above
-   cannot cover this: it targets the ROOT, and hiding the strip alone must not
-   collapse the bar (the action buttons are still in it). */
-.view-space-tabs.hidden {
-  display: none;
-}
-
-/* Keep the header the SAME HEIGHT as it is with tabs in it. The bar's height
-   is content-driven and the tabs were the tallest child, so hiding them would
-   shrink the row and misalign this column against the model and dock bars it
-   is lined up with. min-height reproduces the tab geometry (8px + 14px label
-   line box + 8px + 1px border = 34px of tabs beside the 6px top padding), and
-   the actions are pushed to the right edge the strip used to fill. */
-.view-space.cmd-mode .view-space-header {
-  min-height: 41px;
-  box-sizing: border-box;
-}
-
-.view-space.cmd-mode .view-space-actions {
-  margin-left: auto;
-}
-
-/* Pressed look of the command-line toggle: the same treatment the active tab
-   carries (.view-space-tab.active), so the accent colour means the same thing
-   on the header as it does in the strip. */
-.view-space-cmd-toggle.active,
-.view-space-cmd-toggle[aria-pressed='true'] {
-  color: #4fc3f7;
-  background: #1a1a1a;
-}
+/* The command-line HEADER BUTTON is one-shot, like the modal button beside it:
+   it opens another terminal tab and never latches. There is therefore no
+   pressed state to style - the tab strip itself shows which terminal is on
+   screen, exactly as it does for a file. */
 
 /* ---- The command line panel ---- */
 

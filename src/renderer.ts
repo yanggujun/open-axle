@@ -36,6 +36,7 @@ import { attachHoverTip, textTipRows } from './hoverTip';
 import {
   setViewSpaceModelName,
   closeViewSpace,
+  destroyCmdTabs,
   openCmdViewSpace,
   setViewSpaceWorkingDirProvider
 } from './viewSpace';
@@ -56,7 +57,7 @@ import {
 import { renderDiffInto } from './diffView';
 import { createTokenUsageControl } from './tokenUsage';
 
-import { UP_ARROW_SVG, DOWN_ARROW_SVG, DOUBLE_UP_ARROW_SVG, SEND_ARROW_SVG, STOP_SVG, ICON_SKILLS, ICON_RELOAD, ICON_CLEAR, ICON_COLLAPSE_ALL, SCROLL_FIRST_ARROW_SVG, SCROLL_LAST_ARROW_SVG, appIconDataUrl, ICON_SETTINGS } from './icons';
+import { UP_ARROW_SVG, DOWN_ARROW_SVG, DOUBLE_UP_ARROW_SVG, SEND_ARROW_SVG, STOP_SVG, ICON_SKILLS, ICON_RELOAD, ICON_CLEAR, ICON_COLLAPSE_ALL, SCROLL_FIRST_ARROW_SVG, SCROLL_LAST_ARROW_SVG, appIconDataUrl, ICON_SETTINGS, PLUS_ICON_SVG } from './icons';
 import { openSkillConfigDialog } from './skillConfig';
 /**
  * Destination for a 'Save' action taken from the chat log or an image preview:
@@ -3504,12 +3505,18 @@ function createCopyIcon(): SVGSVGElement {
   ]);
 }
 
-/** 'Plus' icon used by the '+ New LLM' action of the same menu. */
+/**
+ * 'Plus' icon used by the '+ Add' tab and the '+ New LLM' menu entry.
+ *
+ * The MARKUP lives in src/icons.ts (PLUS_ICON_SVG) because the view space's
+ * command-line add button draws the very same glyph - one definition, so the
+ * two tab strips cannot drift apart. This wrapper only turns that string into
+ * an element for the two call sites that append one.
+ */
 function createPlusIcon(): SVGSVGElement {
-  return createMenuIcon([
-    { tag: 'path', attrs: { d: 'M12 5v14' } },
-    { tag: 'path', attrs: { d: 'M5 12h14' } },
-  ]);
+  const tpl = document.createElement('template');
+  tpl.innerHTML = PLUS_ICON_SVG;
+  return tpl.content.firstElementChild as SVGSVGElement;
 }
 
 /** Remove any add-menu dropdown. */
@@ -3682,6 +3689,14 @@ async function changeActiveDir(): Promise<void> {
   const ws = workspaceMap.get(modelName);
   if (ws) ws.dirLabel.textContent = chosenDir;
 
+  // END THIS MODEL'S TERMINALS BEFORE the area is closed. A terminal is bound
+  // to the directory it was started in: its prompt, its cwd and - for an
+  // ssh:// directory - the host it is connected to all describe a tree that is
+  // no longer current. Closing the area deliberately leaves terminals running,
+  // so the directory change has to destroy them itself; otherwise a build would
+  // keep writing to the OLD directory under a prompt labelled with the new one.
+  destroyCmdTabs(modelName);
+
   // Close the view space BEFORE anything can look at it again. Every file it
   // shows was opened from the OLD tree, and the searchable path box derives its
   // search base from this model's working directory - so a surviving tab went on
@@ -3731,6 +3746,14 @@ async function applyTypedDir(path: string): Promise<boolean> {
   // Reflect the new directory in the ACTIVE model's workspace dir label.
   const ws = workspaceMap.get(modelName);
   if (ws) ws.dirLabel.textContent = dir;
+
+  // END THIS MODEL'S TERMINALS BEFORE the area is closed. A terminal is bound
+  // to the directory it was started in: its prompt, its cwd and - for an
+  // ssh:// directory - the host it is connected to all describe a tree that is
+  // no longer current. Closing the area deliberately leaves terminals running,
+  // so the directory change has to destroy them itself; otherwise a build would
+  // keep writing to the OLD directory under a prompt labelled with the new one.
+  destroyCmdTabs(modelName);
 
   // Close the view space BEFORE anything can look at it again. Every file it
   // shows was opened from the OLD tree, and the searchable path box derives its

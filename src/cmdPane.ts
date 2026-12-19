@@ -39,7 +39,12 @@ import type { CmdDataEvent } from './common/cmd';
  * ssh2, neither of which may be loaded in a sandboxed renderer.
  */
 interface CmdBridge {
-  cmdStart(cwd?: string): Promise<{
+  /**
+   * Open a session. `cwd` may be a local path OR an ssh:// URL; main decides
+   * which shell to start, and `modelName` tells it WHOSE skill configuration
+   * holds the ssh credentials for a remote directory.
+   */
+  cmdStart(cwd?: string, modelName?: string): Promise<{
     ok: boolean;
     sessionId?: string;
     cwd?: string;
@@ -61,8 +66,31 @@ function getBridge(): Partial<CmdBridge> | undefined {
 export interface CmdPaneOptions {
   /** Element the pane fills (a .view-space-panel). */
   parent: HTMLElement;
-  /** Starting directory - the active model's working directory. */
+  /**
+   * Starting directory - the active model's working directory.
+   *
+   * A LOCAL path (or empty, for the app's own cwd) starts a shell on this
+   * machine; an `ssh://<server>/<path>` value starts the shell ON THAT HOST
+   * over SSH instead. src/cmdSession.ts decides which, so nothing about the
+   * remote case is handled here.
+   */
   cwd?: string;
+  /**
+   * Name of the model this terminal belongs to.
+   *
+   * Only needed for a REMOTE working directory: main resolves the ssh://
+   * server name against that model's own skill configuration, so the same
+   * server can have different credentials in different models.
+   */
+  modelName?: string;
+  /**
+   * Called once, after the session has started, with a short label for the tab
+   * that hosts this pane (`bash`, `bash@server`, ...).
+   *
+   * The pane is the only place that knows which shell was actually chosen, so
+   * it reports it back instead of the tab guessing from the directory.
+   */
+  onTitle?: (title: string) => void;
 }
 
 /** Handle returned to whoever mounted the pane (src/viewSpace.ts). */
@@ -156,9 +184,28 @@ export function openCmdPane(options: CmdPaneOptions): CmdPaneHandle {
 
   // ---- Prompt painting ----
 
-  /** Shorten a long path for the prompt, keeping the last two segments. */
+  /**
+   * Shorten a long path for the prompt, keeping the last two segments.
+   *
+   * An ssh:// directory is shown as '<server>:\u2026/last/two' instead of losing
+   * its host: the prompt is the only place that says WHICH machine the command
+   * is typed on, so the server name must survive the shortening.
+   */
   const shortCwd = (): string => {
     if (!cwd) return '~';
+
+    if (cwd.toLowerCase().indexOf('ssh://') === 0) {
+      const rest = cwd.slice('ssh://'.length);
+      const slash = rest.indexOf('/');
+      const server = slash === -1 ? rest : rest.slice(0, slash);
+      const remotePath = slash === -1 ? '/' : rest.slice(slash);
+      const parts = remotePath.split('/').filter(Boolean);
+      if (parts.length <= 2) {
+        return server + ':' + remotePath;
+      }
+      return server + ':\u2026/' + parts.slice(-2).join('/');
+    }
+
     const parts = cwd.split('/').filter(Boolean);
     if (parts.length <= 2) return cwd;
     return '\u2026/' + parts.slice(-2).join('/');
@@ -462,7 +509,7 @@ export function openCmdPane(options: CmdPaneOptions): CmdPaneHandle {
 
     let started: Awaited<ReturnType<CmdBridge['cmdStart']>>;
     try {
-      started = await bridge.cmdStart(options.cwd);
+      started = await bridge.cmdStart(options.cwd, options.modelName);
     } catch (error) {
       term.write(RED + (error instanceof Error ? error.message : String(error)) + RESET + '\r\n');
       return;
@@ -486,6 +533,18 @@ export function openCmdPane(options: CmdPaneOptions): CmdPaneHandle {
     sessionId = started.sessionId;
     cwd = started.cwd || cwd;
     updateBar();
+
+    // Tell the hosting tab which shell it got. The value is the session's own
+    // description ('bash (rc loaded)', 'bash (remote: server)', ...), so a
+    // remote command line is labelled as remote without the tab inspecting the
+    // directory itself.
+    if (options.onTitle) {
+      try {
+        options.onTitle(started.shell || 'sh');
+      } catch {
+        // A failed label must never break the session.
+      }
+    }
 
     safeFit();
     term.writeln(

@@ -35,15 +35,65 @@ import * as os from 'os';
 import * as path from 'path';
 
 import type { CmdDataEvent, CmdRunResult, CmdStartResult } from './common/cmd';
+import { buildSshCacheKey, buildSshConnectConfig, getSshConn } from './core/remote';
+import type { SshTarget } from './core/remote';
 
 /** Where the manager pushes session events (main.ts wires this to IPC). */
 export type CmdEventSink = (event: CmdDataEvent) => void;
+
+/**
+ * How to turn an `ssh://<serverName>/<path>` working directory into a concrete
+ * SSH target.
+ *
+ * main.ts owns this lookup because the credentials live in the AGENT's cached
+ * skill configuration (`ssh`, falling back to `scp`), which only the main
+ * process can read. Injection keeps this module free of any dependency on
+ * src/core/agent.ts - the same trick the command pane uses for its working
+ * directory provider.
+ */
+export type RemoteTargetResolver = (
+  serverName: string,
+  modelName?: string
+) => { target?: SshTarget; key?: string; error?: string };
 
 /** POSIX gets a detached process group + real signal delivery. */
 const IS_POSIX = process.platform !== 'win32';
 
 /** How much output a single command may stream before being cut off. */
 const MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
+
+/**
+ * The remote half of a session: where it runs and the channel it owns.
+ *
+ * Present only when the working directory was an `ssh://` URL. The ssh2 client
+ * itself is CACHED and owned by src/core/remote.ts (never end()/destroy() here);
+ * what this object owns is the ONE channel of the command currently running.
+ */
+interface RemoteSession {
+  /** Resolved SSH target (host/port/user/auth) from the skill configuration. */
+  target: SshTarget;
+  /** Cache key of that target, so the cached client can be re-fetched. */
+  key: string;
+  /** Absolute POSIX path on the host that commands run in. */
+  remotePath: string;
+  /** Name of the server exactly as it appeared in the ssh:// URL. */
+  serverName: string;
+  /** The ssh2 Client (owned by the cache in src/core/remote.ts). */
+  client: any;
+  /** Channel of the command currently running, or null while the prompt is free. */
+  stream: any;
+  /**
+   * Variables the user exported in THIS session, re-applied to every remote
+   * command line.
+   *
+   * Only the ones typed at the prompt are kept: the local process environment
+   * must NOT be forwarded to the host, because it describes the client machine
+   * (PATH, WINDIR, TEMP, ...) and would corrupt the remote shell's own setup.
+   * Each command is its own ssh channel, so the exports have to be replayed on
+   * every one of them - exactly how the local built-ins persist across commands.
+   */
+  env: Record<string, string>;
+}
 
 /** One live command session: its directory, environment and running child. */
 interface SessionState {
@@ -60,6 +110,8 @@ interface SessionState {
   interrupted: boolean;
   /** Bytes already streamed for the running command (output cap). */
   streamed: number;
+  /** Remote session state; absent (null) when the session runs locally. */
+  remote: RemoteSession | null;
 }
 
 /**
@@ -254,6 +306,57 @@ function isDirectory(dir: string): boolean {
   }
 }
 
+/** A parsed `ssh://<serverName>/<path>` URL. */
+interface ParsedSshUrl {
+  serverName: string;
+  path: string;
+}
+
+/**
+ * Parse `ssh://<serverName>/<path>` the same way the main process does.
+ *
+ * `ssh://server//a//b/` yields { serverName: 'server', path: '/a/b' }: the
+ * leading slashes of the path are kept as one and any repeats collapsed, so
+ * the value is usable as an absolute POSIX path on the host.
+ */
+function parseSshUrl(raw: string): ParsedSshUrl | null {
+  const trimmed = (raw || '').trim();
+  if (trimmed.toLowerCase().indexOf('ssh://') !== 0) {
+    return null;
+  }
+  const withoutScheme = trimmed.slice('ssh://'.length);
+  const slash = withoutScheme.indexOf('/');
+  const serverName = slash === -1 ? withoutScheme : withoutScheme.slice(0, slash);
+  if (!serverName) {
+    return null;
+  }
+  const rest = slash === -1 ? '/' : withoutScheme.slice(slash);
+  return { serverName, path: normalizeRemotePath(rest) };
+}
+
+/** Collapse repeated slashes and drop a trailing one (POSIX remote paths). */
+function normalizeRemotePath(p: string): string {
+  let s = (p || '/').replace(/\\/g, '/');
+  s = s.replace(/\/{2,}/g, '/');
+  if (s.length > 1 && s.endsWith('/')) {
+    s = s.slice(0, -1);
+  }
+  if (!s.startsWith('/')) {
+    s = '/' + s;
+  }
+  return s;
+}
+
+/** The ssh:// display form kept in session.cwd for a remote session. */
+function remoteDisplayPath(serverName: string, remotePath: string): string {
+  return 'ssh://' + serverName + normalizeRemotePath(remotePath);
+}
+
+/** Shell-quote one word for the remote POSIX shell. */
+function shellQuote(word: string): string {
+  return "'" + word.replace(/'/g, "'\\''") + "'";
+}
+
 /**
  * Owns every command session of the application.
  *
@@ -265,9 +368,18 @@ function isDirectory(dir: string): boolean {
 export class CmdSessionManager {
   private readonly sessions = new Map<string, SessionState>();
   private readonly sink: CmdEventSink;
+  /**
+   * Turns an ssh://<server>/<path> working directory into an SSH target.
+   *
+   * Optional so a caller that only ever runs local commands keeps the old
+   * behaviour; when absent an ssh:// directory is refused with a clear message
+   * instead of silently running the build in the wrong tree.
+   */
+  private readonly resolveRemote: RemoteTargetResolver | null;
 
-  constructor(sink: CmdEventSink) {
+  constructor(sink: CmdEventSink, resolveRemote?: RemoteTargetResolver) {
     this.sink = sink;
+    this.resolveRemote = resolveRemote || null;
   }
 
   /**
@@ -277,13 +389,14 @@ export class CmdSessionManager {
    * local process to start, so it is refused with a clear message instead of
    * silently running the build in the wrong place.
    */
-  start(requestedCwd?: string): CmdStartResult {
+  async start(requestedCwd?: string, modelName?: string): Promise<CmdStartResult> {
     const raw = (requestedCwd || '').trim();
     if (raw.toLowerCase().startsWith('ssh://')) {
-      return {
-        ok: false,
-        error: 'The command line runs LOCAL commands only; the working directory is remote.'
-      };
+      // A remote working directory runs the command line ON THE SERVER over
+      // the same cached SSH connection the Files tab browses with. Failure to
+      // resolve/connect is reported as a plain error the pane prints, so the
+      // user sees why there is no remote prompt.
+      return this.startRemote(raw, modelName);
     }
 
     let cwd = process.cwd();
@@ -311,7 +424,8 @@ export class CmdSessionManager {
       },
       child: null,
       interrupted: false,
-      streamed: 0
+      streamed: 0,
+      remote: null
     };
     this.sessions.set(id, session);
 
@@ -322,6 +436,90 @@ export class CmdSessionManager {
   }
 
   /**
+   * Open a session whose commands run ON A REMOTE HOST over SSH.
+   *
+   * The URL form is `ssh://<serverName>/<absolute pom path>`, the exact shape
+   * the Files tab and the working-directory picker already produce. The server
+   * name is looked up in the agent's skill configuration by the injected
+   * resolver (src/main.ts), so nothing about credentials lives in this module.
+   *
+   * The SSH client is taken from the shared cache in src/core/remote.ts and is
+   * NOT owned by this session: it is reused across commands and survives until
+   * the transport dies. What the session owns is the single shell channel of
+   * the command currently running.
+   */
+  private async startRemote(raw: string, modelName?: string): Promise<CmdStartResult> {
+    if (!this.resolveRemote) {
+      return { ok: false, error: 'Remote command lines are not available.' };
+    }
+
+    const parsed = parseSshUrl(raw);
+    if (!parsed) {
+      return { ok: false, error: 'Not a valid remote working directory: ' + raw };
+    }
+
+    let resolved: { target?: SshTarget; key?: string; error?: string };
+    try {
+      resolved = this.resolveRemote(parsed.serverName, modelName);
+    } catch (error) {
+      return {
+        ok: false,
+        error: error instanceof Error ? error.message : String(error)
+      };
+    }
+
+    if (!resolved || resolved.error || !resolved.target || !resolved.key) {
+      return { ok: false, error: (resolved && resolved.error) || 'Unknown remote server: ' + parsed.serverName };
+    }
+
+    let client: any;
+    try {
+      client = await getSshConn(resolved.key, buildSshConnectConfig(resolved.target));
+    } catch (error) {
+      return {
+        ok: false,
+        error: 'Failed to connect to ' + parsed.serverName + ': ' + (error instanceof Error ? error.message : String(error))
+      };
+    }
+
+    const remotePath = normalizeRemotePath(parsed.path);
+    const id = crypto.randomUUID();
+    const session: SessionState = {
+      id,
+      // cwd/previousCwd keep the ssh:// form so the pane can show WHERE the
+      // session lives; `cd` on a remote session rewrites them via the remote
+      // path (see builtinCd).
+      cwd: remoteDisplayPath(parsed.serverName, remotePath),
+      previousCwd: remoteDisplayPath(parsed.serverName, remotePath),
+      env: {
+        ...process.env,
+        TERM: 'xterm-256color',
+        COLORTERM: 'truecolor'
+      },
+      child: null,
+      interrupted: false,
+      streamed: 0,
+      remote: {
+        target: resolved.target,
+        key: resolved.key,
+        remotePath,
+        serverName: parsed.serverName,
+        client,
+        stream: null,
+        env: {}
+      }
+    };
+    this.sessions.set(id, session);
+
+    return {
+      ok: true,
+      sessionId: id,
+      cwd: session.cwd,
+      shell: 'bash (remote: ' + parsed.serverName + ')'
+    };
+  }
+
+  /**
    * Submit one input line to a session.
    *
    * With `appendInput` the text is written to the STDIN of the command that is
@@ -329,7 +527,7 @@ export class CmdSessionManager {
    * new one; that is the extent of the interactivity pipes allow, and it is
    * enough for the occasional `Are you sure? [y/N]`.
    */
-  run(sessionId: string, line: string, appendInput = false): CmdRunResult {
+  async run(sessionId: string, line: string, appendInput = false): Promise<CmdRunResult> {
     const session = this.sessions.get(sessionId);
     if (!session) {
       return { ok: false, error: 'Command session not found.' };
@@ -340,17 +538,36 @@ export class CmdSessionManager {
     // Enter at a `[y/N]` prompt - has to become a bare newline instead of being
     // stripped away by the trailing-newline cleanup the command path needs.
     if (appendInput) {
+      const raw = line || '';
+      const payload = raw === '' ? '\n' : raw.replace(/\r\n/g, '\n');
+
+      // Remote session: the running command is the ssh2 shell channel.
+      if (session.remote) {
+        const stream = session.remote.stream;
+        if (!stream || (typeof stream.destroyed === 'boolean' && stream.destroyed)) {
+          return { ok: false, error: 'No running command is waiting for input.' };
+        }
+        try {
+          stream.write(payload);
+        } catch {
+          return { ok: false, error: 'The remote command is no longer accepting input.' };
+        }
+        return { ok: true };
+      }
+
       if (!session.child || !session.child.stdin || session.child.stdin.destroyed) {
         return { ok: false, error: 'No running command is waiting for input.' };
       }
-      const raw = line || '';
-      session.child.stdin.write(raw === '' ? '\n' : raw.replace(/\r\n/g, '\n'));
+      session.child.stdin.write(payload);
       return { ok: true };
     }
 
     const text = (line || '').replace(/\r\n/g, '\n').replace(/\n+$/, '');
 
-    if (session.child) {
+    const running = session.remote
+      ? !!session.remote.stream
+      : !!session.child;
+    if (running) {
       return {
         ok: false,
         error: 'A command is still running. Press Ctrl+C to interrupt it.'
@@ -360,6 +577,19 @@ export class CmdSessionManager {
     const trimmed = text.trim();
     if (trimmed === '') {
       return { ok: true };
+    }
+
+    // A REMOTE session handles `cd` itself: the directory has to be resolved ON
+    // THE HOST over the wire (and an ssh:// URL cannot be stat'ed locally), so
+    // it is an async step that happens before anything is spawned. `export` and
+    // `clear` stay in runBuiltin(), which needs no round trip.
+    if (session.remote && !hasShellOperator(trimmed)) {
+      const remoteCd = /^cd(?:\s+(.*))?$/.exec(trimmed);
+      if (remoteCd) {
+        await this.builtinCdRemote(session, remoteCd[1] || '');
+        this.sink({ sessionId: session.id, type: 'exit', code: 0 });
+        return { ok: true };
+      }
     }
 
     if (this.runBuiltin(session, trimmed)) {
@@ -384,6 +614,29 @@ export class CmdSessionManager {
     const session = this.sessions.get(sessionId);
     if (!session) {
       return { ok: false, error: 'Command session not found.' };
+    }
+
+    // REMOTE session: there is no local pid. Destroying the shell channel makes
+    // the ssh server send SIGHUP to the remote command, which is what stops a
+    // build started over the wire.
+    if (session.remote) {
+      const stream = session.remote.stream;
+      session.interrupted = true;
+      if (stream) {
+        try {
+          if (typeof stream.signal === 'function') {
+            stream.signal('INT');
+          }
+          stream.close();
+        } catch {
+          try {
+            stream.destroy();
+          } catch {
+            // Already gone.
+          }
+        }
+      }
+      return { ok: true };
     }
 
     const child = session.child;
@@ -444,9 +697,15 @@ export class CmdSessionManager {
       return false;
     }
 
-    // `cd`, `cd <dir>`, `cd -`
+    // `cd`, `cd <dir>`, `cd -`. A REMOTE session never reaches this branch: its
+    // cd needs an SSH round trip and is handled (awaited) by run() itself, which
+    // is why this one must be local-only - resolving an ssh:// cwd with
+    // fs.statSync would always report 'no such directory'.
     const cdMatch = /^cd(?:\s+(.*))?$/.exec(line);
     if (cdMatch) {
+      if (session.remote) {
+        return true;
+      }
       this.builtinCd(session, cdMatch[1] || '');
       return true;
     }
@@ -511,7 +770,16 @@ export class CmdSessionManager {
       if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
         continue;
       }
-      session.env[name] = value;
+      // A REMOTE session must NOT put anything into session.env: that object
+      // starts as a copy of the local process environment, and forwarding a
+      // PATH/WINDIR/TEMP from the client machine to the remote shell would
+      // break it. Only what the user typed is kept, and it is replayed on every
+      // remote command line (see spawnRemote).
+      if (session.remote) {
+        session.remote.env[name] = value;
+      } else {
+        session.env[name] = value;
+      }
       applied = true;
     }
 
@@ -530,6 +798,13 @@ export class CmdSessionManager {
 
   /** Spawn one command through the shell and stream its output. */
   private spawnCommand(session: SessionState, line: string): CmdRunResult {
+    // A REMOTE session runs the line ON THE HOST over SSH instead of spawning a
+    // local process. The check comes first so no local shell is ever started
+    // for an ssh:// working directory.
+    if (session.remote) {
+      return this.spawnRemote(session, line);
+    }
+
     const shell = resolveShell();
     let child: ChildProcess;
 
@@ -649,8 +924,199 @@ export class CmdSessionManager {
     return { ok: true };
   }
 
+  /**
+   * Run one line ON THE REMOTE HOST over an ssh2 channel.
+   *
+   * `client.exec()` runs the line through the host's own login shell - bash on
+   * any normal Linux box - so pipes, globs, `&&`, `${VAR}` expansion, aliases
+   * from the host's rc files and the command's exit status all behave exactly
+   * as they would in an interactive ssh session. A channel is also still
+   * WRITABLE, which is what keeps the `[y/N]` answer path (appendInput) working
+   * for a remote command.
+   *
+   * Each command gets its OWN channel, so the working directory and the exported
+   * variables are replayed on every one of them (see RemoteSession.env): that is
+   * the remote equivalent of the local built-ins persisting across commands.
+   */
+  private spawnRemote(session: SessionState, line: string): CmdRunResult {
+    const remote = session.remote;
+    if (!remote) {
+      return { ok: false, error: 'No remote session.' };
+    }
+    if (remote.stream) {
+      return { ok: false, error: 'A command is still running. Press Ctrl+C to interrupt it.' };
+    }
+
+    const sessionId = session.id;
+    const emit = (event: CmdDataEvent): void => {
+      this.sink(event);
+    };
+
+    const streamChunk = (chunk: string): void => {
+      if (session.streamed > MAX_OUTPUT_BYTES) {
+        return;
+      }
+      session.streamed += Buffer.byteLength(chunk, 'utf8');
+      if (session.streamed > MAX_OUTPUT_BYTES) {
+        emit({ sessionId, type: 'data', data: '\n[output truncated]\n' });
+        return;
+      }
+      emit({ sessionId, type: 'data', data: chunk });
+    };
+
+    // Enter the directory, replay this session's exports, then the line itself.
+    // Every value is single-quoted so a path with spaces (or a variable whose
+    // value contains a quote) cannot break out of the command.
+    const exports = Object.keys(remote.env)
+      .map((name) => 'export ' + name + '=' + shellQuote(remote.env[name]))
+      .join('; ');
+    let remoteCommand = 'cd ' + shellQuote(remote.remotePath);
+    if (exports) {
+      remoteCommand += ' && ' + exports;
+    }
+    remoteCommand += ' && ' + line;
+
+    session.interrupted = false;
+    session.streamed = 0;
+
+    try {
+      remote.client.exec(remoteCommand, (err: Error | undefined, stream: any) => {
+        if (err) {
+          emit({ sessionId, type: 'error', message: err.message });
+          emit({ sessionId, type: 'exit', code: 127 });
+          return;
+        }
+
+        remote.stream = stream;
+
+        stream.on('data', (chunk: Buffer) => {
+          streamChunk(chunk.toString('utf8'));
+        });
+        stream.stderr.on('data', (chunk: Buffer) => {
+          streamChunk(chunk.toString('utf8'));
+        });
+        stream.on('close', (code: number | null) => {
+          remote.stream = null;
+          let status: number;
+          if (typeof code === 'number') {
+            status = code;
+          } else if (session.interrupted) {
+            status = 130;
+          } else {
+            status = 0;
+          }
+          emit({ sessionId, type: 'exit', code: status });
+        });
+        stream.on('error', (streamErr: Error) => {
+          remote.stream = null;
+          emit({ sessionId, type: 'error', message: streamErr.message });
+          emit({ sessionId, type: 'exit', code: 1 });
+        });
+      });
+    } catch (error) {
+      return {
+        ok: false,
+        error: error instanceof Error ? error.message : String(error)
+      };
+    }
+
+    return { ok: true };
+  }
+
+  /**
+   * `cd` for a REMOTE session: the directory has to be resolved ON THE HOST.
+   *
+   * The local built-in would run fs.statSync on an ssh:// path and always
+   * report 'no such directory', which is why this exists separately. The host's
+   * own shell resolves the argument (relative to the current remote directory,
+   * `~` for the home directory), and the resulting absolute path from `pwd`
+   * becomes the new directory for every later command.
+   */
+  private async builtinCdRemote(session: SessionState, argument: string): Promise<void> {
+    const remote = session.remote;
+    if (!remote) {
+      return;
+    }
+
+    const raw = stripQuotes(argument);
+    let target: string;
+    if (raw === '') {
+      // `cd` with no argument goes to the remote home directory.
+      target = '~';
+    } else if (raw === '-') {
+      const previous = parseSshUrl(session.previousCwd);
+      target = previous ? previous.path : remote.remotePath;
+    } else {
+      target = raw;
+    }
+
+    const command = 'cd -- ' + shellQuote(target) + ' && pwd';
+
+    let stdout = '';
+    let stderr = '';
+    try {
+      await new Promise<void>((resolve) => {
+        remote.client.exec(command, (err: Error | undefined, stream: any) => {
+          if (err) {
+            stderr = err.message;
+            resolve();
+            return;
+          }
+          stream.on('data', (chunk: Buffer) => {
+            stdout += chunk.toString('utf8');
+          });
+          stream.stderr.on('data', (chunk: Buffer) => {
+            stderr += chunk.toString('utf8');
+          });
+          stream.on('close', () => resolve());
+          stream.on('error', (streamErr: Error) => {
+            stderr = streamErr.message;
+            resolve();
+          });
+        });
+      });
+    } catch (error) {
+      stderr = error instanceof Error ? error.message : String(error);
+    }
+
+    const resolved = stdout.trim().split('\n').pop() || '';
+    if (!resolved || stderr.trim() !== '') {
+      this.sink({
+        sessionId: session.id,
+        type: 'data',
+        data: 'cd: ' + (stderr.trim() || 'no such directory: ' + target) + '\n'
+      });
+      return;
+    }
+
+    const nextPath = normalizeRemotePath(resolved);
+    session.previousCwd = session.cwd;
+    remote.remotePath = nextPath;
+    session.cwd = remoteDisplayPath(remote.serverName, nextPath);
+    this.sink({ sessionId: session.id, type: 'cwd', cwd: session.cwd });
+  }
+
   /** Kill a session's running child (and its process group) without emitting. */
   private killChild(session: SessionState, signal: NodeJS.Signals): void {
+    // REMOTE session: there is no local pid to signal. Closing the channel is
+    // what makes the host's sshd hang up the remote command.
+    if (session.remote) {
+      const stream = session.remote.stream;
+      session.remote.stream = null;
+      if (stream) {
+        try {
+          stream.close();
+        } catch {
+          try {
+            stream.destroy();
+          } catch {
+            // Already gone.
+          }
+        }
+      }
+      return;
+    }
+
     const child = session.child;
     if (!child || typeof child.pid !== 'number') {
       return;

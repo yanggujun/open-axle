@@ -3976,18 +3976,30 @@ function registerIpc(): void {
   // The manager is created once and its events are fanned out to the window
   // that asked for them, exactly like the log tail above. Killing every session
   // when the process exits keeps a build from outliving the app.
-  const cmdSessions = new CmdSessionManager((event: CmdDataEvent): void => {
-    if (win && !win.isDestroyed()) {
-      win.webContents.send('axle:cmdData', event);
-    }
-  });
+  const cmdSessions = new CmdSessionManager(
+    (event: CmdDataEvent): void => {
+      if (win && !win.isDestroyed()) {
+        win.webContents.send('axle:cmdData', event);
+      }
+    },
+    // REMOTE working directories: an ssh://<server>/<path> cwd is resolved
+    // here, against the model's OWN ssh skill config, and the command line then
+    // runs on that host over the same cached SSH connection the Files tab uses.
+    // Reusing resolveRemoteTarget keeps one definition of "who is <server>".
+    (serverName: string, modelName?: string) => resolveRemoteTarget(serverName, modelName)
+  );
   process.on('exit', () => cmdSessions.stopAll());
 
-  // Open a command session in the caller's working directory. Only LOCAL
-  // directories are accepted: an ssh:// working directory has no local process
-  // to start, and CmdSessionManager.start() reports that as a plain error the
-  // pane prints instead of silently running the build in the wrong tree.
-  ipcMain.handle('axle:cmdStart', (_e, cwd?: string) => cmdSessions.start(cwd));
+  // Open a command session in the caller's working directory.
+  //
+  // A LOCAL path starts a shell on this machine (pipes, no pty). An `ssh://`
+  // path starts bash ON THE HOST over SSH, resolved through the model's skill
+  // configuration - which is why the model name travels with the request. A
+  // directory that cannot be resolved or connected is reported as a plain
+  // error the pane prints.
+  ipcMain.handle('axle:cmdStart', (_e, cwd?: string, modelName?: string) =>
+    cmdSessions.start(cwd, modelName)
+  );
 
   // Submit one command line, or - with appendInput - write it to the stdin of
   // the command that is already running (an empty string is Enter). The output

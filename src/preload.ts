@@ -961,8 +961,8 @@ const axleApi = {
    * no local process to start, and the call resolves { ok: false, error } with a
    * message the pane prints. `sessionId` is what every later call refers to.
    */
-  cmdStart: (cwd?: string): Promise<CmdStartResult> =>
-    ipcRenderer.invoke('axle:cmdStart', cwd),
+  cmdStart: (cwd?: string, modelName?: string): Promise<CmdStartResult> =>
+    ipcRenderer.invoke('axle:cmdStart', cwd, modelName),
 
   /**
    * Submit one command line, or - with `appendInput` - write `line` to the
