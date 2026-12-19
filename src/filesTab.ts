@@ -288,6 +288,15 @@ let selectedFileKey: string | null = null;
 /** The DOM row currently carrying the 'selected' class (for fast clearing). */
 let selectedRowEl: HTMLElement | null = null;
 
+/**
+ * Selection key of a row that must be scrolled into view once the repaint that
+ * rebuilds it has finished, or null when no scroll is pending.
+ *
+ * Armed by highlightFile() when a file was just created and consumed by
+ * restoreSelectedRow(): only there is the rebuilt row known to be in the DOM.
+ */
+let pendingScrollKey: string | null = null;
+
 /** Build the stable selection key for an entry inside a directory. */
 function fileKey(dir: string, name: string): string {
   return normalizeDirPath(dir) + '\u0000' + name;
@@ -615,12 +624,40 @@ function restoreSelectedRow(row: HTMLElement, key: string, entry: SelectedEntry)
     return false;
   }
   selectedRowEl = row;
+  // The caller that armed the selection may have known only the PATH (see
+  // highlightFile), so the row's own description of the entry wins: it is the
+  // one that knows whether the entry is a file or a folder and whether it is
+  // remote. Both describe the same entry, so nothing is lost.
+  selectedEntry = entry;
   row.classList.add('selected');
   // A pending cut must survive the repaint too, otherwise the dimming would
   // vanish on the next poll tick while Paste still intends to move the entry.
   applyCutMarker(row, entry);
   buildRowActions(row, entry);
+  // A highlight armed before the repaint scrolls its freshly built row into
+  // view HERE, because only now is the row part of the rendered tree.
+  if (pendingScrollKey === key) {
+    pendingScrollKey = null;
+    scrollRowIntoView(row);
+  }
   return true;
+}
+
+/**
+ * Scroll `row` into the listing's viewport, but only when it is not already
+ * fully visible, so a row that happens to be on screen does not jump.
+ */
+function scrollRowIntoView(row: HTMLElement): void {
+  if (typeof row.scrollIntoView !== 'function') {
+    return;
+  }
+  try {
+    row.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  } catch {
+    // A very old engine rejects the options object: fall back to the plain
+    // form rather than losing the reveal entirely.
+    row.scrollIntoView();
+  }
 }
 
 /**
@@ -1022,6 +1059,9 @@ async function createEntry(kind: 'file' | 'folder'): Promise<void> {
     // parents (refreshFiles would reset the tracking and collapse everything).
     ensureExpanded(location);
     await refreshListingInPlace();
+    // Select and scroll to the entry that was just created, so the user sees
+    // WHERE it landed instead of having to hunt for it in the listing.
+    void highlightFile(target);
   } catch (e) {
     window.alert(e instanceof Error ? e.message : String(e));
   }
@@ -1174,6 +1214,12 @@ async function pasteCutEntry(
   // location - the same trick Paste and drag-and-drop use.
   ensureExpanded(location);
   await refreshListingInPlace();
+  // A move keeps the entry's own name, so the arrived path is known here:
+  // select the row so the user sees where the cut entry now lives.
+  const arrivedPath = location.remote
+    ? 'ssh://' + location.server + joinRemotePath(location.dir, clip.name)
+    : joinPath(location.dir, clip.name);
+  void highlightFile(arrivedPath);
 }
 
 /**
@@ -1201,6 +1247,9 @@ async function pastePathList(
   if (typeof axle.copyEntry !== 'function') return;
   const modelName = currentModelName ?? undefined;
   const failures: string[] = [];
+  // Path of the entry that was pasted LAST, so the row it produced can be
+  // selected once the listing has been repainted (empty when nothing landed).
+  let lastPastedPath = '';
 
   for (const rawSource of sources) {
     // The pasted entry keeps its own name; main picks a free one on a clash.
@@ -1231,6 +1280,11 @@ async function pastePathList(
       const result = await axle.copyEntry(source, dest, modelName);
       if (!result || !result.ok) {
         failures.push(name + ': ' + ((result && result.error) || 'copy failed'));
+      } else {
+        // Main picks a free name on a clash ('name copy 2', ...) and reports the
+        // path it really wrote, so the highlight can land on THAT entry.
+        const pastedPath = typeof result.path === 'string' && result.path ? result.path : dest;
+        lastPastedPath = pastedPath;
       }
     } catch (e) {
       failures.push(name + ': ' + (e instanceof Error ? e.message : String(e)));
@@ -1246,6 +1300,11 @@ async function pastePathList(
   // been opened before.
   ensureExpanded(location);
   await refreshListingInPlace();
+  // Select the entry that was pasted last, so the result of the Paste is
+  // visible and highlighted instead of blending into the listing.
+  if (lastPastedPath) {
+    void highlightFile(lastPastedPath);
+  }
 }
 
 async function pasteClipboard(): Promise<void> {
@@ -1327,6 +1386,9 @@ async function pasteClipboard(): Promise<void> {
     // the entry was pasted into, without collapsing the rest of the listing.
     ensureExpanded(location);
     await refreshListingInPlace();
+    // Select the entry the paste produced (main reports the final path, which
+    // may carry a 'copy N' suffix), exactly like a paste from the OS clipboard.
+    void highlightFile(typeof result.path === 'string' && result.path ? result.path : dest);
   } catch (e) {
     window.alert(e instanceof Error ? e.message : String(e));
   }
@@ -2991,6 +3053,182 @@ function ensureExpanded(location: { dir: string; remote: boolean; server: string
       ? dirKey('remote', location.dir, location.server)
       : dirKey('local', location.dir)
   );
+}
+
+// ---- Highlighting a freshly created entry ----
+//
+// A file that was just created (New File, Paste, a file dropped in by a skill,
+// or a chat message saved from the log) must be REVEALED in the listing: the
+// folders leading to it expanded, the listing repainted, the row selected and
+// scrolled into view. The entry is addressed by its PATH, because that is all
+// the creator knows.
+
+/** An entry path resolved into its location (directory + name). */
+interface EntryLocation {
+  /** 'local' for a filesystem path, 'remote' for an ssh:// path. */
+  kind: 'local' | 'remote';
+  /** Remote server name (remote entries only, empty for local ones). */
+  server: string;
+  /** Directory holding the entry, as the listing bridge expects it. */
+  dir: string;
+  /** The entry's own name, without any path part. */
+  name: string;
+  /** The full path exactly as it was handed in (no trailing separator). */
+  path: string;
+}
+
+/**
+ * Split a full entry path into its directory and name, for LOCAL paths and for
+ * 'ssh://<server>/...' remote paths alike. Returns null when the path has no
+ * usable entry name, so a caller can simply skip the reveal.
+ */
+function splitEntryPath(rawPath: string): EntryLocation | null {
+  if (!rawPath) return null;
+  const trimmed = rawPath.replace(/[\\/]+$/, '');
+  if (!trimmed) return null;
+
+  if (trimmed.indexOf('ssh://') === 0) {
+    const withoutScheme = trimmed.slice('ssh://'.length);
+    const serverEnd = withoutScheme.indexOf('/');
+    if (serverEnd <= 0) return null;
+    const server = withoutScheme.slice(0, serverEnd);
+    const remotePath = withoutScheme.slice(serverEnd);
+    const nameCut = remotePath.lastIndexOf('/');
+    const name = remotePath.slice(nameCut + 1);
+    if (!name) return null;
+    const dir = remotePath.slice(0, nameCut) || '/';
+    return { kind: 'remote', server, dir, name, path: trimmed };
+  }
+
+  const cut = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'));
+  if (cut < 0) return null;
+  const name = trimmed.slice(cut + 1);
+  if (!name) return null;
+  const dir = trimmed.slice(0, cut) || '/';
+  return { kind: 'local', server: '', dir, name, path: trimmed };
+}
+
+/**
+ * True when `dir` is `root` itself or lives somewhere below it. Windows-style
+ * paths (backslash or a drive letter) are compared case-insensitively, exactly
+ * like relativeToRoot does, so a drive letter typed in another case still
+ * matches the root the listing was rendered for.
+ */
+function pathWithinRoot(root: string, dir: string): boolean {
+  const fold = root.includes('\\') || /^[a-zA-Z]:/.test(root);
+  const normRoot = normalizeDirPath(fold ? root.toLowerCase() : root);
+  const normDir = normalizeDirPath(fold ? dir.toLowerCase() : dir);
+  if (!normRoot || !normDir) return false;
+  if (normDir === normRoot) return true;
+  return normDir.startsWith(normRoot + '/');
+}
+
+/**
+ * The directories between `root` (exclusive) and `dir` (inclusive), built with
+ * `root`'s own separator so every entry matches the path renderDir joins.
+ *
+ * Those are exactly the folders that must be recorded as expanded for the next
+ * repaint to render the entry's row; an empty list means the entry sits directly
+ * in the root, whose children are always painted.
+ */
+function ancestorDirsFor(root: string, dir: string): string[] {
+  const normRoot = normalizeDirPath(root);
+  const normDir = normalizeDirPath(dir);
+  if (!normRoot || !normDir) return [];
+  if (!pathWithinRoot(root, dir)) return [];
+  if (normDir === normRoot) return [];
+
+  const sep = root.includes('\\') ? '\\' : '/';
+  const base = root.replace(/[\\/]+$/, '');
+  const suffix = normDir.slice(normRoot.length + 1);
+  const result: string[] = [];
+  let current = base;
+  for (const segment of suffix.split('/')) {
+    if (!segment) continue;
+    current = current + sep + segment;
+    result.push(current);
+  }
+  return result;
+}
+
+/** Resolve after `ms` milliseconds (used while waiting for a repaint to settle). */
+function sleepMs(ms: number): Promise<void> {
+  return new Promise<void>((resolve) => {
+    window.setTimeout(resolve, ms);
+  });
+}
+
+/**
+ * Reveal and SELECT the entry at `filePath` in the listing, returning true once
+ * its row is on screen.
+ *
+ * The folders leading to the entry are recorded as expanded, the listing is
+ * repainted in place (keeping every other expanded folder open) and the row is
+ * selected - restoreSelectedRow re-applies the highlight, rebuilds the action
+ * strip and scrolls the row into view as soon as the repaint builds it.
+ *
+ * Only an entry inside the directory currently shown can be revealed: a file
+ * created somewhere else (another folder, another server) leaves the listing
+ * untouched and reports false instead of silently switching the view.
+ */
+export async function highlightFile(filePath: string): Promise<boolean> {
+  if (!bodyEl) return false;
+  const target = splitEntryPath(filePath);
+  if (!target) return false;
+
+  // Which directory is on screen, and does the entry live inside it?
+  let root = '';
+  if (target.kind === 'remote') {
+    if (currentKind !== 'remote') return false;
+    if (remoteServerName && target.server && target.server !== remoteServerName) return false;
+    root = currentRemoteDir;
+  } else {
+    if (currentKind !== 'local') return false;
+    root = rootPath;
+  }
+  if (!root || !pathWithinRoot(root, target.dir)) return false;
+
+  // Open every folder on the way down, so the repaint below renders the row.
+  for (const ancestor of ancestorDirsFor(root, target.dir)) {
+    expandedDirs.add(
+      target.kind === 'remote'
+        ? dirKey('remote', ancestor, target.server)
+        : dirKey('local', ancestor)
+    );
+  }
+  startPolling();
+
+  // Select the entry by KEY before the repaint: restoreSelectedRow compares
+  // against it while building the rows, so the highlight lands on the new row
+  // and not on whatever was selected before.
+  const key = fileKey(target.dir, target.name);
+  selectedFileKey = key;
+  selectedRowEl = null;
+  selectedEntry = {
+    dir: target.dir,
+    name: target.name,
+    type: 'file',
+    remote: target.kind === 'remote',
+    server: target.kind === 'remote' ? target.server : undefined,
+    path: target.path,
+  };
+  pendingScrollKey = key;
+
+  await refreshListingInPlace();
+
+  // A folder on the way down is listed ASYNCHRONOUSLY by the repaint (renderDir
+  // re-lists every still-expanded folder), so the row may appear a few ticks
+  // later. Wait for it, bounded, then give up rather than leaving a pending
+  // scroll armed for some unrelated future repaint.
+  const deadline = Date.now() + 2000;
+  while (pendingScrollKey === key && Date.now() < deadline) {
+    await sleepMs(50);
+  }
+  if (pendingScrollKey === key) {
+    pendingScrollKey = null;
+    return false;
+  }
+  return true;
 }
 
 /**

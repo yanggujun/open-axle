@@ -136,7 +136,12 @@ function createFileFromPayload(payload: string | Record<string, any>, runtime?: 
     console.log(`file will be written to ${fullPath}`);
     fs.writeFileSync(fullPath, content, { encoding: data.encoding });
     const resp = `File ${fullPath} is created successfully.`;
-    return new ExecutionResponse(resp, data.prompt, data.sequential, true);
+    // Announce WHERE the file landed: the renderer highlights this path in the
+    // 'Files' tab (misc survives asSequentialResult), so a file the agent just
+    // wrote is revealed and selected instead of silently appearing on disk.
+    const created = new ExecutionResponse(resp, data.prompt, data.sequential, true);
+    created.misc = { createdPath: fullPath };
+    return created;
   } catch (e: any) {
     return new ExecutionResponse(`Failed to write file: ${e.message}`, '', false, true);
   }
@@ -207,7 +212,11 @@ async function createFileFromPayloadRemote(
 
     await sftpWriteFile(sftp, fullPath, content);
     const resp = `File ${fullPath} is created successfully.`;
-    return new ExecutionResponse(resp, data.prompt, data.sequential, true);
+    // The ssh:// form is what the renderer's Files tab resolves to a server and
+    // a directory, so a remote file is revealed exactly like a local one.
+    const created = new ExecutionResponse(resp, data.prompt, data.sequential, true);
+    created.misc = { createdPath: 'ssh://' + serverName + fullPath };
+    return created;
   } catch (e: any) {
     return `Failed to create remote file over SSH: ${e.message}`;
   } finally {

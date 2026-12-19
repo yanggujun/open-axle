@@ -30,7 +30,7 @@ import {
   type RightWorkspaceApi,
 } from './rightWorkspace';
 import { LOGS_TAB_ID, buildLogView } from './logView';
-import { FILES_TAB_ID, buildFilesView, refreshFiles, setFilesModelName, setFilesChangeDirHandler, setFilesSetDirHandler, setFilesInsertToChatHandler, setFilesCmdOpenHandler, getFilesHighlightedFolder } from './filesTab';
+import { FILES_TAB_ID, buildFilesView, refreshFiles, highlightFile, setFilesModelName, setFilesChangeDirHandler, setFilesSetDirHandler, setFilesInsertToChatHandler, setFilesCmdOpenHandler, getFilesHighlightedFolder } from './filesTab';
 import { SESSIONS_TAB_ID, buildSessionsView, setSessionsModelName } from './sessionsTab';
 import { attachHoverTip, textTipRows } from './hoverTip';
 import {
@@ -783,6 +783,11 @@ function attachPersistableActions(
         }
         console.log('[axle] Prompt file saved:', res.path);
         closeEditor();
+        // Reveal and select the saved prompt/skill in the Files tab, exactly
+        // like a file created by the file-creator skill or by Paste.
+        if (res.path) {
+          void highlightFile(res.path);
+        }
       } catch (e) {
         console.error('[axle] Save prompt file error:', e);
         errorLine.textContent = 'Failed to save the file.';
@@ -2286,6 +2291,15 @@ function handleResponse(data: AxleBroadcast): void {
     // new parameter: an 'exec_action' message keeps its one-line caption in the
     // body and reveals this payload as a tooltip on hover.
     renderMessageInto(ws.chatLog, 'broadcast', data.message, data.format, data.signal ?? '', modelName, { ...(data.misc ?? {}), content: data.content ?? ''}, data.id ?? '');
+
+    // A message that reports a created file (a skill such as file-creator, or
+    // a folder-creator) carries the path in misc.created. Reveal and select
+    // that entry in the Files tab from THIS very bubble, so the file the agent
+    // just wrote is visible where the user is reading about it.
+    const createdPath = data.misc?.created;
+    if (typeof createdPath === 'string' && createdPath) {
+      void highlightFile(createdPath);
+    }
   }
 
   // Render the image as a chat message bubble IDENTICAL to a user-sent image:
@@ -2502,6 +2516,11 @@ function handleResponse(data: AxleBroadcast): void {
           // 3) Success: close the editor and briefly report it on the button.
           console.log('[axle] Image saved:', res.path);
           closeEditor();
+          // Reveal and select the saved image in the Files tab, exactly like a
+          // file created by the file-creator skill or by Paste.
+          if (res.path) {
+            void highlightFile(res.path);
+          }
           saveBtn.textContent = 'Saved';
           setTimeout(() => { saveBtn.textContent = 'Save'; }, 1500);
         } catch (e) {

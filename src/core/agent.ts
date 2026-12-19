@@ -453,6 +453,12 @@ export class AxleAgent {
     let followup = true;
     logger.log(`[${this.name}]: ${userInput}`);
     let attempt = 0;
+    // Path of a file a skill CREATED in the previous turn, waiting to ride on
+    // the auto-prompt echo that reports the creation to the UI. That echo is
+    // the message the user reads ('File <path> is created successfully.'), so
+    // the Files tab is told to reveal the file from the very same bubble
+    // instead of from a separate control message.
+    let pendingCreatedPath = '';
 
     // Fresh task loop: clear any previous stop request and tell the UI the
     // continuous loop is now running (this enables the Stop button).
@@ -492,7 +498,23 @@ export class AxleAgent {
         // iteration carries the user's own message (already rendered by the
         // send path), hence the flag.
         if (!isUserMessage && userInput) {
-          this.conduit.sendMessage(msgId, userInput, 'md', undefined);
+          if (pendingCreatedPath) {
+            // This echo IS the message reporting the creation ('File <path> is
+            // created successfully.'), so the created path rides on it as
+            // misc.created and the UI reveals the file from the same bubble.
+            const echo: Protocol = {
+              id: msgId,
+              message: userInput,
+              content: '',
+              format: 'md',
+              signal: '',
+              misc: { created: pendingCreatedPath },
+            };
+            pendingCreatedPath = '';
+            this.conduit.send(echo);
+          } else {
+            this.conduit.sendMessage(msgId, userInput, 'md', undefined);
+          }
         }
 
         // Get response from agent. Both APIs return the SAME shape:
@@ -519,6 +541,16 @@ export class AxleAgent {
         // message (rendered as a clickable bubble in the chat log).
         let result: (ExecutionResponse | string | null) | undefined;
         ({ result, attempt } = await this.processLlmResponse(chatResult, msgId, response, attempt));
+
+        // A skill that CREATED a file reports WHERE it landed in
+        // misc.createdPath (see src/skills/file-creator). Remember it so the
+        // message that reports the creation - the auto-prompt echo below, or
+        // the immediate print inside processActionCall - carries it as
+        // misc.created, and the UI reveals the file from that same bubble
+        // instead of from an extra control message.
+        if (ExecutionResponse.isExecutionResponse(result) && result.misc && result.misc.createdPath) {
+          pendingCreatedPath = result.misc.createdPath;
+        }
 
         ({ msgId, followup, userInput, currentAttachments } = this.processActionCall(result, msgId, followup, userInput, currentAttachments));
         this.session.save();
@@ -576,7 +608,14 @@ export class AxleAgent {
           this.conduit.sendMessage(msgId, '', result.format, result.content, this.session);
         } else {
           const fmt = result.format ? result.format : 'md';
-          const prc: Protocol = { id: msgId, message: result.content, content: '', format: fmt, signal: (persist ? 'Persistable' : ''), misc: result.misc };
+          // A skill that created a file reported it in misc.createdPath: the
+          // message that announces the creation carries it as misc.created so
+          // the UI reveals the file from this very bubble.
+          const misc = { ...(result.misc ?? {}) } as Record<string, string>;
+          if (misc.createdPath) {
+            misc.created = misc.createdPath;
+          }
+          const prc: Protocol = { id: msgId, message: result.content, content: '', format: fmt, signal: (persist ? 'Persistable' : ''), misc };
           this.conduit.send(prc, this.session);
         }
       }
@@ -707,6 +746,11 @@ export class AxleAgent {
         const executor = executors[action];
         try {
           const response: ExecutionResponse = await executor(jsonPayload, this.runtime);
+          // A skill that CREATED a file reports its path in misc.createdPath.
+          // No separate control message is sent here: talk() attaches that path
+          // to the message that reports the creation (the auto-prompt echo), so
+          // one bubble both announces the file and reveals it in the 'Files'
+          // tab.
           return response;
         } catch (err) {
           // A failing executor must never leave the UI waiting for a message.
