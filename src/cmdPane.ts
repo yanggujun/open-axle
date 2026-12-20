@@ -5,7 +5,12 @@
  * src/cmdSession.ts owns in main. It renders the output stream and supplies the
  * line editing a real terminal would otherwise get from the tty line
  * discipline: character input, backspace, cursor movement, history, Ctrl+C and
- * Ctrl+L.
+ * Ctrl+L - plus the clipboard gestures (Ctrl/Cmd+C copy, Ctrl/Cmd+X cut,
+ * Ctrl/Cmd+V paste, Shift+arrows to select, and a right-click Copy/Cut/Paste
+ * menu) that a text field would give for free but a canvas-drawn terminal does
+ * not. The clipboard is bridged through the DOM (async Clipboard API where it
+ * is available, otherwise the browser's own paste event), never through
+ * Electron's main-process clipboard module.
  *
  * WHY THERE IS A READLINE-LIKE EDITOR HERE.
  *
@@ -60,6 +65,78 @@ interface CmdBridge {
 /** Read the bridge (it may be undefined during early startup). */
 function getBridge(): Partial<CmdBridge> | undefined {
   return (window as unknown as { axle?: Partial<CmdBridge> }).axle;
+}
+
+/**
+ * Put text on the OPERATING SYSTEM clipboard.
+ *
+ * The same two-step idiom src/logView.ts and src/attachment.ts use, reused here
+ * rather than reinvented so every copy in this window behaves alike: the async
+ * Clipboard API when the renderer exposes it, and an off-screen textarea with
+ * document.execCommand('copy') for a context where that API is missing or
+ * refuses the write.
+ *
+ * Electron's `clipboard` module is NOT an option: it lives in the MAIN process
+ * and is bridged to this renderer only for FILE lists
+ * (axle.setClipboardFiles), not for text. Going through the DOM keeps Ctrl+C
+ * synchronous, which matters inside a key handler.
+ */
+async function writeClipboardText(text: string): Promise<boolean> {
+  if (!text) {
+    return false;
+  }
+  const nav = navigator as Navigator & { clipboard?: { writeText(t: string): Promise<void> } };
+  if (nav.clipboard && typeof nav.clipboard.writeText === 'function') {
+    try {
+      await nav.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall through to the legacy path below.
+    }
+  }
+
+  // Legacy fallback: a throwaway textarea the browser can copy FROM.
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  // Off-screen rather than display:none - execCommand('copy') copies the
+  // SELECTION, and a display:none element cannot be selected.
+  ta.style.position = 'fixed';
+  ta.style.top = '-1000px';
+  ta.style.opacity = '0';
+  document.body.appendChild(ta);
+  ta.select();
+  let ok = false;
+  try {
+    ok = document.execCommand('copy');
+  } catch {
+    ok = false;
+  }
+  document.body.removeChild(ta);
+  return ok;
+}
+
+/** Read the clipboard (async Clipboard API only; null when unavailable). */
+async function readClipboardText(): Promise<string | null> {
+  const nav = navigator as Navigator & { clipboard?: { readText(): Promise<string> } };
+  if (!nav.clipboard || typeof nav.clipboard.readText !== 'function') {
+    return null;
+  }
+  try {
+    return await nav.clipboard.readText();
+  } catch {
+    // Reading needs permission / a user gesture: the caller falls back.
+    return null;
+  }
+}
+
+/**
+ * Strip what the one-line edit buffer cannot hold: newlines and tabs collapse
+ * to spaces (so a multi-line PASTE can never submit itself) and control
+ * characters are dropped. Shared by typed input and pasted text so both paths
+ * behave identically.
+ */
+function sanitizeLineText(raw: string): string {
+  return raw.replace(/[\r\n\t]/g, ' ').replace(/[\u0000-\u001f\u007f]/g, '');
 }
 
 /** Options for opening a command pane inside a view-space panel. */
@@ -133,7 +210,8 @@ export function openCmdPane(options: CmdPaneOptions): CmdPaneHandle {
 
   const hintLabel = document.createElement('span');
   hintLabel.className = 'view-space-cmd-hint';
-  hintLabel.textContent = 'Ctrl+C interrupt \u00b7 Ctrl+L clear \u00b7 \u2191\u2193 history';
+  hintLabel.textContent =
+    'Ctrl+C copy/interrupt \u00b7 Ctrl+X cut \u00b7 Ctrl+V paste \u00b7 Ctrl+L clear \u00b7 \u2191\u2193 history';
 
   bar.appendChild(cwdLabel);
   bar.appendChild(hintLabel);
@@ -181,6 +259,17 @@ export function openCmdPane(options: CmdPaneOptions): CmdPaneHandle {
   const history: string[] = [];
   let historyIndex = -1;
   let draft = '';
+  /**
+   * Anchor of the buffer SELECTION, or null when nothing is selected.
+   *
+   * The selected range is always the span between this anchor and the caret,
+   * the way every other editor models it: extending with Shift+arrow moves the
+   * caret and keeps the anchor, and any plain edit or movement drops it. It is
+   * needed because xterm's own selection only covers what is PAINTED on the
+   * screen - the line being edited lives in the buffer below, so copy/cut on it
+   * has no other selection to consult.
+   */
+  let selAnchor: number | null = null;
 
   // ---- Prompt painting ----
 
@@ -218,10 +307,42 @@ export function openCmdPane(options: CmdPaneOptions): CmdPaneHandle {
     term.write(promptText());
   };
 
+  /**
+   * The selected range of the edit buffer, or null when nothing is selected.
+   *
+   * The selection is the span between the anchor and the caret; an anchor that
+   * sits ON the caret is no selection at all, which is what makes a plain click
+   * or an arrow press (both of which drop the anchor) behave as expected.
+   */
+  const selectionRange = (): { start: number; end: number } | null => {
+    if (selAnchor === null || selAnchor === cursor) return null;
+    return {
+      start: Math.min(selAnchor, cursor),
+      end: Math.max(selAnchor, cursor)
+    };
+  };
+
+  /** The text currently selected in the edit buffer ('' when nothing is). */
+  const selectedText = (): string => {
+    const sel = selectionRange();
+    return sel ? input.slice(sel.start, sel.end) : '';
+  };
+
   /** Repaint the prompt and the buffer, leaving the cursor where it belongs. */
   const redrawLine = (): void => {
     if (disposed) return;
-    term.write('\r\x1b[K' + promptText() + input);
+    // The selection is drawn with reverse video (SGR 7 / 27) so the span that
+    // Ctrl+C and Ctrl+X act on is visible. The escapes occupy no columns, so
+    // the caret is still measured from `input.length`.
+    const sel = selectionRange();
+    const body = sel
+      ? input.slice(0, sel.start) +
+        '\x1b[7m' +
+        input.slice(sel.start, sel.end) +
+        '\x1b[27m' +
+        input.slice(sel.end)
+      : input;
+    term.write('\r\x1b[K' + promptText() + body);
     const back = input.length - cursor;
     if (back > 0) {
       term.write('\x1b[' + back + 'D');
@@ -235,8 +356,18 @@ export function openCmdPane(options: CmdPaneOptions): CmdPaneHandle {
 
   // ---- Input ----
 
-  /** Insert text at the cursor, echoing only what changes. */
+  /** Insert text at the cursor, replacing the selection when there is one. */
   const insertText = (text: string): void => {
+    // A selected span is REPLACED by what is typed or pasted, the way every
+    // other editor behaves; the anchor goes with it.
+    const sel = selectionRange();
+    if (sel) {
+      input = input.slice(0, sel.start) + text + input.slice(sel.end);
+      cursor = sel.start + text.length;
+      selAnchor = null;
+      redrawLine();
+      return;
+    }
     if (cursor === input.length) {
       input += text;
       cursor = input.length;
@@ -248,11 +379,91 @@ export function openCmdPane(options: CmdPaneOptions): CmdPaneHandle {
     redrawLine();
   };
 
+  // ---- Clipboard ----
+
+  /**
+   * Copy whatever is selected: the edit buffer's own selection first, then
+   * xterm's screen selection as a fallback so text scrolled out of the prompt
+   * can be copied too. Returns false when there is nothing to copy.
+   */
+  const copySelection = async (): Promise<boolean> => {
+    const text = selectedText() || term.getSelection();
+    if (!text) {
+      return false;
+    }
+    return writeClipboardText(text);
+  };
+
+  /**
+   * Remove the selected span from the buffer WITHOUT touching the clipboard.
+   * Returns false when nothing was selected. Used by Backspace / Delete, which
+   * must delete the selection rather than the character beside it.
+   */
+  const deleteSelection = (): boolean => {
+    const sel = selectionRange();
+    if (!sel) {
+      return false;
+    }
+    input = input.slice(0, sel.start) + input.slice(sel.end);
+    cursor = sel.start;
+    selAnchor = null;
+    redrawLine();
+    return true;
+  };
+
+  /** Cut the buffer selection (copy it, then delete it from the line). */
+  const cutSelection = async (): Promise<boolean> => {
+    const sel = selectionRange();
+    if (!sel) {
+      return false;
+    }
+    const text = input.slice(sel.start, sel.end);
+    deleteSelection();
+    return writeClipboardText(text);
+  };
+
+  /**
+   * Apply text that arrived as a PASTE (from Ctrl/Cmd+V) to wherever it belongs:
+   * the running command's stdin, or our own edit buffer. Shared with
+   * pasteFromClipboard so the two paste paths cannot drift apart.
+   */
+  const applyPastedText = (raw: string): void => {
+    const clean = sanitizeLineText(raw);
+    if (!clean) {
+      return;
+    }
+    // While a command is running the text belongs to that command's stdin, not
+    // to our own edit buffer.
+    if (phase === 'running') {
+      if (sessionId && bridge && typeof bridge.cmdRun === 'function') {
+        term.write(clean);
+        void bridge.cmdRun(sessionId, clean, true);
+      }
+      return;
+    }
+    insertText(clean);
+  };
+
+  /**
+   * Insert clipboard text at the cursor. Newlines and control characters are
+   * flattened by sanitizeLineText, so a multi-line copy can never submit the
+   * line by itself. Reading the clipboard is asynchronous: a refused read (no
+   * permission, no user gesture) simply does nothing.
+   */
+  const pasteFromClipboard = async (): Promise<void> => {
+    const text = await readClipboardText();
+    if (text === null || disposed) {
+      return;
+    }
+    applyPastedText(text);
+  };
+
   /** Submit the buffer as one command line. */
   const submit = (): void => {
     const line = input;
     input = '';
     cursor = 0;
+    selAnchor = null;
     historyIndex = -1;
     draft = '';
     term.write('\r\n');
@@ -382,6 +593,11 @@ export function openCmdPane(options: CmdPaneOptions): CmdPaneHandle {
 
       case '\u007f': // DEL
       case '\b': // BS
+        // A selection is deleted as a whole; otherwise one character before the
+        // caret, exactly as this handler always did for both keys.
+        if (deleteSelection()) {
+          return;
+        }
         if (cursor > 0) {
           input = input.slice(0, cursor - 1) + input.slice(cursor);
           cursor -= 1;
@@ -393,6 +609,7 @@ export function openCmdPane(options: CmdPaneOptions): CmdPaneHandle {
         term.write('^C\r\n');
         input = '';
         cursor = 0;
+        selAnchor = null;
         historyIndex = -1;
         draft = '';
         writePrompt();
@@ -406,6 +623,7 @@ export function openCmdPane(options: CmdPaneOptions): CmdPaneHandle {
       case '\u0001': // Ctrl+A
       case '\u001b[H': // Home
       case '\u001b[1~':
+        selAnchor = null;
         cursor = 0;
         redrawLine();
         return;
@@ -413,6 +631,7 @@ export function openCmdPane(options: CmdPaneOptions): CmdPaneHandle {
       case '\u0005': // Ctrl+E
       case '\u001b[F': // End
       case '\u001b[4~':
+        selAnchor = null;
         cursor = input.length;
         redrawLine();
         return;
@@ -420,22 +639,43 @@ export function openCmdPane(options: CmdPaneOptions): CmdPaneHandle {
       case '\u0015': // Ctrl+U: clear the line
         input = '';
         cursor = 0;
+        selAnchor = null;
         redrawLine();
         return;
 
-      case '\u001b[D': // Left
+      // A PLAIN arrow (Shift+arrow is consumed by the custom key handler and
+      // never reaches this switch) collapses any selection first, then moves
+      // the caret one cell from the selection's edge - the behaviour every
+      // other editor has.
+      case '\u001b[D': { // Left
+        const selL = selectionRange();
+        selAnchor = null;
+        if (selL) {
+          cursor = selL.start;
+          redrawLine();
+          return;
+        }
         if (cursor > 0) {
           cursor -= 1;
           redrawLine();
         }
         return;
+      }
 
-      case '\u001b[C': // Right
+      case '\u001b[C': { // Right
+        const selR = selectionRange();
+        selAnchor = null;
+        if (selR) {
+          cursor = selR.end;
+          redrawLine();
+          return;
+        }
         if (cursor < input.length) {
           cursor += 1;
           redrawLine();
         }
         return;
+      }
 
       case '\u001b[A': { // Up: older history
         if (history.length === 0) return;
@@ -447,6 +687,7 @@ export function openCmdPane(options: CmdPaneOptions): CmdPaneHandle {
         }
         input = history[historyIndex];
         cursor = input.length;
+        selAnchor = null;
         redrawLine();
         return;
       }
@@ -461,20 +702,313 @@ export function openCmdPane(options: CmdPaneOptions): CmdPaneHandle {
           input = draft;
         }
         cursor = input.length;
+        selAnchor = null;
         redrawLine();
         return;
       }
 
       default: {
-        // Printable text (a keystroke or a whole paste). Newlines inside a paste
-        // become spaces so a multi-line paste can never submit itself.
-        const text = raw.replace(/[\r\n\t]/g, ' ').replace(/[\u0000-\u001f\u007f]/g, '');
+        // Printable text (a keystroke, or a whole paste delivered by the
+        // browser's own paste event). Newlines inside a paste become spaces so
+        // a multi-line paste can never submit itself.
+        const text = sanitizeLineText(raw);
         if (text) {
           insertText(text);
         }
         return;
       }
     }
+  });
+
+  // ---- Selection, clipboard shortcuts and context menu ----
+
+  /**
+   * Move the caret, optionally EXTENDING the selection instead of collapsing it.
+   *
+   * A plain move drops the anchor (that is what makes an arrow press clear a
+   * highlight) while an extending move keeps it, so Shift+arrow grows the span
+   * between the anchor and the caret - the same model the rest of the app uses.
+   */
+  const setCaret = (pos: number, extendSelection: boolean): void => {
+    const next = Math.max(0, Math.min(input.length, pos));
+    const needPaint =
+      next !== cursor ||
+      (!extendSelection && selAnchor !== null) ||
+      (extendSelection && selAnchor === null);
+    if (extendSelection) {
+      if (selAnchor === null) {
+        selAnchor = cursor;
+      }
+    } else {
+      selAnchor = null;
+    }
+    cursor = next;
+    if (needPaint) {
+      redrawLine();
+    }
+  };
+
+  /** The open Copy / Cut / Paste menu, and how to undo the listeners it added. */
+  let cmdMenuEl: HTMLElement | null = null;
+  let cmdMenuCleanup: (() => void) | null = null;
+
+  /** Remove the menu if it is open. Returns true when it actually was. */
+  const hideCmdMenu = (): boolean => {
+    const wasOpen = cmdMenuEl !== null;
+    if (cmdMenuCleanup) {
+      cmdMenuCleanup();
+      cmdMenuCleanup = null;
+    }
+    if (cmdMenuEl && cmdMenuEl.parentNode) {
+      cmdMenuEl.parentNode.removeChild(cmdMenuEl);
+    }
+    cmdMenuEl = null;
+    return wasOpen;
+  };
+
+  /**
+   * Open the Copy / Cut / Paste menu at the pointer.
+   *
+   * Entries that cannot apply are DISABLED rather than hidden, so the menu
+   * always shows the same three actions: Copy and Cut need a selection, Paste
+   * needs nothing at all.
+   */
+  const showCmdMenu = (ev: MouseEvent): void => {
+    hideCmdMenu();
+    if (disposed) return;
+    const hasSelection = selectionRange() !== null || term.hasSelection();
+
+    const menu = document.createElement('div');
+    menu.className = 'cmd-pane-menu';
+    menu.setAttribute('role', 'menu');
+
+    const addItem = (
+      label: string,
+      hint: string,
+      enabled: boolean,
+      action: () => void
+    ): void => {
+      const item = document.createElement('button');
+      item.type = 'button';
+      item.className = 'cmd-pane-menu-item';
+      item.textContent = label;
+      item.title = hint;
+      item.setAttribute('role', 'menuitem');
+      if (!enabled) {
+        item.disabled = true;
+        item.classList.add('disabled');
+      } else {
+        item.addEventListener('click', (e: MouseEvent) => {
+          e.stopPropagation();
+          hideCmdMenu();
+          action();
+          // The clicked button is gone with the menu, so focus would sit on
+          // document.body: hand the keyboard back to the terminal or the next
+          // keystroke would be swallowed.
+          term.focus();
+        });
+      }
+      menu.appendChild(item);
+    };
+
+    addItem(
+      'Copy',
+      hasSelection ? 'Copy the selected text' : 'Select part of the line first',
+      hasSelection,
+      () => {
+        void copySelection();
+      }
+    );
+
+    addItem(
+      'Cut',
+      hasSelection ? 'Cut the selected text' : 'Select part of the line first',
+      hasSelection,
+      () => {
+        void cutSelection();
+      }
+    );
+
+    addItem('Paste', 'Paste the clipboard into the command line', true, () => {
+      void pasteFromClipboard();
+    });
+
+    // Fixed to the VIEWPORT, so the menu is never clipped by the pane's own
+    // overflow:hidden (the terminal host clips its children).
+    document.body.appendChild(menu);
+    cmdMenuEl = menu;
+
+    const pad = 4;
+    const rect = menu.getBoundingClientRect();
+    let left = ev.clientX;
+    let top = ev.clientY;
+    if (left + rect.width > window.innerWidth - pad) {
+      left = window.innerWidth - rect.width - pad;
+    }
+    if (top + rect.height > window.innerHeight - pad) {
+      top = window.innerHeight - rect.height - pad;
+    }
+    menu.style.left = Math.max(pad, left) + 'px';
+    menu.style.top = Math.max(pad, top) + 'px';
+
+    // Dismiss on an outside press, Escape, a scroll, a resize or a lost focus.
+    const onDown = (e: MouseEvent): void => {
+      if (cmdMenuEl && !cmdMenuEl.contains(e.target as Node)) {
+        hideCmdMenu();
+      }
+    };
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key !== 'Escape') return;
+      if (hideCmdMenu()) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    };
+    const onAway = (): void => {
+      hideCmdMenu();
+    };
+    document.addEventListener('mousedown', onDown, true);
+    document.addEventListener('keydown', onKey, true);
+    document.addEventListener('scroll', onAway, true);
+    window.addEventListener('resize', onAway, false);
+    window.addEventListener('blur', onAway, false);
+
+    cmdMenuCleanup = () => {
+      document.removeEventListener('mousedown', onDown, true);
+      document.removeEventListener('keydown', onKey, true);
+      document.removeEventListener('scroll', onAway, true);
+      window.removeEventListener('resize', onAway, false);
+      window.removeEventListener('blur', onAway, false);
+    };
+  };
+
+  // Right-click opens the Copy / Cut / Paste menu. Registered in the CAPTURE
+  // phase so it runs before xterm's own contextmenu handler (which would
+  // otherwise move its helper textarea and select the word under the pointer).
+  host.addEventListener(
+    'contextmenu',
+    (ev: MouseEvent) => {
+      if (disposed) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      showCmdMenu(ev);
+    },
+    true
+  );
+
+  // A NATIVE paste (a menu role accelerator, Shift+Insert handled by the
+  // browser, an IME commit, ...) is taken over in the CAPTURE phase: xterm's
+  // own paste listener calls stopPropagation, so without capturing first the
+  // text would go through xterm's data path instead of this pane's buffer.
+  host.addEventListener(
+    'paste',
+    (ev: ClipboardEvent) => {
+      if (disposed) return;
+      const text = ev.clipboardData ? ev.clipboardData.getData('text/plain') : '';
+      if (!text) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      applyPastedText(text);
+    },
+    true
+  );
+
+  // Clipboard chords, handled BEFORE xterm turns them into control bytes.
+  //
+  // xterm maps Ctrl+letter to the matching C0 code and preventDefaults the
+  // event, so without this hook Ctrl+V arrived as 0x16 (and was dropped) and
+  // the clipboard was never touched at all. Returning false keeps xterm from
+  // emitting anything for the chord.
+  term.attachCustomKeyEventHandler((ev: KeyboardEvent): boolean => {
+    if (disposed) {
+      return true;
+    }
+    const isKeyDown = ev.type === 'keydown';
+    const mod = ev.ctrlKey || ev.metaKey;
+    const key = ev.key.toLowerCase();
+
+    // Ctrl/Cmd+V: paste into the line.
+    //
+    // Deliberately NOT preventDefault()ed. Reading the clipboard
+    // programmatically needs a permission this sandboxed renderer may not hold,
+    // while the browser's own paste EVENT always carries the data - so the key
+    // is only stopped from reaching xterm (which would otherwise turn it into a
+    // literal 0x16) and the capture-phase 'paste' listener below does the
+    // insert. src/vimTextPane.ts bridges the clipboard the same way.
+    if (mod && !ev.altKey && key === 'v') {
+      return false;
+    }
+
+    // Ctrl/Cmd+X: cut the selection.
+    if (mod && !ev.altKey && key === 'x') {
+      if (isKeyDown) {
+        ev.preventDefault();
+        void cutSelection();
+      }
+      return false;
+    }
+
+    // Ctrl/Cmd+C: copy the selection. Two cases keep the old behaviour:
+    //   - a command is RUNNING, where Ctrl+C is the interrupt and has to reach
+    //     onData (which forwards it to main);
+    //   - nothing is selected, where Ctrl+C still drops the line.
+    if (mod && !ev.altKey && key === 'c') {
+      if (phase === 'running') {
+        return true;
+      }
+      if (selectionRange() === null && !term.hasSelection()) {
+        return true;
+      }
+      if (isKeyDown) {
+        ev.preventDefault();
+        void copySelection();
+      }
+      return false;
+    }
+
+    // Shift+Insert pastes and Ctrl+Insert copies, the terminal conventions.
+    if (mod && !ev.shiftKey && key === 'insert') {
+      if (isKeyDown) {
+        ev.preventDefault();
+        void copySelection();
+      }
+      return false;
+    }
+    if (ev.shiftKey && !mod && key === 'insert') {
+      if (isKeyDown) {
+        ev.preventDefault();
+        void pasteFromClipboard();
+      }
+      return false;
+    }
+
+    // Shift+arrows / Shift+Home / Shift+End extend the buffer selection. A
+    // PLAIN arrow never gets here: it falls through to onData, which collapses
+    // the selection and moves the caret.
+    if (isKeyDown && ev.shiftKey && !mod && !ev.altKey && phase !== 'running') {
+      switch (ev.key) {
+        case 'ArrowLeft':
+          ev.preventDefault();
+          setCaret(cursor - 1, true);
+          return false;
+        case 'ArrowRight':
+          ev.preventDefault();
+          setCaret(cursor + 1, true);
+          return false;
+        case 'Home':
+          ev.preventDefault();
+          setCaret(0, true);
+          return false;
+        case 'End':
+          ev.preventDefault();
+          setCaret(input.length, true);
+          return false;
+        default:
+          break;
+      }
+    }
+
+    return true;
   });
 
   // ---- Sizing ----
@@ -560,6 +1094,9 @@ export function openCmdPane(options: CmdPaneOptions): CmdPaneHandle {
     dispose: (): void => {
       if (disposed) return;
       disposed = true;
+      // The Copy/Cut/Paste menu lives on document.body, not inside this pane,
+      // so it has to be taken down explicitly when the tab closes.
+      hideCmdMenu();
       if (observer) {
         try {
           observer.disconnect();
