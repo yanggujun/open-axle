@@ -2678,6 +2678,28 @@ pre {
   color: #ef9a9a;
 }
 
+/* Locked while the model's task loop is RUNNING (see setToolsDisabled in
+   renderer.ts): every action in the row acts on the conversation the agent is
+   mutating, so it is greyed out and inert until the agent reports 'idle'. The
+   :hover variants are listed too, because the hover rules above would otherwise
+   keep painting an accent border on a button that cannot be clicked. */
+.input-area .input-tools .tool-btn:disabled,
+.input-area .input-tools .tool-btn:hover:disabled,
+.input-area .input-tools .tool-btn:active:disabled {
+  background-color: #3c3c3c;
+  border-color: #555;
+  color: #7a7979;
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+
+/* The destructive 'Clear' tool loses its red hover while locked as well: a
+   disabled button must not advertise an action it will not perform. */
+.input-area .input-tools .tool-btn-danger:hover:disabled {
+  border-color: #555;
+  color: #7a7979;
+}
+
 .input-area .input-tools .tool-btn svg {
   display: block;
   width: 16px;

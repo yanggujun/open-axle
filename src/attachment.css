@@ -292,6 +292,20 @@
   color: #81d4fa;
 }
 
+/* Locked while the model's task loop is RUNNING (see setToolsDisabled in
+   renderer.ts). The accent tint is neutralised too: an id that is already
+   entered must not keep advertising an action that is unavailable. */
+.input-area .prev-resp-btn:disabled,
+.input-area .prev-resp-btn:hover:disabled,
+.input-area .prev-resp-btn.prev-resp-active:disabled,
+.input-area .prev-resp-btn.prev-resp-active:hover:disabled {
+  background: #3c3c3c;
+  border-color: #555;
+  color: #7a7979;
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+
 .input-area .prev-resp-btn svg {
   display: block;
   width: 16px;

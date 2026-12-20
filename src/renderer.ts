@@ -10,6 +10,8 @@ import {
   disposePrevRespId,
   clearPrevRespId,
   clearAllPrevRespIds,
+  renderAttachments,
+  hidePrevRespMenu,
 } from './attachment';
 // The markdown-it configuration lives in src/markdown.ts so the chat log and
 // the view space's markdown tab render identically (see renderMarkdown below).
@@ -265,6 +267,19 @@ interface Workspace {
    * the down arrow to the opposite end of the log).
    */
   userJumpIndex: number;
+  /**
+   * Enable/disable every control in the input-tools row (attachments, token
+   * usage, previous response id, skills, reload, collapse-all, clear).
+   *
+   * While this model's task loop is RUNNING the whole row is locked: those
+   * actions all act on the conversation the agent is currently mutating, so
+   * they must not be reachable until the loop reports 'idle'. The lock is
+   * applied ON TOP of each button's own rule (the paperclip is also disabled
+   * while nothing is pasted, the previous-response-id control also depends on
+   * whether the model uses the Responses API), so unlocking restores each
+   * button's normal state instead of blindly enabling all of them.
+   */
+  setToolsDisabled: (disabled: boolean) => void;
 }
 
 // ---- UI state ----
@@ -1788,6 +1803,44 @@ function buildWorkspace(model: ModelConfig): Workspace {
   // Pending images for this chat box (used by the paste handler below).
   const attachments = attachment.state;
 
+  /**
+   * Lock or unlock every control of the input-tools row at once.
+   *
+   * The row is locked while this model's task loop is RUNNING: each of these
+   * controls acts on the conversation the agent is currently mutating (read the
+   * skills, wipe the log, fold the turns, chain the next response), so they are
+   * unreachable until the agent reports 'idle' again. Everything is restored on
+   * unlock.
+   *
+   * The paperclip is NOT simply forced to `disabled`: renderAttachments owns a
+   * rule of its own (it is greyed out while no image is pasted), so its normal
+   * state is recomputed first and the running lock is ORed on top. Unlocking
+   * therefore restores 'disabled while empty' instead of enabling a button that
+   * has nothing to show.
+   */
+  const setToolsDisabled = (disabled: boolean): void => {
+    renderAttachments(attachments);
+    attachment.button.disabled = attachment.button.disabled || disabled;
+    // The previous-response-id button is never disabled by its own control
+    // (only its INPUT is, for models that do not use the Responses API), so a
+    // plain assignment is enough and cannot clobber a permanent rule.
+    prevResp.state.btn.disabled = disabled;
+    tokenUsage.button.disabled = disabled;
+    btnSkills.disabled = disabled;
+    btnReload.disabled = disabled;
+    btnCollapseAll.disabled = disabled;
+    btnClear.disabled = disabled;
+
+    if (disabled) {
+      // A popover left open would be severed from its now-dead button while its
+      // fields stayed editable, so every one of them is dismissed.
+      attachment.state.popup.classList.add('hidden');
+      tokenUsage.popup.classList.add('hidden');
+      prevResp.state.popup.classList.add('hidden');
+      hidePrevRespMenu();
+    }
+  };
+
   const ws: Workspace = {
     panel,
     chatLog,
@@ -1796,6 +1849,7 @@ function buildWorkspace(model: ModelConfig): Workspace {
     isRunning: false,
     btnSend,
     attachments,
+    setToolsDisabled,
     scrollToUserBtn,
     userJumpIndex: -1,
     scrollToUserDownBtn,
@@ -1997,6 +2051,10 @@ function buildWorkspace(model: ModelConfig): Workspace {
     void (async () => {
       await handleImagePaste(e, attachments);
       if (attachments.items.length > 0) expandTools();
+      // Attaching re-renders the paperclip, which recomputes its own disabled
+      // state from the pending count; while the loop is running the row has to
+      // stay locked, so the running lock is applied again on top.
+      if (ws.isRunning) ws.setToolsDisabled(true);
     })();
   });
 
@@ -2056,6 +2114,9 @@ function buildWorkspace(model: ModelConfig): Workspace {
         await handleImageDrop(e, attachments);
       }
       if (attachments.items.length > 0) expandTools();
+      // Same as paste: attaching re-renders the paperclip and recomputes its
+      // own disabled state, so the running lock is applied again on top.
+      if (ws.isRunning) ws.setToolsDisabled(true);
     })();
   });
 
@@ -2186,6 +2247,13 @@ function handleResponse(data: AxleBroadcast): void {
     // Icon, `stop-mode` tint and tooltip all move together, so the swap has
     // ONE home (applySendButtonMode) instead of three assignments here.
     applySendButtonMode(ws.btnSend, running);
+
+    // The input-tools row (attachments, token usage, previous response id,
+    // skills, reload, collapse-all, clear) acts on the conversation the agent
+    // is currently mutating, so it is locked for as long as the loop runs and
+    // unlocked the moment the agent reports 'idle'. The Send button is the one
+    // control that stays clickable - it doubles as Stop.
+    ws.setToolsDisabled(running);
 
     // The turn just finished: surface the floating 'jump to an earlier user
     // message' button and give the newest user message its collapse toggle.

@@ -45,6 +45,20 @@
   outline: none;
 }
 
+/* Locked while the model's task loop is RUNNING (see setToolsDisabled in
+   renderer.ts): the whole tool row is inert until the agent reports 'idle', so
+   the accent hover must not paint over a button that cannot be clicked. */
+.input-area .odometer-btn:disabled,
+.input-area .odometer-btn:hover:disabled,
+.input-area .odometer-btn:focus-visible:disabled {
+  background: #3c3c3c;
+  border-color: #555;
+  color: #7a7979;
+  cursor: not-allowed;
+  opacity: 0.6;
+  outline: none;
+}
+
 .input-area .odometer-btn svg {
   display: block;
   width: 16px;
