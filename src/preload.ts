@@ -8,7 +8,12 @@ import type { TokenUsage, TokenUsageSnapshot } from './common/token';
 // bundle only needs the shapes that travel back over IPC. 'common/cmd' is
 // deliberately dependency-free (no fs, no child_process) so this import cannot
 // pull main-process code into the sandbox.
-import type { CmdDataEvent, CmdRunResult, CmdStartResult } from './common/cmd';
+import type {
+  CmdCompleteResult,
+  CmdDataEvent,
+  CmdRunResult,
+  CmdStartResult
+} from './common/cmd';
 
 /** Model configuration shape (must match src/core/llm.ts). */
 export interface ModelConfig {
@@ -979,6 +984,21 @@ const axleApi = {
    */
   cmdInterrupt: (sessionId: string): Promise<CmdRunResult> =>
     ipcRenderer.invoke('axle:cmdInterrupt', sessionId),
+
+  /**
+   * Tab-complete the word at `cursor` in `line`.
+   *
+   * The reply names the exact range (start/end) to replace and the candidate
+   * words that fit it; a candidate ending in '/' is a directory the caller
+   * keeps completing inside. Completion happens in the main process because
+   * only it can read PATH and the remote host.
+   */
+  cmdComplete: (
+    sessionId: string,
+    line: string,
+    cursor?: number
+  ): Promise<CmdCompleteResult> =>
+    ipcRenderer.invoke('axle:cmdComplete', sessionId, line, cursor),
 
   /** End a command session, killing whatever it is running. */
   cmdStop: (sessionId: string): Promise<boolean> => ipcRenderer.invoke('axle:cmdStop', sessionId),

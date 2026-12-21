@@ -33,7 +33,7 @@ import { FitAddon } from '@xterm/addon-fit';
 // *.css (see webpack.renderer.config.ts), so importing it here is enough.
 import '@xterm/xterm/css/xterm.css';
 
-import type { CmdDataEvent } from './common/cmd';
+import type { CmdCompleteResult, CmdDataEvent } from './common/cmd';
 
 /**
  * The subset of window.axle this pane needs.
@@ -58,6 +58,13 @@ interface CmdBridge {
   }>;
   cmdRun(sessionId: string, line: string, appendInput?: boolean): Promise<{ ok: boolean; error?: string }>;
   cmdInterrupt(sessionId: string): Promise<{ ok: boolean; error?: string }>;
+  /**
+   * Tab-complete the word at `cursor` in `line`.
+   *
+   * Main answers with the exact range to replace plus the candidate words:
+   * only it can read PATH, and a remote session needs the host's own listing.
+   */
+  cmdComplete(sessionId: string, line: string, cursor?: number): Promise<CmdCompleteResult>;
   cmdStop(sessionId: string): Promise<boolean>;
   onCmdData(callback: (event: CmdDataEvent) => void): () => void;
 }
@@ -458,6 +465,140 @@ export function openCmdPane(options: CmdPaneOptions): CmdPaneHandle {
     applyPastedText(text);
   };
 
+  // ---- Tab completion ----
+
+  /**
+   * The (line, caret) a candidate list was last prepared for.
+   *
+   * A second Tab on the SAME line and caret prints the candidates instead of
+   * recomputing: that is how readline behaves, and keying it off the line itself
+   * means no other edit path has to remember to reset a flag.
+   */
+  let tabListKey: string | null = null;
+
+  /** The longest prefix every candidate shares ('' when they diverge at once). */
+  const commonPrefix = (list: string[]): string => {
+    if (list.length === 0) return '';
+    let prefix = list[0];
+    for (let i = 1; i < list.length; i++) {
+      const other = list[i];
+      let j = 0;
+      while (j < prefix.length && j < other.length && prefix.charAt(j) === other.charAt(j)) {
+        j += 1;
+      }
+      prefix = prefix.slice(0, j);
+      if (prefix === '') break;
+    }
+    return prefix;
+  };
+
+  /** Replace the range `start..end` of the buffer with `text` and move the caret. */
+  const replaceRange = (start: number, end: number, text: string): void => {
+    input = input.slice(0, start) + text + input.slice(end);
+    cursor = start + text.length;
+    selAnchor = null;
+    redrawLine();
+  };
+
+  /** Print the candidate list under the prompt, then repaint the line. */
+  const printCandidates = (list: string[]): void => {
+    term.write('\r\n');
+    const width = Math.max(20, term.cols || 80);
+    // Lay the names out in columns the way readline does: pick the column width
+    // from the longest name so the listing stays readable in a narrow pane.
+    const longest = list.reduce((max, name) => Math.max(max, name.length), 0);
+    const colWidth = longest + 2;
+    const perRow = Math.max(1, Math.floor(width / colWidth));
+    for (let i = 0; i < list.length; i += perRow) {
+      const row = list.slice(i, i + perRow);
+      // Pad each name to the column width, except the last on a row (a trailing
+      // run of spaces would only wrap the line).
+      const text = row
+        .map((name, index) => (index === row.length - 1 ? name : name.padEnd(colWidth, ' ')))
+        .join('');
+      term.write(text);
+      term.write('\r\n');
+    }
+    // redrawLine repaints the prompt AND the buffer, so the line under the
+    // listing looks exactly as it did before the Tab.
+    redrawLine();
+  };
+
+  /**
+   * Complete the word under the caret on Tab.
+   *
+   * The candidates come from main (PATH command names in command position, file
+   * paths elsewhere, and over SSH for a remote session). One candidate is
+   * applied outright - with a trailing space for a file, without for a directory
+   * so a further Tab keeps completing inside it. Several candidates are reduced
+   * to their longest common prefix, and a second Tab on an unchanged line lists
+   * them, which is the behaviour of a Linux/macOS terminal.
+   */
+  const completeLine = async (): Promise<void> => {
+    if (phase !== 'idle' || !sessionId || !bridge || typeof bridge.cmdComplete !== 'function') {
+      return;
+    }
+    const key = input + '\u0000' + cursor;
+    const listingRequested = tabListKey === key;
+
+    let result: CmdCompleteResult;
+    try {
+      result = await bridge.cmdComplete(sessionId, input, cursor);
+    } catch {
+      return;
+    }
+    if (disposed || !result || !result.ok) {
+      return;
+    }
+
+    // The line may have changed while the request was in flight; the returned
+    // range belongs to the line that was sent, so only apply it when nothing
+    // has moved. A remote listing round trip makes that a real possibility.
+    if (key !== input + '\u0000' + cursor) {
+      return;
+    }
+
+    const candidates = result.candidates || [];
+    if (candidates.length === 0) {
+      tabListKey = null;
+      return;
+    }
+
+    const start = Math.max(0, Math.min(result.start, input.length));
+    const end = Math.max(start, Math.min(result.end, input.length));
+
+    if (candidates.length === 1) {
+      const candidate = candidates[0];
+      // A directory keeps its trailing slash and gets NO space: Tab again
+      // descends into it, exactly like a terminal would.
+      const isDir = candidate.endsWith('/');
+      const needsSpace = !isDir && end <= input.length && input.charAt(end) !== ' ';
+      replaceRange(start, end, needsSpace ? candidate + ' ' : candidate);
+      tabListKey = null;
+      return;
+    }
+
+    const prefix = commonPrefix(candidates);
+    const typed = input.slice(start, end);
+
+    if (prefix.length > typed.length) {
+      // Extend to what all candidates agree on; a further Tab narrows it down.
+      replaceRange(start, end, prefix);
+      tabListKey = null;
+      return;
+    }
+
+    if (!listingRequested) {
+      // First Tab with nothing to add: remember this line so the next Tab on it
+      // lists the candidates rather than doing the same work again.
+      tabListKey = key;
+      return;
+    }
+
+    tabListKey = null;
+    printCandidates(candidates);
+  };
+
   /** Submit the buffer as one command line. */
   const submit = (): void => {
     const line = input;
@@ -618,6 +759,10 @@ export function openCmdPane(options: CmdPaneOptions): CmdPaneHandle {
       case '\u000c': // Ctrl+L: clear the screen and repaint the line at the top
         term.write('\x1b[2J\x1b[H');
         redrawLine();
+        return;
+
+      case '\t': // Tab: complete the word under the caret (see completeLine)
+        void completeLine();
         return;
 
       case '\u0001': // Ctrl+A
@@ -979,6 +1124,22 @@ export function openCmdPane(options: CmdPaneOptions): CmdPaneHandle {
         ev.preventDefault();
         void pasteFromClipboard();
       }
+      return false;
+    }
+
+    // Tab completes the word under the caret.
+    //
+    // Handled HERE rather than only in onData: xterm does not reliably turn Tab
+    // into a data event, and without preventDefault the browser would move the
+    // FOCUS out of the terminal instead. This is the one key that must work the
+    // same as it does in a Linux/macOS terminal.
+    if (isKeyDown && ev.key === 'Tab' && !mod && !ev.altKey) {
+      if (phase === 'running') {
+        // A running command owns stdin: let Tab through to it unchanged.
+        return true;
+      }
+      ev.preventDefault();
+      void completeLine();
       return false;
     }
 

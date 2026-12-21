@@ -31,6 +31,25 @@ export interface CmdRunResult {
 }
 
 /**
+ * Answer to a Tab completion request.
+ *
+ * `start`/`end` are indices into the line the caller sent (end exclusive): the
+ * candidates are COMPLETE replacement words for that range, not suffixes, so a
+ * prefix such as `src/co` can be replaced by `src/core/` in one step and the
+ * caller never has to re-derive which part of the word was the directory.
+ *
+ * A candidate ending in '/' is a DIRECTORY: the caller keeps completing inside
+ * it instead of appending a space.
+ */
+export interface CmdCompleteResult {
+  ok: boolean;
+  start: number;
+  end: number;
+  candidates: string[];
+  error?: string;
+}
+
+/**
  * One event pushed from MAIN to the renderer for ONE session.
  *
  *   'data'   stdout/stderr bytes, already decoded as UTF-8

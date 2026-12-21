@@ -4014,6 +4014,13 @@ function registerIpc(): void {
   // process tree stops rather than only the shell's direct child.
   ipcMain.handle('axle:cmdInterrupt', (_e, sessionId: string) => cmdSessions.interrupt(sessionId));
 
+  // Tab completion. The renderer sends the whole line plus the caret because
+  // only this process can read PATH and the remote host; the reply names the
+  // range to replace so the pane does not re-derive where the word began.
+  ipcMain.handle('axle:cmdComplete', (_e, sessionId: string, line: string, cursor?: number) =>
+    cmdSessions.complete(sessionId, line, cursor)
+  );
+
   // Leaving the cmd view releases its session (and whatever it is running).
   ipcMain.handle('axle:cmdStop', (_e, sessionId: string): boolean => cmdSessions.stop(sessionId));
 

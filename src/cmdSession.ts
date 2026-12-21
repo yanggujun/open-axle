@@ -34,8 +34,8 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 
-import type { CmdDataEvent, CmdRunResult, CmdStartResult } from './common/cmd';
-import { buildSshCacheKey, buildSshConnectConfig, getSshConn } from './core/remote';
+import type { CmdCompleteResult, CmdDataEvent, CmdRunResult, CmdStartResult } from './common/cmd';
+import { buildSshCacheKey, buildSshConnectConfig, getSshConn, sshExec } from './core/remote';
 import type { SshTarget } from './core/remote';
 
 /** Where the manager pushes session events (main.ts wires this to IPC). */
@@ -357,6 +357,162 @@ function shellQuote(word: string): string {
   return "'" + word.replace(/'/g, "'\\''") + "'";
 }
 
+// ---------------------------------------------------------------------------
+// Tab completion
+//
+// Every command is spawned as `shell -c <line>`, so there is NO persistent
+// shell whose own readline could complete for us: the candidates have to be
+// gathered HERE, in the process that owns fs and the SSH channel.
+// ---------------------------------------------------------------------------
+
+/** One directory entry the completer can offer. */
+interface CompletionEntry {
+  name: string;
+  dir: boolean;
+}
+
+/** The built-ins this runner owns itself (see runBuiltin); always completable. */
+const COMPLETION_BUILTINS = ['cd', 'export', 'clear'];
+
+/** How long a PATH scan is reused before it is re-read. */
+const COMMAND_CACHE_MS = 15000;
+
+let commandCache: { at: number; names: string[] } | null = null;
+
+/** Remote command names, per cached ssh connection key (see listRemoteCommands). */
+const remoteCommandCache = new Map<string, { at: number; names: string[] }>();
+
+/**
+ * Most candidates one request may answer with.
+ *
+ * An empty prefix in /usr/bin would otherwise ship tens of thousands of names to
+ * the renderer on a single keystroke.
+ */
+const MAX_COMPLETIONS = 2000;
+
+/**
+ * Split a word at its last '/': `src/co` -> { dirPart: 'src/', base: 'co' }.
+ *
+ * The directory part KEEPS its trailing slash so a candidate can be rebuilt as
+ * `dirPart + name` without re-deriving where the directory ended. A word with
+ * no slash at all has an empty dirPart (it is relative to the session's cwd).
+ */
+function splitCompletionWord(word: string): { dirPart: string; base: string } {
+  const idx = word.lastIndexOf('/');
+  if (idx === -1) {
+    return { dirPart: '', base: word };
+  }
+  return { dirPart: word.slice(0, idx + 1), base: word.slice(idx + 1) };
+}
+
+/**
+ * True when a COMMAND name is expected at this point in the line: at the very
+ * start, or right after a command separator (`|`, `&&`, `;`, `(`).
+ *
+ * `before` is the text preceding the word being completed.
+ */
+function isCommandPosition(before: string): boolean {
+  const trimmed = before.replace(/\s+$/, '');
+  if (trimmed === '') {
+    return true;
+  }
+  return /[|&;(]$/.test(trimmed);
+}
+
+/** Windows and macOS complete case-insensitively, like their own shells do. */
+const COMPLETION_CASE_INSENSITIVE =
+  process.platform === 'win32' || process.platform === 'darwin';
+
+/**
+ * True when `name` completes `base`.
+ *
+ * Dotfiles are only offered when the typed base itself starts with '.' - the
+ * same rule bash applies, so a bare prefix never dumps a hidden-file wall.
+ */
+function matchesCompletionBase(name: string, base: string): boolean {
+  if (!base.startsWith('.') && name.startsWith('.')) {
+    return false;
+  }
+  if (!COMPLETION_CASE_INSENSITIVE) {
+    return name.startsWith(base);
+  }
+  return name.toLowerCase().startsWith(base.toLowerCase());
+}
+
+/** Directory entries of a LOCAL directory (symlinks resolved); [] on error. */
+function readLocalEntries(dir: string): CompletionEntry[] {
+  try {
+    return fs.readdirSync(dir, { withFileTypes: true }).map((entry) => {
+      if (entry.isDirectory()) {
+        return { name: entry.name, dir: true };
+      }
+      if (entry.isSymbolicLink()) {
+        // A symlink to a directory completes like the directory it points at.
+        let isDir = false;
+        try {
+          isDir = fs.statSync(path.join(dir, entry.name)).isDirectory();
+        } catch {
+          isDir = false;
+        }
+        return { name: entry.name, dir: isDir };
+      }
+      return { name: entry.name, dir: false };
+    });
+  } catch {
+    return [];
+  }
+}
+
+/** Strip a Windows executable suffix so completion offers the bare name. */
+function stripCommandExtension(name: string): string {
+  if (process.platform !== 'win32') {
+    return name;
+  }
+  return name.replace(/\.(exe|com|bat|cmd|ps1)$/i, '');
+}
+
+/**
+ * Every command name reachable on PATH, plus this runner's own built-ins.
+ *
+ * Cached for COMMAND_CACHE_MS because a scan touches every PATH directory and
+ * Tab is pressed repeatedly on the same line.
+ */
+function listCommandNames(env: NodeJS.ProcessEnv): string[] {
+  if (commandCache && Date.now() - commandCache.at < COMMAND_CACHE_MS) {
+    return commandCache.names;
+  }
+
+  const found = new Set<string>(COMPLETION_BUILTINS);
+  const pathVar = env.PATH || env.Path || process.env.PATH || '';
+  for (const dir of pathVar.split(path.delimiter).filter(Boolean)) {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (entry.isDirectory()) {
+        continue;
+      }
+      if (process.platform !== 'win32') {
+        // Only executables are commands; a README inside a PATH directory is
+        // not something the shell could run.
+        try {
+          fs.accessSync(path.join(dir, entry.name), fs.constants.X_OK);
+        } catch {
+          continue;
+        }
+      }
+      found.add(stripCommandExtension(entry.name));
+    }
+  }
+
+  const names = Array.from(found).sort();
+  commandCache = { at: Date.now(), names };
+  return names;
+}
+
 /**
  * Owns every command session of the application.
  *
@@ -659,6 +815,77 @@ export class CmdSessionManager {
       }
     }
     return { ok: true };
+  }
+
+  /**
+   * Tab-complete the word at the cursor.
+   *
+   * The renderer sends the WHOLE line plus the caret position, because only the
+   * main process can see PATH (fs) or the remote host (SSH). The answer names
+   * the exact range to replace, so the caller does not re-derive where the word
+   * began.
+   *
+   * Which kind of candidate is offered follows the shell's own rule: a word in
+   * COMMAND position (start of line, or after a separator) with no slash is
+   * completed from PATH; everything else from the filesystem.
+   */
+  async complete(sessionId: string, line: string, cursor?: number): Promise<CmdCompleteResult> {
+    const session = this.sessions.get(sessionId);
+    if (!session) {
+      return { ok: false, start: 0, end: 0, candidates: [], error: 'Command session not found.' };
+    }
+
+    const text = line || '';
+    const pos = Math.max(0, Math.min(typeof cursor === 'number' ? cursor : text.length, text.length));
+
+    // The word being completed runs from the last whitespace before the caret.
+    let wordStart = pos;
+    while (wordStart > 0 && !/\s/.test(text.charAt(wordStart - 1))) {
+      wordStart -= 1;
+    }
+    const word = text.slice(wordStart, pos);
+    const beforeWord = text.slice(0, wordStart);
+    const { dirPart, base } = splitCompletionWord(word);
+
+    // A word with a slash is always a path, even in command position: the user
+    // is typing `./build.sh`, not looking for a command to spell that way.
+    const wantsCommand = dirPart === '' && isCommandPosition(beforeWord);
+
+    let candidates: string[];
+
+    if (wantsCommand) {
+      const names = session.remote
+        ? await this.listRemoteCommands(session.remote)
+        : listCommandNames(session.env);
+      candidates = names.filter((name) => matchesCompletionBase(name, base));
+    } else {
+      const entries = session.remote
+        ? await this.listRemoteEntries(session.remote, dirPart)
+        : readLocalEntries(
+            dirPart === '' ? session.cwd : path.resolve(session.cwd, expandHome(dirPart))
+          );
+
+      candidates = entries
+        .filter((entry) => matchesCompletionBase(entry.name, base))
+        .map((entry) => dirPart + entry.name + (entry.dir ? '/' : ''));
+
+      // '.' and '..' are real directories but never appear in readdir output,
+      // so they are added by hand when the user is actually asking for dotfiles.
+      if (base.startsWith('.')) {
+        for (const pseudo of ['.', '..']) {
+          if (pseudo.startsWith(base)) {
+            candidates.push(dirPart + pseudo + '/');
+          }
+        }
+      }
+    }
+
+    candidates.sort();
+    if (candidates.length > MAX_COMPLETIONS) {
+      candidates = candidates.slice(0, MAX_COMPLETIONS);
+    }
+
+    return { ok: true, start: wordStart, end: pos, candidates };
   }
 
   /** End a session, killing whatever it is running. */
@@ -1097,6 +1324,75 @@ export class CmdSessionManager {
   }
 
   /** Kill a session's running child (and its process group) without emitting. */
+  /**
+   * Directory entries of a REMOTE directory, via the host's own `ls`.
+   *
+   * `-p` marks directories with a trailing '/', which is exactly the signal the
+   * caller needs to keep completing instead of ending the word; `-A` keeps
+   * dotfiles (the dotfile rule itself is applied in matchesCompletionBase).
+   */
+  private async listRemoteEntries(
+    remote: RemoteSession,
+    dirPart: string
+  ): Promise<CompletionEntry[]> {
+    let dirExpr: string;
+    if (dirPart === '') {
+      dirExpr = "'.'";
+    } else if (dirPart === '~/') {
+      dirExpr = '"$HOME/"';
+    } else if (dirPart.startsWith('~/')) {
+      dirExpr = '"$HOME"/' + shellQuote(dirPart.slice(2));
+    } else {
+      dirExpr = shellQuote(dirPart);
+    }
+
+    const command = 'cd ' + shellQuote(remote.remotePath) + ' && ls -1Ap -- ' + dirExpr;
+    try {
+      const out = await sshExec(remote.target, command);
+      return out
+        .split(/\r?\n/)
+        .filter((entry) => entry.length > 0)
+        .map((entry) =>
+          entry.endsWith('/')
+            ? { name: entry.slice(0, -1), dir: true }
+            : { name: entry, dir: false }
+        );
+    } catch {
+      // An unreadable directory simply has nothing to offer.
+      return [];
+    }
+  }
+
+  /**
+   * Command names on the REMOTE host, cached per connection.
+   *
+   * The remote PATH is walked with the host's own `ls`, so completion matches
+   * what the host can actually run - its PATH is not this machine's.
+   */
+  private async listRemoteCommands(remote: RemoteSession): Promise<string[]> {
+    const cached = remoteCommandCache.get(remote.key);
+    if (cached && Date.now() - cached.at < COMMAND_CACHE_MS) {
+      return cached.names;
+    }
+
+    const command =
+      'for d in $(echo "$PATH" | tr ":" " "); do ls -1A "$d" 2>/dev/null; done';
+    try {
+      const out = await sshExec(remote.target, command);
+      const found = new Set<string>(COMPLETION_BUILTINS);
+      for (const name of out.split(/\r?\n/)) {
+        if (name) {
+          found.add(name);
+        }
+      }
+      const names = Array.from(found).sort();
+      remoteCommandCache.set(remote.key, { at: Date.now(), names });
+      return names;
+    } catch {
+      return COMPLETION_BUILTINS.slice();
+    }
+  }
+
   private killChild(session: SessionState, signal: NodeJS.Signals): void {
     // REMOTE session: there is no local pid to signal. Closing the channel is
     // what makes the host's sshd hang up the remote command.
