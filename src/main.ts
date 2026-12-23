@@ -18,7 +18,10 @@ import { buildSshCacheKey, buildSshConnectConfig, getSshConn, sshExec, SshTarget
 // box searches LOCAL directories through it, so a bare word is a substring
 // match ('abc' finds '1111abc11111.ts') and a regular expression is compiled
 // exactly as the user typed it.
-import { findFiles } from './common/find';
+import { findFiles, matchesNamePattern } from './common/find';
+// The .gitignore engine behind that search: generated output (node_modules/,
+// dist/, .webpack/ ...) is excluded so the box only offers real project files.
+import { createGitIgnoreFilter } from './common/gitignore';
 import { execFile } from 'child_process';
 import * as http from 'http';
 import * as https from 'https';
@@ -3793,10 +3796,29 @@ function registerIpc(): void {
       const parsed = parsePath(basePath);
       const kind = classifyQuery(text);
 
-      // Remote (ssh://) directory: use the find util the remote OS already has.
-      // -iname/-iregex keep the match case-insensitive, exactly like the local
-      // engine, and -regextype posix-extended is what lets a raw regular
-      // expression be used as typed.
+      // Remote (ssh://) directory.
+      //
+      // The .gitignore files that matter here live on the REMOTE host, so the
+      // remote `git` itself is asked what it would keep instead of walking the
+      // tree and filtering afterwards:
+      //
+      //   git rev-parse --show-toplevel   is this directory inside a work tree?
+      //   git ls-files --cached --others --exclude-standard -z
+      //                                   tracked + untracked-but-not-ignored
+      //                                   files, every nested .gitignore (plus
+      //                                   .git/info/exclude and the global
+      //                                   excludes file) already applied
+      //
+      // When the probe fails - no git on the host, not a repository, or git
+      // >= 2.35 refusing a repository owned by another user - the plain `find`
+      // used before is kept, so an unusual remote is never worse off. Both
+      // listings announce themselves with a marker line, so ONE round trip is
+      // enough to learn which shape came back; the text matching then happens
+      // here in the main process with the same rules the local engine applies.
+      //
+      // -iname/-iregex keep the fallback match case-insensitive, exactly like
+      // the local engine, and -regextype posix-extended is what lets a raw
+      // regular expression be used as typed.
       if (parsed.kind === 'remote') {
         const resolved = resolveRemoteTarget(parsed.serverName, modelName);
         if (resolved.error || !resolved.target) {
@@ -3807,46 +3829,90 @@ function registerIpc(): void {
         // name"; only a genuine regular expression goes to -iregex, wrapped so
         // it stays UNANCHORED (a bare 'view' must still match
         // '/src/viewSpace.ts', which default -regex anchoring would refuse).
-        const remoteCmd = kind === 'regex'
+        const findCmd = kind === 'regex'
           ? 'find ' + quoteShellWord(dir) +
             ' -type f -regextype posix-extended -iregex ' + quoteShellWord('.*' + text + '.*')
           : 'find ' + quoteShellWord(dir) + ' -type f -iname ' + quoteShellWord('*' + text + '*');
+
+        const MARK_GIT = 'AXLE_GIT';
+        const MARK_FALLBACK = 'AXLE_NOGIT';
+        const MARK_MISSING = 'AXLE_MISSING_DIR';
+
+        // cd first so a missing directory is reported (as before) instead of
+        // silently producing an empty list; git's -z output is NUL separated so
+        // file names with spaces or newlines survive the trip.
+        const remoteCmd =
+          'cd ' + quoteShellWord(dir) +
+          ' 2>/dev/null || { echo ' + MARK_MISSING + '; exit 0; }; ' +
+          'if git rev-parse --show-toplevel >/dev/null 2>&1; then ' +
+            'echo ' + MARK_GIT + '; ' +
+            'git ls-files --cached --others --exclude-standard -z; ' +
+          'else ' +
+            'echo ' + MARK_FALLBACK + '; ' + findCmd + '; ' +
+          'fi';
+
         const stdout = await sshExec(resolved.target, remoteCmd);
         const prefix = 'ssh://' + parsed.serverName;
         // The remote cwd is NOT the search base, so a relative hit is joined to
         // `dir` - the old code glued it to a bare '/' and produced paths that
-        // did not exist.
+        // did not exist. git ls-files reports paths relative to the cwd for the
+        // very same reason.
         const baseDir = (parsed.path || '').replace(/\/+$/, '');
+        const rootPart = baseDir.charAt(0) === '/' ? baseDir : '/' + baseDir;
+
+        const markerEnd = stdout.indexOf('\n');
+        const marker = (markerEnd === -1 ? stdout : stdout.slice(0, markerEnd)).trim();
+        const body = markerEnd === -1 ? '' : stdout.slice(markerEnd + 1);
+
+        if (marker === MARK_MISSING) {
+          return {
+            ok: false,
+            error: 'Cannot search ' + parsed.path + ' on ' + parsed.serverName +
+              ': the directory is missing or unreadable.'
+          };
+        }
+
         const found: string[] = [];
-        const lines = stdout.split(/\r?\n/);
-        for (let i = 0; i < lines.length && found.length < FIND_MAX_RESULTS; i++) {
-          const line = lines[i].trim();
-          if (!line) continue;
-          if (line.charAt(0) === '/') {
-            found.push(prefix + line);
-          } else {
-            const rel = line.replace(/^\.\//, '');
-            const rootPart = baseDir.charAt(0) === '/' ? baseDir : '/' + baseDir;
+
+        if (marker === MARK_GIT) {
+          // The git listing: paths are already filtered by .gitignore, so only
+          // the query match is left to apply - basename glob/substring, or an
+          // unanchored case-insensitive regex over the remote path, exactly as
+          // the local engine does.
+          let regex: RegExp | null = null;
+          if (kind === 'regex') {
+            try {
+              regex = new RegExp(text, 'i');
+            } catch (err) {
+              regex = null;
+            }
+          }
+          const chunks = body.split('\0');
+          for (let i = 0; i < chunks.length && found.length < FIND_MAX_RESULTS; i++) {
+            const rel = chunks[i];
+            if (!rel) continue;
+            if (kind === 'glob' || kind === 'substring') {
+              const base = path.posix.basename(rel);
+              if (!matchesNamePattern(base, text, kind, true)) continue;
+            } else if (regex) {
+              if (!regex.test(rootPart + '/' + rel)) continue;
+            } else {
+              continue;
+            }
             found.push(prefix + rootPart + '/' + rel);
           }
-        }
-        if (found.length === 0 && parsed.path) {
-          // An empty list is ambiguous - a real miss or an unusable directory.
-          // Probe it so the box can SAY which one it is.
-          try {
-            const probe = await sshExec(
-              resolved.target,
-              'test -d ' + quoteShellWord(parsed.path) + ' || echo AXLE_MISSING_DIR'
-            );
-            if (probe.indexOf('AXLE_MISSING_DIR') !== -1) {
-              return {
-                ok: false,
-                error: 'Cannot search ' + parsed.path + ' on ' + parsed.serverName +
-                  ': the directory is missing or unreadable.'
-              };
+        } else {
+          // The find fallback: one path per line, absolute or relative to dir.
+          const lines = body.split(/\r?\n/);
+          for (let i = 0; i < lines.length && found.length < FIND_MAX_RESULTS; i++) {
+            const line = lines[i].trim();
+            if (!line) continue;
+            if (line.charAt(0) === '/') {
+              found.push(prefix + line);
+            } else {
+              const rel = line.replace(/^\.\//, '');
+              found.push(prefix + rootPart + '/' + rel);
             }
-          } catch (probeErr) {
-            // A failed probe must not turn a legitimately empty search into an error.
           }
         }
         return { ok: true, paths: found, truncated: found.length >= FIND_MAX_RESULTS };
@@ -3863,11 +3929,27 @@ function registerIpc(): void {
         // A vanished path is not fatal: search the path as given.
       }
 
+      // The LOCAL project's .gitignore files decide what this box may offer:
+      // node_modules/, dist/, .webpack/ and everything else the project ignores
+      // is pruned before the walk descends into it. The chain is rooted at the
+      // enclosing git repository, so searching a subdirectory still honours the
+      // root .gitignore; outside a repository the search root is the base and
+      // its own .gitignore is still respected when there is one. The predicate
+      // is applied to entries BELOW the search root only - the root itself is
+      // what the user asked to search.
+      const ignoreFilter = createGitIgnoreFilter(root);
+
       // ONE engine, THREE patterns. A glob tests the file NAME as a glob and a
       // plain word as a case-insensitive substring of that name; only a real
       // regular expression is applied to the path, and UNANCHORED so '^src/'
       // and 'report[0-9]' keep working.
-      const common = { paths: root, type: 'f', maxResults: FIND_MAX_RESULTS };
+      const common = {
+        paths: root,
+        type: 'f',
+        maxResults: FIND_MAX_RESULTS,
+        ignoreEntry: (entryPath: string, isDirectory: boolean): boolean =>
+          ignoreFilter.isIgnored(entryPath, isDirectory),
+      };
       const result = kind === 'regex'
         ? await findFiles(Object.assign({}, common, { iregex: '.*' + text + '.*' }))
         : await findFiles(Object.assign({}, common, { iname: text, nameMatchMode: kind }));

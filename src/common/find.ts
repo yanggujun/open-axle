@@ -280,6 +280,15 @@ export interface FindOptions {
   /* --- runtime ---------------------------------------------------------- */
   /** Upper bound on collected entries (safety valve). */
   maxResults?: number;
+  /**
+   * Optional ignore predicate consulted for every entry before it is tested.
+   *
+   * Returning true drops the entry AND, when the entry is a directory, its
+   * whole subtree - which is how a .gitignore-driven search prunes generated
+   * output instead of filtering it after the walk.  The command line starting
+   * points themselves are never offered to the predicate.
+   */
+  ignoreEntry?: (entryPath: string, isDirectory: boolean, depth: number) => boolean;
   /** Cooperative cancellation: polled before every entry. */
   signal?: { aborted: boolean };
   /** Called for every non-fatal error. */
@@ -316,6 +325,7 @@ export interface ResolvedOptions {
   outputBlockSize: number;
   maxResults: number;
   execStdio: 'inherit' | 'capture' | 'ignore';
+  ignoreEntry?: (entryPath: string, isDirectory: boolean, depth: number) => boolean;
   signal?: { aborted: boolean };
   onError?: (err: FindErrorInfo) => void;
   onOutput?: (chunk: string) => void;
@@ -3041,6 +3051,22 @@ async function walk(
 
   state.visited++;
 
+  // A caller supplied ignore predicate (the .gitignore filter of a search) is
+  // consulted BEFORE the expression runs: an ignored entry is neither reported
+  // nor, for a directory, descended into, which is what keeps a walk from
+  // spending its budget inside node_modules/ or dist/.
+  if (options.ignoreEntry && !isStart) {
+    let skip = false;
+    try {
+      skip = options.ignoreEntry(entry.path, entry.stat.isDirectory, depth);
+    } catch (err) {
+      skip = false;
+    }
+    if (skip) {
+      return;
+    }
+  }
+
   if (!walkState.haveStartDev) {
     walkState.startDev = entry.stat.dev;
     walkState.haveStartDev = true;
@@ -3217,6 +3243,7 @@ export function resolveOptions(input?: FindOptions): ResolvedOptions {
     outputBlockSize: 1024,
     maxResults: opts.maxResults === undefined ? 0 : opts.maxResults,
     execStdio: opts.execStdio || 'inherit',
+    ignoreEntry: opts.ignoreEntry,
     signal: opts.signal,
     onError: opts.onError,
     onOutput: opts.onOutput,
