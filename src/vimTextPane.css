@@ -352,6 +352,34 @@
   color: inherit;
 }
 
+/* `hlsearch`: every match of the current search pattern in the whole file.
+
+   Two rules, because Vim paints the two roles differently and the difference
+   is what makes `n` / `N` readable: the ordinary hits get a muted wash, and the
+   hit the CURSOR is sitting on gets a solid block with a ring around it, so the
+   'which one am I on' question is answered without moving your eyes.
+
+   The wash is Monaco's own find-match orange (--vscode-editor-findMatchHighlight
+   Background #ea5c0055) rather than a colour invented here, so a search in this
+   pane and a Ctrl+F in the plain editor beside it light a file up the same way.
+   The variables are named the same way as the other decorations in this file
+   (--editor-*), so a host theme can restyle both surfaces coherently.
+
+   Both only ever style a BACKGROUND: the token colour from src/vimHighlight.ts
+   is rendered inside these spans and has to survive, which is also why a
+   SELECTED hit is painted with .vim-pane-sel alone - the selection wins over the
+   search wash instead of blending with it (see emitColumns in
+   src/vimTextPane.ts). */
+.vim-pane-search {
+  background: var(--editor-find-match-bg, rgba(234, 92, 0, 0.33));
+  color: inherit;
+}
+
+.vim-pane-search-current {
+  background: var(--editor-find-match-current-bg, rgba(234, 92, 0, 0.62));
+  box-shadow: inset 0 0 0 1px var(--editor-find-match-current-ring, rgba(255, 190, 92, 0.85));
+}
+
 /* The cursor is DRAWN, not left to the browser: a block over the character in
    normal/visual mode (Vim's own look) and a thin bar in insert/replace. */
 .vim-pane-cursor {

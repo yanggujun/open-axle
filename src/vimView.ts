@@ -46,6 +46,20 @@ export type VimMode = 'normal' | 'insert' | 'replace' | 'visual' | 'visual-line'
 
 export interface Cursor { line: number; col: number; }
 export interface VimRegister { text: string; linewise: boolean; }
+/**
+ * One match of the CURRENT search pattern, in BUFFER coordinates.
+ *
+ * Handed out by VimView.getSearchMatches() so the host can paint `hlsearch`:
+ * EVERY hit in the whole file, not just the one the cursor landed on. The
+ * engine stays a pure buffer - it only answers WHERE the matches are, and the
+ * pane decides what they look like.
+ */
+export interface SearchMatch {
+  /** 0-based column of the match's first character (inclusive). */
+  start: number;
+  /** 0-based column just past the match's last character (exclusive). */
+  end: number;
+}
 export interface Snapshot {
   lines: string[];
   cursor: Cursor;
@@ -729,6 +743,47 @@ export class VimView {
   // ---- Search ----
   private lastSearch: { pattern: string; forward: boolean } | null = null;
   /**
+   * True once ':noh[lsearch]' has been run for the CURRENT search pattern.
+   *
+   * This is the one-shot half of Vim's hlsearch behaviour, and it is kept
+   * apart from the 'hlsearch' option on purpose:
+   *
+   *   - the OPTION says whether matches are painted at all;
+   *   - this flag says the user asked for the paint to stop UNTIL THE NEXT
+   *     SEARCH, without changing the option.
+   *
+   * Vim behaves exactly that way - ':noh' clears the current highlight and the
+   * next '/' re-enables it - which is why every search path (doSearch,
+   * searchKeyword, repeatSearch) clears this flag again.
+   */
+  private searchHighlightOff = false;
+  /**
+   * One-shot: the LAST search command LANDED on a match, so the host may centre
+   * the screen on it.
+   *
+   * Set by searchFrom() and read once through consumeSearchJump(). It is a flag
+   * rather than a callback because every search path - `/`, `?`, `n`, `N`, `*`,
+   * `#` - runs through searchFrom(), so one assignment here covers them all and
+   * the host needs a single hook. A FAILED search leaves it clear, so 'pattern
+   * not found' does not move the view.
+   */
+  private searchJumped = false;
+  /**
+   * The compiled regexp of {@link lastSearch}, memoised.
+   *
+   * getSearchMatches() walks every match on a line and the pane asks it once
+   * per VISIBLE line on every repaint, so compiling the pattern each time would
+   * re-run the whole vim-to-JS translation per row. The key carries the pattern
+   * AND the options that change what it matches (ignorecase / smartcase) plus
+   * the previous substitute text, which '~' expands, so a ':set ignorecase'
+   * invalidates the entry instead of leaving a stale pattern behind.
+   */
+  private searchRegexCache: {
+    key: string;
+    source: string;
+    flags: string;
+  } | null = null;
+  /**
    * Last `:substitute`: its pattern, its replacement and its flags.
    *
    * Kept apart from lastSearch because Vim remembers the two separately
@@ -784,6 +839,14 @@ export class VimView {
     shiftwidth: 8, tabstop: 8, expandtab: false,
     autoindent: false, number: false, ignorecase: false,
     smartcase: false, wrapscan: true, tildeop: false,
+    // 'hlsearch' paints EVERY match of the current search pattern, the way
+    // Vim does. It is ON by default here (Vim's own default), and the flag
+    // lives in the options table so ':set nohlsearch' / ':set hlsearch' work
+    // through the ordinary :set parser and a vimrc can set it like any other
+    // option. The one-shot ':noh[lsearch]' switch is NOT this option - see
+    // searchHighlightOff - so a plain ':noh' clears the paint without
+    // permanently turning the feature off.
+    hlsearch: true,
     // 'lines' is the WINDOW HEIGHT. CTRL-F / CTRL-B page by it and CTRL-D /
     // CTRL-U take half of it (see scrollSize()), the same numbers Vim uses on
     // a 20-line terminal.
@@ -837,6 +900,23 @@ export class VimView {
   public getCursor(): Cursor { return { ...this.cursor }; }
 
   /**
+   * True ONCE after a search command landed on a match, then false.
+   *
+   * A search is the one motion whose target is not where the reader is looking,
+   * so the host centres the screen on it. The flag is SET by searchFrom() and
+   * CONSUMED here - reading it clears it - which makes the question "did the
+   * last key search, and where did it land" answerable without the pane having
+   * to remember what the user pressed.
+   */
+  public consumeSearchJump(): boolean {
+    if (!this.searchJumped) {
+      return false;
+    }
+    this.searchJumped = false;
+    return true;
+  }
+
+  /**
    * Move the cursor to a buffer position, without touching the MODE.
    *
    * The mouse needs this: a click in src/vimTextPane.ts resolves a pointer
@@ -882,7 +962,86 @@ export class VimView {
 
   public setOption(name: string, value: string | number | boolean): void {
     this.options[name] = this.coerceOption(name, value);
+    // Turning 'hlsearch' back ON also revives the paint of the search that is
+    // already in effect, the way Vim does: the highlight is hidden by ':noh'
+    // until the option is set again, and a re-set is exactly that.
+    if (name === 'hlsearch' && this.options['hlsearch'] === true) {
+      this.searchHighlightOff = false;
+    }
     this.changed();
+  }
+
+  /**
+   * Every match of the current search pattern on ONE line, for `hlsearch`.
+   *
+   * Returns [] when there is nothing to paint: no previous search, the
+   * 'hlsearch' option is off, ':noh[lsearch]' has been run since the last
+   * search, or the pattern cannot be compiled. The last case matters - a bad
+   * pattern leaves lastSearch set (Vim remembers it too) and every repaint
+   * would otherwise throw inside the tokenizer instead of drawing the file.
+   *
+   * Matches are the ones the SEARCH ITSELF would find: the same translated
+   * regexp, the same 'ignorecase' / 'smartcase' handling and the same
+   * '~' substitution, so what is painted is what `n` walks. Zero-length
+   * matches are skipped exactly as findMatchAt() skips them, which is also
+   * what stops a pattern like `a*` from emitting a highlight at every column.
+   *
+   * OUT OF RANGE lines answer [] rather than throwing: the pane reads this per
+   * visible row and a repaint can race a buffer that just shrank.
+   */
+  public getSearchMatches(line: number): SearchMatch[] {
+    if (this.options['hlsearch'] === false) return [];
+    if (this.searchHighlightOff) return [];
+    const last = this.lastSearch;
+    if (!last) return [];
+    const text = this.lines[line];
+    if (text == null || text.length === 0) return [];
+
+    const ignorecase = this.options['ignorecase'] === true;
+    const smartcase = this.options['smartcase'] === true;
+    // The cache key names everything that changes the TRANSLATED pattern, so a
+    // ':set ignorecase' or a new ':s' replacement ('~') produces a new entry
+    // instead of painting the previous interpretation of the same string.
+    const key = last.pattern + '\u0000' + (ignorecase ? 'i' : '-') + (smartcase ? 's' : '-')
+      + '\u0000' + this.lastSubstituteText;
+    if (!this.searchRegexCache || this.searchRegexCache.key !== key) {
+      const compiled = compileVimRegExp(last.pattern, {
+        ignorecase,
+        smartcase,
+        previousSubstitute: this.lastSubstituteText
+      });
+      if (!compiled) {
+        // A pattern that does not compile is remembered as 'no pattern' so the
+        // failure is not recomputed on every line of every repaint.
+        this.searchRegexCache = { key, source: '', flags: '' };
+        return [];
+      }
+      this.searchRegexCache = {
+        key,
+        source: compiled.source,
+        flags: compiled.flags.indexOf('g') >= 0 ? compiled.flags : compiled.flags + 'g'
+      };
+    }
+    if (this.searchRegexCache.source.length === 0) return [];
+
+    const out: SearchMatch[] = [];
+    let re: RegExp;
+    try {
+      re = new RegExp(this.searchRegexCache.source, this.searchRegexCache.flags);
+    } catch {
+      return [];
+    }
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(text)) !== null) {
+      if (m[0].length === 0) {
+        // Zero-width match: step over it, the same way findMatchAt() does, or
+        // the loop would never advance.
+        re.lastIndex += 1;
+        continue;
+      }
+      out.push({ start: m.index, end: m.index + m[0].length });
+    }
+    return out;
   }
 
   public getRegisters(): Map<string, VimRegister> {
@@ -2850,6 +3009,9 @@ export class VimView {
       fwd = this.lastSearch.forward;
     }
     this.lastSearch = { pattern: pat, forward: fwd };
+    // A NEW search revives the highlight: ':noh' only silences the paint until
+    // the next search, which is exactly what Vim does.
+    this.searchHighlightOff = false;
     this.searchFrom(pat, fwd, parsed.offset);
     this.changed();
   }
@@ -2876,6 +3038,8 @@ export class VimView {
     const forward = opposite ? !this.lastSearch.forward : this.lastSearch.forward;
     const n = Math.max(1, count);
     this.lastMessage = '';
+    // n / N repeat the search, so they bring the highlight back as well.
+    this.searchHighlightOff = false;
     for (let i = 0; i < n; i++) this.searchFrom(this.lastSearch.pattern, forward);
     this.cancelPending();
     this.changed();
@@ -2925,6 +3089,8 @@ export class VimView {
     const pattern = '\\<' + word + '\\>';
 
     this.lastSearch = { pattern: pattern, forward: forward };
+    // '*' / '#' are searches too, so they revive the highlight as well.
+    this.searchHighlightOff = false;
     this.lastMessage = '';
     const n = Math.max(1, count);
     for (let i = 0; i < n; i++) {
@@ -2973,6 +3139,9 @@ export class VimView {
       if (m) {
         this.applySearchOffset(l, m.index, m[0].length, offset);
         this.lastMessage = '';
+        // Tell the host the search LANDED, so it can centre the screen on the
+        // hit instead of only guaranteeing the cursor is barely on screen.
+        this.searchJumped = true;
         return true;
       }
     }
@@ -5323,7 +5492,17 @@ export class VimView {
       this.changed();
       return;
     }
-    if (/^noh/.test(lower)) return;
+    // ':noh[lsearch]' - clear the search highlight WITHOUT changing the
+    // 'hlsearch' option, and only until the next search (see the
+    // searchHighlightOff note). This used to be a plain `return`, so the
+    // command was accepted and did nothing at all: with every match painted
+    // the user had no way to turn the paint off for one search.
+    if (/^noh(lsearch)?$/.test(lower)) {
+      this.searchHighlightOff = true;
+      this.lastMessage = '';
+      this.changed();
+      return;
+    }
 
     // ---- marks ---------------------------------------------------------
     // ':marks' must be claimed before ':mark', or "marks" would parse as the
@@ -5687,6 +5866,18 @@ export class VimView {
         continue;
       }
       this.options[token] = true;
+    }
+    // Setting the option back on (':set hlsearch', ':set hlsearch!', ':set
+    // invhlsearch' when it was off) revives the paint of the search already in
+    // effect - the same rule setOption() applies.
+    //
+    // The test is on the SPEC, not on the resulting value: the option is true
+    // by default, so a value test would make EVERY :set command - ':set
+    // number' among them - quietly undo a ':noh'. Only a command that actually names 'hlsearch' may
+    // bring the paint back. '\b' is what keeps 'nohlsearch' and 'invhlsearch'
+    // out of this branch - in both, 'hlsearch' is preceded by a word character.
+    if (this.options['hlsearch'] === true && /\bhlsearch\b/.test(spec)) {
+      this.searchHighlightOff = false;
     }
     this.changed();
   }

@@ -56,7 +56,7 @@
 import './vimTextPane.css';
 
 import VimView from './vimView';
-import type { Cursor, VimMode } from './vimView';
+import type { Cursor, SearchMatch, VimMode } from './vimView';
 // The dialog BOX - overlay, header, title, dirty dot, close button and the
 // shared searchable path line - comes from src/surfaceCommon.ts, the same
 // builder the Monaco editor uses. That is what keeps the two surfaces
@@ -559,6 +559,18 @@ export function openVimTextPane(options: VimTextPaneOptions): VimTextPaneHandle 
    * changing, which a scroll does not do.
    */
   let paintedFromScroll = false;
+  /**
+   * One-shot: the next paint must CENTRE the cursor line in the viewport.
+   *
+   * Set when the engine reports a landed search (view.consumeSearchJump()), and
+   * cleared by the paint that performs the centring. A search is the one motion
+   * whose target is off-screen by design - the user is asking 'where is this' -
+   * so the hit is parked mid-screen instead of just scraped onto the edge, which
+   * is the difference between seeing the match in context and seeing only the
+   * match. The normal 'keep the cursor on screen' step still runs; this one runs
+   * AFTER it and overrides the position.
+   */
+  let centerScroll = false;
   let resizeObserver: ResizeObserver | null = null;
 
   // ---- DOM skeleton -------------------------------------------------------
@@ -813,13 +825,139 @@ export function openVimTextPane(options: VimTextPaneOptions): VimTextPaneHandle 
   };
 
   /**
-   * Append one buffer line: its TOKEN runs, the selection painted OVER them, or
-   * plain text when highlighting is off.
+   * What sits BEHIND the characters of a row: the hit the cursor is on, or any
+   * other hit of the current search pattern (`hlsearch`).
+   *
+   * The visual selection is NOT one of these kinds - it travels as its own
+   * argument because it WINS: a selected hit keeps the selection colour, the
+   * way Vim paints it, while the syntax colour inside stays visible.
+   */
+  type OverlayKind = 'none' | 'search' | 'search-current';
+  const OVERLAY_NONE: OverlayKind = 'none';
+
+  /** CSS class for a background kind; '' means "nothing behind these chars". */
+  const overlayClass = (kind: OverlayKind): string => {
+    if (kind === 'search-current') return 'vim-pane-search vim-pane-search-current';
+    if (kind === 'search') return 'vim-pane-search';
+    return '';
+  };
+
+  /**
+   * Build the per-column background grid for ONE line.
+   *
+   * A grid rather than a list of ranges because the sources OVERLAP: the same
+   * characters can be inside the visual selection AND inside a search hit, and
+   * two hits can overlap each other. One entry per column turns "who paints this
+   * character" into a lookup instead of an interval-arithmetic problem.
+   *
+   * The hit the CURSOR is on is picked out first: `n` / `N` park the cursor on a
+   * match, so "the cursor is inside it" is exactly "this is the current hit" -
+   * the engine keeps no current-match index of its own.
+   */
+  const buildOverlays = (
+    length: number,
+    matches: SearchMatch[],
+    cursor: Cursor | null,
+    lineIndex: number
+  ): OverlayKind[] => {
+    const grid: OverlayKind[] = [];
+    for (let i = 0; i < length; i++) grid.push(OVERLAY_NONE);
+    if (matches.length === 0) return grid;
+
+    let current: SearchMatch | null = null;
+    if (cursor && cursor.line === lineIndex) {
+      for (const m of matches) {
+        if (cursor.col >= m.start && cursor.col < m.end) {
+          current = m;
+          break;
+        }
+      }
+    }
+
+    for (const m of matches) {
+      const kind: OverlayKind = m === current ? 'search-current' : 'search';
+      const from = Math.max(0, Math.min(m.start, length));
+      const to = Math.max(from, Math.min(m.end, length));
+      for (let i = from; i < to; i++) {
+        // The current hit beats an ordinary one: a pattern that matches itself
+        // (`aa` inside `aaa`) would otherwise let the later, ordinary range
+        // repaint the very characters the cursor sits on.
+        if (kind === 'search-current' || grid[i] === OVERLAY_NONE) grid[i] = kind;
+      }
+    }
+    return grid;
+  };
+
+  /**
+   * Append `text` - a slice of one row - with its background and syntax class.
+   *
+   * The flat text content of the row must stay the buffer line byte for byte:
+   * domPoint() measures a column with a Range over the row's text nodes, so a
+   * split or a wrapper must never add or drop a character.
+   */
+  const paintSegment = (
+    row: HTMLDivElement,
+    text: string,
+    className: string,
+    kind: OverlayKind,
+    selected: boolean
+  ): void => {
+    if (text.length === 0) return;
+    const background = selected ? 'vim-pane-sel' : overlayClass(kind);
+    if (background.length === 0) {
+      appendRun(row, text, className);
+      return;
+    }
+    const span = document.createElement('span');
+    span.className = background;
+    appendRun(span, text, className);
+    row.appendChild(span);
+  };
+
+  /**
+   * Paint columns [from, to) of one TOKEN run, split wherever the background
+   * changes - selected, lit by the search, or plain.
+   *
+   * A run of identically-painted characters becomes ONE span (the same reason
+   * appendRun() merges neighbouring token runs), so a long hit is not a span per
+   * character and the DOM stays small on a large file.
+   */
+  const emitColumns = (
+    row: HTMLDivElement,
+    text: string,
+    from: number,
+    to: number,
+    className: string,
+    range: { start: number; end: number } | null,
+    overlays: OverlayKind[]
+  ): void => {
+    let segStart = from;
+    let segKind: OverlayKind = OVERLAY_NONE;
+    let segSelected = false;
+    for (let i = from; i < to; i++) {
+      const selected = range !== null && i >= range.start && i < range.end;
+      // A selected character carries the selection colour and NOTHING else, so
+      // the search paint is suppressed under it rather than layered on top.
+      const kind: OverlayKind = selected ? OVERLAY_NONE : overlays[i];
+      if (i > from && (kind !== segKind || selected !== segSelected)) {
+        paintSegment(row, text.slice(segStart, i), className, segKind, segSelected);
+        segStart = i;
+      }
+      segKind = kind;
+      segSelected = selected;
+    }
+    paintSegment(row, text.slice(segStart, to), className, segKind, segSelected);
+  };
+
+  /**
+   * Append one buffer line: its TOKEN runs, the visual selection and every
+   * `hlsearch` hit painted OVER them, or plain text when highlighting is off.
    *
    * The runs come from src/vimHighlight.ts and are already clipped to the line.
-   * A selection splits each run into the parts before, inside and after the
-   * selected columns, so token colours and the selection background coexist
-   * instead of one replacing the other - a selected keyword stays blue.
+   * Two independent backgrounds can cover a character - the selection and a
+   * search hit - so each run is walked COLUMN by column and split where the
+   * combination changes; token colour and background therefore coexist instead
+   * of one replacing the other (a selected OR search-lit keyword stays blue).
    *
    * `filled` walks the line from left to right and emits any gap as uncoloured
    * text, so a tokenizer that does not cover every column can never make part of
@@ -830,9 +968,12 @@ export function openVimTextPane(options: VimTextPaneOptions): VimTextPaneHandle 
     text: string,
     lineIndex: number,
     sel: VimSelection | null,
-    tokens: HighlightToken[] | null
+    tokens: HighlightToken[] | null,
+    matches: SearchMatch[],
+    cursor: Cursor | null
   ): void => {
     const range = selectionRange(sel, lineIndex, text.length);
+    const overlays = buildOverlays(text.length, matches, cursor, lineIndex);
     if (text.length === 0) {
       // An empty line still needs a glyph to hold the row open, and a selected
       // empty line needs a painted cell so the selection stays visible on it.
@@ -857,20 +998,10 @@ export function openVimTextPane(options: VimTextPaneOptions): VimTextPaneHandle 
       const to = Math.max(from, Math.min(run.end, text.length));
       if (to <= from) continue;
       if (from > filled) appendRun(row, text.slice(filled, from), '');
-      if (!range || to <= range.start || from >= range.end) {
-        appendRun(row, text.slice(from, to), run.className);
-      } else {
-        const inStart = Math.max(from, range.start);
-        const inEnd = Math.min(to, range.end);
-        if (inStart > from) appendRun(row, text.slice(from, inStart), run.className);
-        if (inEnd > inStart) {
-          const selected = document.createElement('span');
-          selected.className = 'vim-pane-sel';
-          appendRun(selected, text.slice(inStart, inEnd), run.className);
-          row.appendChild(selected);
-        }
-        if (to > inEnd) appendRun(row, text.slice(inEnd, to), run.className);
-      }
+      // The run is walked column by column: the selection AND the search hits
+      // both paint BEHIND the characters, so a run can need splitting at any
+      // position where either of them changes.
+      emitColumns(row, text, from, to, run.className, range, overlays);
       filled = to;
     }
     if (filled < text.length) appendRun(row, text.slice(filled), '');
@@ -1011,7 +1142,19 @@ export function openVimTextPane(options: VimTextPaneOptions): VimTextPaneHandle 
       // with the tokens of line `i - first` instead of line `i`, so colours slid
       // up the buffer and grew more wrong the further the user scrolled.
       const line = highlighted ? highlighted[i] : null;
-      paintLine(row, lines[i] ?? '', i, sel, line ? line.tokens : null);
+      // EVERY hit of the current search pattern on this row, not just the one
+      // the cursor is on - that is what `hlsearch` means, and getSearchMatches()
+      // answers [] when there is no pattern, the option is off or ':noh' was run.
+      // The cursor is passed so the hit it sits on can be painted brighter.
+      paintLine(
+        row,
+        lines[i] ?? '',
+        i,
+        sel,
+        line ? line.tokens : null,
+        view.getSearchMatches(i),
+        cursor
+      );
       viewport.appendChild(row);
     }
 
@@ -1088,6 +1231,33 @@ export function openVimTextPane(options: VimTextPaneOptions): VimTextPaneHandle 
       } else if (top + LINE_HEIGHT > scroller.scrollTop + viewHeight) {
         scroller.scrollTop = top + LINE_HEIGHT - viewHeight;
       }
+    }
+
+    // CENTRE THE HIT A SEARCH LANDED ON.
+    //
+    // Runs AFTER the follow above and overrides it, because the two answer
+    // different questions: the follow asks 'is the caret visible at all' (the
+    // minimum a motion needs), while a search asks 'show me what matched', and a
+    // match scraped onto the bottom edge shows the caret without showing the
+    // line's context. Parking the row mid-viewport is what Vim does on a search
+    // jump, and it is why a hit near the top or bottom of a file still gets a
+    // readable amount of the file around it.
+    //
+    // The clamp is what makes it honest at the buffer's edges: half a screen
+    // above the first line is not scrollable, so the target is limited to the
+    // real range (0 .. contentHeight - viewHeight). A buffer shorter than the
+    // viewport yields maxTop 0 and nothing moves - the row is already visible,
+    // which is the requirement. The flag is ONE-SHOT so the centre happens on
+    // the paint that follows the search and NEVER again: without clearing it,
+    // every later scroll event would re-centre and the wheel would be unable to
+    // move the view at all (the exact shape of the horizontal-scroll bug the
+    // paintedFromScroll flag above exists to prevent).
+    if (centerScroll) {
+      centerScroll = false;
+      const contentHeight = Math.max(1, total) * LINE_HEIGHT;
+      const maxTop = Math.max(0, contentHeight - viewHeight);
+      const target = cursor.line * LINE_HEIGHT - (viewHeight - LINE_HEIGHT) / 2;
+      scroller.scrollTop = Math.max(0, Math.min(Math.round(target), maxTop));
     }
 
     // Horizontal follow, the way Vim sidescrolls - deliberately OUTSIDE the
@@ -2057,6 +2227,13 @@ export function openVimTextPane(options: VimTextPaneOptions): VimTextPaneHandle 
     // TIME, so the measured height has to be current before the key is fed.
     syncWindowHeight();
     view.feedKeys(key);
+    // A search that LANDED asks for the hit to be parked mid-screen. The engine
+    // reports it once through consumeSearchJump(), which covers `/`, `?`, `n`,
+    // `N`, `*` and `#` alike because they all go through searchFrom(); a search
+    // that found nothing leaves the flag clear so the view never moves.
+    if (view.consumeSearchJump()) {
+      centerScroll = true;
+    }
     syncVisualAnchor(modeBefore);
 
     const quit = view.isQuitRequested();
