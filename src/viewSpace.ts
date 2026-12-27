@@ -1837,6 +1837,27 @@ function removeTab(tab: ViewTab): void {
     const next = sameFace || tabs[tabs.length - 1];
     if (next) {
       activate(next.key);
+      // HAND THE KEYBOARD TO THE FILE THAT IS NOW ON SCREEN.
+      //
+      // The close marker is a <span> inside the tab <button>, so the click
+      // moves focus onto the button that is about to be REMOVED. Once it is
+      // gone the focus falls back to <body>: the replacement file was visible
+      // but typing went nowhere, and the Escape-to-refocus listener below
+      // could not fire either (its keydown never passed through the area).
+      //
+      // This mirrors the tab-strip CLICK path in createTabShell - activate()
+      // itself still does not focus file tabs, because its programmatic
+      // callers (opening a file, restoring the area, remounting a surface)
+      // must not pull the keyboard out of the chat input. Closing a tab is a
+      // deliberate user act on the strip, so the caret comes back.
+      //
+      // Only TAB handles implement focus(): a markdown document and an image
+      // viewer have nothing to type into, so the typeof guard skips them
+      // exactly as it does in the Escape listener and the click handler. A
+      // command-line tab has already been focused by activate().
+      if (next.handle && typeof next.handle.focus === 'function') {
+        next.handle.focus();
+      }
     } else {
       activeKey = null;
       if (tab.kind === 'cmd') {

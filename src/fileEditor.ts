@@ -142,6 +142,21 @@ export interface FileEditorHandle {
   el: HTMLElement;
   /** Dispose the editor and remove the dialog (asks before discarding edits). */
   close: () => void;
+  /**
+   * Put the keyboard inside the Monaco editor.
+   *
+   * The view space calls this to hand the caret BACK to the buffer after the
+   * tab strip or the header took the focus (src/viewSpace.ts: the Escape
+   * listener in ensureDom() and the refocus that follows closing the active
+   * tab in removeTab()). The vim pane has always exposed the same method
+   * (VimTextPaneHandle.focus), which is what made the two text surfaces
+   * interchangeable there - without it the Monaco tab silently skipped the
+   * refocus, so closing a file put the keyboard nowhere in plain view.
+   *
+   * Does nothing once the editor has been disposed, so a stale handle can
+   * never throw on a disposed Monaco model.
+   */
+  focus: () => void;
   /** True while the buffer differs from the last saved text. */
   isDirty: () => boolean;
   /**
@@ -942,6 +957,20 @@ export function openFileEditor(options: FileEditorOptions): FileEditorHandle {
   const handle: FileEditorHandle = {
     el: overlay,
     close: requestClose,
+    // THE KEYBOARD COMES BACK HERE. The view space (src/viewSpace.ts) hands the
+    // focus to the active tab's viewer after the tab strip or the header took
+    // it - the Escape listener in ensureDom() and the refocus that follows
+    // closing the active tab in removeTab(). The vim pane has always exposed
+    // this member (VimTextPaneHandle.focus), so the two text surfaces stay
+    // interchangeable and a plain-view tab is no longer skipped.
+    //
+    // The `closed` guard mirrors the other members: a stale handle must never
+    // touch a disposed Monaco editor.
+    focus: () => {
+      if (!closed) {
+        editor.focus();
+      }
+    },
     // The dirty flag and the baseline now live in the shared controller, which
     // keeps this handle a thin passthrough rather than a second source of truth.
     isDirty: () => saves.isDirty(),
