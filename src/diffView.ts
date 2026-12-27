@@ -46,15 +46,26 @@ const CONTEXT_LINES = 10;
 const WORD_DIFF_MAX_LINES = 2000;
 
 /**
- * Cell budget for the LCS table, applied to the head/tail-TRIMMED middle only.
+ * Edit-distance budget for the Myers pass, applied to the head/tail-TRIMMED
+ * middle only.
  *
- * Trimming first is what keeps ordinary whole-file diffs exact: a one-line edit
- * in a 3,000-line file leaves a handful of middle lines, so the table stays
- * tiny. Only a genuinely huge middle (thousands of changed lines on BOTH sides)
- * can exceed this budget, and then lcsOps() reports that middle as a wholesale
- * replacement rather than inventing 'eq' pairs between lines that differ.
+ * Myers is O(ND) in the number of lines N and the number of LINE EDITS D, so
+ * the length of the unchanged stretch BETWEEN two changes costs nothing: a
+ * edit near the top of a 3,000-line file plus another near the bottom still
+ * only needs D = 4.
+ *
+ * That is exactly the case the previous quadratic table could not handle. Its
+ * budget was measured in CELLS (lenA * lenB), so two changes far apart defeated
+ * BOTH the head and the tail trim, left the whole file as the 'middle',
+ * overflowed the budget and were reported as a wholesale replacement - i.e. a
+ * diff in which the entire file looked changed, which is the symptom this
+ * budget exists to make impossible.
+ *
+ * Only a middle with more edits than this can reach the cap, and then
+ * diffRange() splits it in half and diffs each half instead of claiming that two
+ * differing lines are equal.
  */
-const LCS_MAX_CELLS = 4000000;
+const MYERS_MAX_EDITS = 1000;
 
 interface DiffRow {
   leftNo: number | null;
@@ -82,124 +93,247 @@ function tokenize(line: string): string[] {
 }
 
 /**
+ * How deep the overflow split of diffRange() may recurse.
+ *
+ * Ten levels is enough to cut any realistic file down to a few lines, and the
+ * edit budget halves at every level, so the total work stays bounded.
+ */
+const MAX_SPLIT_DEPTH = 10;
+
+/**
  * Diff two comparable arrays into a list of edit operations:
  * 'eq' keeps a pair, 'del' exists only on the left, 'ins' only on the right.
  *
- * The identical HEAD and TAIL are trimmed away before the LCS table is built,
- * and that trim is what makes this usable for whole-file diffs: a small edit in
- * a several-thousand-line file leaves only a tiny middle behind, so the table
- * stays small and the real change is found exactly.
+ * The identical HEAD and TAIL are trimmed away FIRST and only the middle is
+ * handed to the Myers pass. That trim is what keeps an ordinary whole-file diff
+ * cheap: a one-line edit in a 3,000-line file leaves a handful of middle lines.
  *
- * The trim is not an optimisation, it is a correctness fix. The table budget
- * used to be applied to the WHOLE file, so a ~2,600-line file overflowed it and
- * degraded to a positional pairing that emitted { op: 'eq', ai: i, bi: i } for
- * lines whose TEXT DIFFERED. Those rows were then drawn untinted, side by side,
- * with unrelated texts paired up and the surplus lines dumped at the end as
- * insertions - i.e. a diff that hid the very change it was supposed to show.
+ * The middle is diffed with MYERS' O(ND) ALGORITHM, whose cost depends on the
+ * number of LINE EDITS (D) and not on the size of the rectangle it is applied
+ * to. That is the fix for a diff that showed the WHOLE FILE as changed: two
+ * changes far apart - one near the top, one near the bottom - defeat BOTH trims,
+ * so the middle was the entire file, and the quadratic LCS table this replaces
+ * had no room for it at all. It ran out of its cell budget and reported every
+ * line as replaced, which is the symptom.
  *
- * Only when the TRIMMED middle is still enormous does it give up on pairing and
- * report that middle as a wholesale replacement. That fallback never claims two
- * different lines are equal, so the view can never mislead about the content.
+ * Only a middle needing more edits than the budget (a genuinely enormous change,
+ * thousands of differing lines) gives up: it is SPLIT IN HALF and each half is
+ * diffed on its own, which stays exact whenever the halves fit. The last resort
+ * - a range that will not fit at any depth - is reported as a wholesale
+ * replacement. That fallback never claims two different lines are equal, so the
+ * view can never mislead about the content.
  */
-function lcsOps<T>(a: T[], b: T[]): DiffOp[] {
-  const n = a.length;
-  const m = b.length;
+function diffArrays<T>(a: T[], b: T[]): DiffOp[] {
   const ops: DiffOp[] = [];
+  diffRange(a, 0, a.length, b, 0, b.length, ops, 0, MYERS_MAX_EDITS);
+  return ops;
+}
 
-  if (n === 0) {
-    for (let j = 0; j < m; j++) ops.push({ op: 'ins', ai: 0, bi: j });
-    return ops;
-  }
-  if (m === 0) {
-    for (let i = 0; i < n; i++) ops.push({ op: 'del', ai: i, bi: 0 });
-    return ops;
-  }
-
-  // ---- 1. Identical head (lines that match from the top of both lists). ----
+/**
+ * Diff a[aLo..aHi) against b[bLo..bHi), appending the edit operations to `ops`.
+ *
+ * The identical head and tail of THIS range are trimmed first (they cost
+ * nothing and shrink whatever the Myers pass has to look at), then the middle
+ * is diffed with `editBudget` edits allowed. A middle that needs more than that
+ * is split in half and each half gets half the budget, so the work stays
+ * bounded: an edit cap of D costs O(D^2) work, and the two halves cost
+ * O((D/2)^2) each - the total falls as the recursion deepens.
+ *
+ * Every 'eq' operation this emits pairs two lines that really are equal; a range
+ * that reaches MAX_SPLIT_DEPTH is reported as a wholesale replacement instead
+ * of inventing pairs.
+ */
+function diffRange<T>(
+  a: T[],
+  aLo: number,
+  aHi: number,
+  b: T[],
+  bLo: number,
+  bHi: number,
+  ops: DiffOp[],
+  depth: number,
+  editBudget: number
+): void {
+  // ---- 1. Identical head (lines that match from the top of both ranges). ----
   let head = 0;
-  while (head < n && head < m && a[head] === b[head]) head++;
-  for (let i = 0; i < head; i++) ops.push({ op: 'eq', ai: i, bi: i });
+  while (aLo + head < aHi && bLo + head < bHi && a[aLo + head] === b[bLo + head]) {
+    head += 1;
+  }
+  for (let i = 0; i < head; i++) {
+    ops.push({ op: 'eq', ai: aLo + i, bi: bLo + i });
+  }
+  aLo += head;
+  bLo += head;
 
   // ---- 2. Identical tail (never allowed to overlap the head). ----
   let tail = 0;
   while (
-    tail < n - head &&
-    tail < m - head &&
-    a[n - 1 - tail] === b[m - 1 - tail]
+    aHi - 1 - tail >= aLo &&
+    bHi - 1 - tail >= bLo &&
+    a[aHi - 1 - tail] === b[bHi - 1 - tail]
   ) {
-    tail++;
+    tail += 1;
   }
+  aHi -= tail;
+  bHi -= tail;
 
-  // ---- 3. The middle: the only region that needs the LCS table. ----
-  const midA = n - tail; // exclusive end of the a-side middle
-  const midB = m - tail; // exclusive end of the b-side middle
-  const lenA = midA - head;
-  const lenB = midB - head;
+  const lenA = aHi - aLo;
+  const lenB = bHi - bLo;
 
-  if (lenA > 0 && lenB > 0) {
-    if (lenA * lenB <= LCS_MAX_CELLS) {
-      const width = lenB + 1;
-      const dp = new Uint32Array((lenA + 1) * width);
-      const at = (i: number, j: number): number => i * width + j;
-
-      for (let i = lenA - 1; i >= 0; i--) {
-        for (let j = lenB - 1; j >= 0; j--) {
-          if (a[head + i] === b[head + j]) {
-            dp[at(i, j)] = dp[at(i + 1, j + 1)] + 1;
-          } else {
-            const down = dp[at(i + 1, j)];
-            const right = dp[at(i, j + 1)];
-            dp[at(i, j)] = down >= right ? down : right;
-          }
-        }
-      }
-
-      let i = 0;
-      let j = 0;
-      while (i < lenA && j < lenB) {
-        if (a[head + i] === b[head + j]) {
-          ops.push({ op: 'eq', ai: head + i, bi: head + j });
-          i++;
-          j++;
-        } else if (dp[at(i + 1, j)] >= dp[at(i, j + 1)]) {
-          ops.push({ op: 'del', ai: head + i, bi: head + j });
-          i++;
-        } else {
-          ops.push({ op: 'ins', ai: head + i, bi: head + j });
-          j++;
-        }
-      }
-      while (i < lenA) {
-        ops.push({ op: 'del', ai: head + i, bi: midB });
-        i++;
-      }
-      while (j < lenB) {
-        ops.push({ op: 'ins', ai: midA, bi: head + j });
-        j++;
-      }
-    } else {
-      // Too large even after trimming: report the middle as replaced wholesale.
-      // Never emit an 'eq' pair here, or different lines would look identical.
-      for (let i = 0; i < lenA; i++) ops.push({ op: 'del', ai: head + i, bi: head });
-      for (let j = 0; j < lenB; j++) ops.push({ op: 'ins', ai: midA, bi: head + j });
+  if (lenA === 0) {
+    for (let j = 0; j < lenB; j++) {
+      ops.push({ op: 'ins', ai: aLo, bi: bLo + j });
     }
-  } else if (lenA > 0) {
-    for (let i = 0; i < lenA; i++) ops.push({ op: 'del', ai: head + i, bi: head });
-  } else if (lenB > 0) {
-    for (let j = 0; j < lenB; j++) ops.push({ op: 'ins', ai: head, bi: head + j });
+  } else if (lenB === 0) {
+    for (let i = 0; i < lenA; i++) {
+      ops.push({ op: 'del', ai: aLo + i, bi: bLo });
+    }
+  } else {
+    // ---- 3. The middle: the only region that needs a real diff. ----
+    const script = myersRange(a, aLo, aHi, b, bLo, bHi, editBudget);
+    if (script !== null) {
+      for (const op of script) {
+        ops.push(op);
+      }
+    } else if (depth < MAX_SPLIT_DEPTH && lenA >= 2 && lenB >= 2) {
+      // More edits than this budget allows: cut BOTH sides in half and diff the
+      // halves on their own. A pair an operation claims is still a real match.
+      const midA = aLo + Math.floor(lenA / 2);
+      const midB = bLo + Math.floor(lenB / 2);
+      const halfBudget = Math.max(1, Math.floor(editBudget / 2));
+      diffRange(a, aLo, midA, b, bLo, midB, ops, depth + 1, halfBudget);
+      diffRange(a, midA, aHi, b, midB, bHi, ops, depth + 1, halfBudget);
+    } else {
+      // Budget exhausted at the deepest permitted split: report the range as
+      // replaced wholesale. Never emit an 'eq' pair here, or different lines
+      // would look identical.
+      for (let i = 0; i < lenA; i++) {
+        ops.push({ op: 'del', ai: aLo + i, bi: bLo });
+      }
+      for (let j = 0; j < lenB; j++) {
+        ops.push({ op: 'ins', ai: aHi, bi: bLo + j });
+      }
+    }
   }
 
   // ---- 4. The identical tail, restored at its true absolute indices. ----
   for (let t = 0; t < tail; t++) {
-    ops.push({ op: 'eq', ai: midA + t, bi: midB + t });
+    ops.push({ op: 'eq', ai: aHi + t, bi: bHi + t });
+  }
+}
+
+/**
+ * Myers' O(ND) diff of a[aLo..aHi) against b[bLo..bHi).
+ *
+ * Returns the edit script, or null when more than `editBudget` edits would be
+ * needed to explain the two ranges - in which case the caller splits or gives
+ * up, and nothing is claimed about the content.
+ *
+ * The cost is O(D^2) in the number of EDITS D, not in the size of the rectangle:
+ * each of the D rounds walks the O(D) diagonals, and the snake loop only ever
+ * advances along matching lines. That is why a big file with two far-apart
+ * changes is cheap here while it was impossible for the quadratic table, and
+ * why a cap is still needed: a completely rewritten file has an edit count of
+ * the order of its line count.
+ *
+ * V is the classic 'furthest x reached on diagonal k' array from the Myers
+ * paper, indexed k + offset. One snapshot per round is kept so the path can be
+ * walked back from (n, m) to (0, 0) - the memory is O(D^2), which is what makes
+ * the cap matter for memory as well as for time.
+ */
+function myersRange<T>(
+  a: T[],
+  aLo: number,
+  aHi: number,
+  b: T[],
+  bLo: number,
+  bHi: number,
+  editBudget: number
+): DiffOp[] | null {
+  const n = aHi - aLo;
+  const m = bHi - bLo;
+  const maxEdits = Math.min(editBudget, n + m);
+  const offset = maxEdits + 1;
+  const v = new Int32Array(2 * maxEdits + 3);
+  const trace: Int32Array[] = [];
+  let found = -1;
+
+  for (let d = 0; d <= maxEdits; d++) {
+    // Snapshot BEFORE walking this round, so trace[d] is the state after d - 1
+    // rounds - which is what the backtrack below reads.
+    trace.push(v.slice());
+    for (let k = -d; k <= d; k += 2) {
+      let x: number;
+      if (k === -d || (k !== d && v[k - 1 + offset] < v[k + 1 + offset])) {
+        x = v[k + 1 + offset];
+      } else {
+        x = v[k - 1 + offset] + 1;
+      }
+      let y = x - k;
+      while (x < n && y < m && y >= 0 && a[aLo + x] === b[bLo + y]) {
+        x += 1;
+        y += 1;
+      }
+      v[k + offset] = x;
+      if (x >= n && y >= m) {
+        found = d;
+        break;
+      }
+    }
+    if (found !== -1) {
+      break;
+    }
   }
 
-  return ops;
+  if (found === -1) {
+    return null;
+  }
+
+  // Walk the path back from (n, m) to (0, 0), emitting each step in reverse.
+  const reversed: DiffOp[] = [];
+  let x = n;
+  let y = m;
+  for (let d = found; d > 0; d--) {
+    const previous = trace[d];
+    const k = x - y;
+    let previousK: number;
+    if (k === -d || (k !== d && previous[k - 1 + offset] < previous[k + 1 + offset])) {
+      previousK = k + 1;
+    } else {
+      previousK = k - 1;
+    }
+    const previousX = previous[previousK + offset];
+    const previousY = previousX - previousK;
+
+    // Undo the snake: every step here is a line the two sides agree on.
+    while (x > previousX && y > previousY) {
+      x -= 1;
+      y -= 1;
+      reversed.push({ op: 'eq', ai: aLo + x, bi: bLo + y });
+    }
+    // ... then the single edit that started this round.
+    if (x > previousX) {
+      x -= 1;
+      reversed.push({ op: 'del', ai: aLo + x, bi: bLo + y });
+    } else {
+      y -= 1;
+      reversed.push({ op: 'ins', ai: aLo + x, bi: bLo + y });
+    }
+  }
+  // Whatever is left on the first diagonal is a common prefix.
+  while (x > 0 && y > 0) {
+    x -= 1;
+    y -= 1;
+    reversed.push({ op: 'eq', ai: aLo + x, bi: bLo + y });
+  }
+
+  reversed.reverse();
+  return reversed;
 }
 
 /** Pair the two line lists into side-by-side rows (change blocks aligned). */
 function buildRows(a: string[], b: string[]): DiffRow[] {
-  const ops = lcsOps(a, b);
+  const ops = diffArrays(a, b);
   const rows: DiffRow[] = [];
   let k = 0;
 
@@ -248,7 +382,7 @@ function buildRows(a: string[], b: string[]): DiffRow[] {
 function wordDiffParts(left: string, right: string): { left: TokenPart[]; right: TokenPart[] } {
   const a = tokenize(left);
   const b = tokenize(right);
-  const ops = lcsOps(a, b);
+  const ops = diffArrays(a, b);
   const leftParts: TokenPart[] = [];
   const rightParts: TokenPart[] = [];
 
