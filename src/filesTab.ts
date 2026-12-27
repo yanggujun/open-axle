@@ -594,7 +594,17 @@ function buildRowActions(row: HTMLElement, entry: SelectedEntry): void {
         return;
       }
       const viewKind = (preview && preview.kind) || '';
-      if (preview && preview.viewable) {
+      // View is offered only where a preview makes sense: IMAGES (main reports
+      // raster images and svg as kind 'image'), html/htm pages and markdown
+      // documents. Plain code/text files (kind 'text') get no View button -
+      // their single row action is Edit. Binaries come back not viewable and
+      // not editable, so they keep only the copy-path button as before.
+      const viewAllowed =
+        Boolean(preview && preview.viewable) &&
+        (viewKind === 'image' ||
+          isHtmlFilePath(entry.path) ||
+          isMarkdownFilePath(entry.path));
+      if (viewAllowed) {
         strip.appendChild(
           rowActionButton('View ' + entry.name, ICON_ACTION_VIEW, () => {
             void startViewFile(entry.path, entry.name, true, viewKind);
