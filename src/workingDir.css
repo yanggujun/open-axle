@@ -2142,6 +2142,10 @@
 .path-box.path-box-files {
   flex: 1 1 auto;
   min-width: 0;
+  /* Stretch the box (and its input) to the height of the "Change the working
+     directory" button beside it in the path row. */
+  height: auto;
+  align-self: stretch;
 }
 
 /* A typed path was rejected (verification failed): flash the box red, mirroring
