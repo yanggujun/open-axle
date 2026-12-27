@@ -110,12 +110,11 @@ function buildResponsesParts(content: MessageContent): any[] {
 /**
  * Build the responses-API `input` from a conversation history plus the new turn.
  *
- * The responses API normally relies on its server-side chain
- * ({@link Model.previousRespId}) and records no local history. A history is
- * only non-empty when it was seeded from a LOADED session (see
- * AxleAgent.loadSession), in which case those exchanges are replayed as input
- * user/assistant messages ahead of the new one - attachments included - so the
- * restored conversation becomes the context of this request.
+ * Like the completion API, this API sends the WHOLE conversation recorded so
+ * far - earlier turns of this session and, after a session load, the exchanges
+ * seeded by AxleAgent.loadSession - replayed as input user/assistant messages
+ * ahead of the new one, attachments included. That replay IS the context of the
+ * request; no server-side chain is used.
  *
  * The new turn is appended last, built exactly like {@link buildResponsesInput}
  * would build it on its own.
@@ -187,10 +186,13 @@ export class Model {
   previousRespId: string | null = null;
   responsesClient?: OpenAI;
   /**
-   * Per-model conversation history, owned by the Model itself. It is used ONLY
-   * to build the completion-API message list ({@link chat}); the responses API
-   * keeps its own server-side history via {@link previousRespId}. The list is
-   * reset by {@link resetConversation} / {@link clear}.
+   * Per-model conversation history, owned by the Model itself. Every turn
+   * (the user request as sent plus the assistant reply) is recorded here by
+   * {@link recordTurn} and replayed ahead of the new turn on the next request
+   * by BOTH APIs: the completion API as the `messages` list and the responses
+   * API as the `input` list. The list is also seeded from a stored session
+   * (see AxleAgent.loadSession) before being replayed the same way, and it is
+   * reset by {@link clear}.
    */
   conversationHistory: ConversationMessage[] = [];
 
@@ -199,59 +201,32 @@ export class Model {
    * created, keyed by the id of the user message that produced them.
    *
    * A Map keeps insertion order for string keys, so iteration yields the
-   * responses in CREATION order — which is exactly the order the server chains
-   * them in, because each response was created with the previous one as its
-   * `previous_response_id`. That ordering is not cosmetic: deleting a response
-   * has to rewind the chain to the response created just BEFORE it (see
+   * responses in CREATION order — the order the turns were recorded in, which
+   * is also the order the local conversation history replays them in. The
+   * order is not cosmetic: deleting a response has to rewind
+   * {@link previousRespId} to the response created just BEFORE it (see
    * {@link deleteMessage}), and the predecessor is found by position in this
    * list.
    *
-   * {@link previousRespId} is the TIP of the list. Entries that the
-   * conversation branched away from are dropped when the next response is
-   * recorded (see {@link recordResponse}), so the list always describes the
-   * live chain and never resurrects an abandoned one. Reset by {@link clear}.
+   * {@link previousRespId} is the TIP of the list (the last recorded response,
+   * or null). Reset by {@link clear}.
    */
   private respIdByMessageId: Map<string, string> = new Map<string, string>();
 
   /**
    * Append `respId` as the response of `messageId`, keeping the ordered list a
-   * faithful picture of the live chain.
+   * faithful picture of the turns recorded so far.
    *
-   * `parentRespId` is the response this one was chained to (the tip at request
-   * time). When it is NOT the current tail, the entries after it belong to a
-   * branch the user has abandoned (e.g. they deleted a middle message and
-   * continued from an earlier response), so they are dropped: otherwise a later
-   * delete would rewind the chain to a response the conversation no longer
-   * follows.
+   * No branch pruning is needed any more: a turn whose message was deleted is
+   * removed from the history by {@link deleteMessage}, and the responses API
+   * no longer chains turns through `previous_response_id`, so every recorded
+   * response simply follows the previous recorded one.
    */
-  private recordResponse(messageId: string, respId: string, parentRespId: string | null): void {
+  private recordResponse(messageId: string, respId: string): void {
     if (!messageId || !respId) {
       return;
     }
-    // THE ONE PLACE the ordered list is pruned, and the reason it stays a
-    // faithful picture of the live chain: when the conversation continues from
-    // an earlier response (the user deleted something and carried on), the tail
-    // recorded after that response belongs to a branch nobody is following any
-    // more. Dropping it here is what lets deleteMessage trust that the entry
-    // BEFORE the tip really is the tip's parent, with no extra bookkeeping.
-    this.dropEntriesAfter(parentRespId);
     this.respIdByMessageId.set(messageId, respId);
-  }
-
-  /**
-   * Drop every entry that follows `parentRespId` in the ordered list.
-   * A null parent means the chain restarts from nothing, so the whole list goes.
-   * A parent that is not in the list is left alone (nothing provably stale).
-   */
-  private dropEntriesAfter(parentRespId: string | null): void {
-    let reachedParent = parentRespId === null;
-    for (const [id, respId] of Array.from(this.respIdByMessageId)) {
-      if (reachedParent) {
-        this.respIdByMessageId.delete(id);
-      } else if (respId === parentRespId) {
-        reachedParent = true; // keep the parent itself, drop what follows
-      }
-    }
   }
 
   /**
@@ -320,9 +295,17 @@ export class Model {
       }
       try {
         if (this.responses) {
-          // Responses API keeps its own server-side history (previousRespId),
-          // so no local history is recorded or emitted for it.
-          return await this._callLlmResponsesApi(userMessage, attachments, messageId);
+          // The responses API replays the recorded conversation as `input` on
+          // every request, exactly like the completion API does with
+          // `messages`, so the turn is recorded here once the call succeeded.
+          const result = await this._callLlmResponsesApi(
+            userMessage,
+            attachments,
+            messageId,
+            prevRespId
+          );
+          this.recordTurn(userMessage, attachments, result.text, messageId);
+          return result;
         } else {
           const messages: any[] = [{ role: 'system', content: this.systemPrompt }];
 
@@ -348,18 +331,15 @@ export class Model {
         retry++;
         if (retry > 3) {
           const errText = `Error communicating with LLM: ${String(e)}`;
-          // Keep the completion history consistent with what was sent, even on
-          // a terminal failure. The error result is a ChatResult too, so it is
-          // stamped with its own message id.
+          // Keep the recorded history consistent with what was sent, even on
+          // a terminal failure; both APIs replay that history.
           const errResult: ChatResult = {
             text: errText,
             binary: null,
             respId: null,
             usage: emptyTokenUsage()
           };
-          if (!this.responses) {
-            this.recordTurn(userMessage, attachments, errText, messageId);
-          }
+          this.recordTurn(userMessage, attachments, errText, messageId);
           return errResult;
         }
       }
@@ -392,7 +372,12 @@ export class Model {
     throw new Error(`Unexpected API response format: ${JSON.stringify(response)}`);
   }
 
-  private async _callLlmResponsesApi(userMessage: string, attachments: Attachment[] | undefined, messageId: string): Promise<ChatResult> {
+  private async _callLlmResponsesApi(
+    userMessage: string,
+    attachments: Attachment[] | undefined,
+    messageId: string,
+    externalPrevRespId?: string
+  ): Promise<ChatResult> {
     const tools = [
       {
         type: 'call',
@@ -408,47 +393,48 @@ export class Model {
       }
     ];
 
-    // A non-empty history only happens when a stored session was loaded, since
-    // this API records none itself. Those exchanges are then replayed as input
-    // (attachments included) ahead of the new turn, so the restored
-    // conversation becomes the context of this request.
-    const seeded = this.conversationHistory.length > 0;
-    if (seeded) {
-      logger.log(`loading conversation history, size: ${this.conversationHistory.length}`);
+    // Like the completion API, the recorded conversation is replayed on EVERY
+    // request: the history held by this model (earlier turns plus any exchanges
+    // seeded by a loaded session) is sent ahead of the new turn, attachments
+    // included, so it IS the context of this request. It is never cleared here
+    // - only deleteMessage / clear reset it - exactly like the completion API.
+    const hasHistory = this.conversationHistory.length > 0;
+    if (hasHistory) {
+      logger.log(`Sending conversation history, size: ${this.conversationHistory.length}`);
     }
+
+    // A previous response id supplied by the user (the chat box control) is the
+    // ONLY case in which the server-side chain is used: the request continues
+    // from that response, so the local history - which belongs to a different
+    // conversation - is dropped instead of being mixed into the request.
+    const usingExternalPrevRespId = !!externalPrevRespId;
+    if (usingExternalPrevRespId) {
+      this.conversationHistory = [];
+      this.respIdByMessageId.clear();
+      this.previousRespId = externalPrevRespId!;
+      logger.log(`Continuing from user supplied previous response id: ${this.previousRespId}`);
+    }
+
     const kwargs: any = {
       model: this.modelName,
       instructions: this.systemPrompt,
-      input: seeded
-        ? buildResponsesHistoryInput(this.conversationHistory, userMessage, attachments)
-        : buildResponsesInput(userMessage, attachments),
+      input: usingExternalPrevRespId
+        ? buildResponsesInput(userMessage, attachments)
+        : buildResponsesHistoryInput(this.conversationHistory, userMessage, attachments),
       tools,
     };
-    if (this.previousRespId) {
-      logger.log(`Previous response id: ${this.previousRespId}`);
+    if (usingExternalPrevRespId) {
       kwargs['previous_response_id'] = this.previousRespId;
-    } else {
-      logger.log('Previous response id is empty');
     }
 
     const response = await this.responsesClient!.responses.create(kwargs);
-    // The seeded history has been sent, so it is dropped: this API records no
-    // local history, and keeping it would replay it on every later turn.
-    if (seeded) {
-      this.conversationHistory = [];
-      logger.log('Responses API: seeded conversation history sent and cleared');
-    }
-    // The response this one was chained to: the tip of the chain at REQUEST
-    // time. Captured before previousRespId is overwritten, because it is what
-    // keeps the ordered list aligned with the live chain.
-    const parentRespId = this.previousRespId;
     this.previousRespId = response.id;
-    logger.log(`Response id: ${this.previousRespId}`)
+    logger.log(`Response id: ${this.previousRespId}`);
 
     // The call SUCCEEDED (a failure throws above), so remember which response
-    // this message produced. previousRespId only keeps the latest one; the
-    // ordered list makes every earlier turn addressable by its message id.
-    this.recordResponse(messageId, response.id, parentRespId);
+    // this message produced; the ordered list makes every earlier turn
+    // addressable by its message id.
+    this.recordResponse(messageId, response.id);
 
     // Both APIs return the SAME shape. The responses API may additionally
     // yield an image (e.g. image_generation_call); extract it into `binary`.
@@ -574,10 +560,10 @@ export class Model {
   }
 
   /**
-   * Record ONE completion-API turn (the user message as sent, plus the model's
-   * reply) into the per-model history and then emit the updated history. Only
-   * used by the completion path; the responses API relies on the server-side
-   * {@link previousRespId} instead.
+   * Record ONE turn (the user message as sent, plus the model's reply) into the
+   * per-model history. BOTH APIs use it: the completion API replays the list as
+   * `messages`, the responses API as `input`, so each request carries the whole
+   * conversation recorded so far.
    */
   private recordTurn(
     userMessage: string,
@@ -615,19 +601,17 @@ export class Model {
   /**
    * Delete ONE request/response PAIR, identified by the user message id.
    *
-   * Completion API: the pair lives in {@link conversationHistory}, so every
-   * entry carrying that id is dropped from the list.
+   * BOTH APIs: the pair lives in {@link conversationHistory}, so every entry
+   * carrying that id is dropped from the list — the next request replays the
+   * history without it.
    *
-   * Responses API: the response recorded for this message (see
-   * {@link respIdByMessageId}) is deleted through the API. The chain itself is
-   * managed by the server, so ONLY deleting the LATEST response moves local
-   * state: the tip {@link previousRespId} is then rewound to the response
-   * created immediately before it — the previous previous response — and to
-   * null when the deleted one was the FIRST, which starts a fresh chain.
-   *
-   * Deleting a MIDDLE response leaves {@link previousRespId} untouched: the
-   * conversation still continues from the same latest response, so the next
-   * turn is unaffected and nothing has to be rewound.
+   * Responses API additionally: the response recorded for this message (see
+   * {@link respIdByMessageId}) is deleted through the API, best effort. The
+   * server-side record is dropped only so it does not linger; a failure is
+   * logged and does not undo the local removal above. When the deleted response
+   * was the latest one ({@link previousRespId}), the tip is rewound to the
+   * response created immediately before it, or to null when it was the first.
+   * Deleting a MIDDLE response leaves the tip untouched.
    *
    * Returns true when something was actually deleted.
    */
@@ -636,28 +620,33 @@ export class Model {
       return false;
     }
 
-    if (!this.responses) {
-      const before = this.conversationHistory.length;
-      this.conversationHistory = this.conversationHistory.filter((m) => m.id !== messageId);
-      const removed = before - this.conversationHistory.length;
+    // BOTH APIs keep the conversation locally, so the pair is dropped first and
+    // the next request replays the history without it.
+    const before = this.conversationHistory.length;
+    this.conversationHistory = this.conversationHistory.filter((m) => m.id !== messageId);
+    const removed = before - this.conversationHistory.length;
+    const deleted = removed > 0;
+    if (deleted) {
       logger.log(
         `Deleted ${removed} conversation entr${removed === 1 ? 'y' : 'ies'} of message ${messageId}`
       );
-      return removed > 0;
+    }
+
+    if (!this.responses) {
+      return deleted;
     }
 
     const respId = this.respIdByMessageId.get(messageId) ?? null;
     if (!respId) {
-      logger.log(`No response id is recorded for message ${messageId}; nothing to delete`);
-      return false;
+      logger.log(`No response id is recorded for message ${messageId}; no server response to delete`);
+      return deleted;
     }
 
-    // Only the TIP matters locally. Deleting a middle response leaves the
-    // conversation continuing from the same latest response, so previousRespId
-    // is untouched and the server keeps managing the rest of the chain.
+    // Only the TIP matters locally: deleting a middle response leaves
+    // previousRespId pointing at the same latest response.
     const isTip = this.previousRespId === respId;
     // The predecessor has to be read BEFORE the entry disappears: the ordered
-    // list is the only place the chain order is known.
+    // list is the only place the record order is known.
     const predecessor = isTip ? this.responseIdBefore(messageId) : null;
 
     try {
@@ -665,18 +654,17 @@ export class Model {
       logger.log(`Deleted response ${respId} of message ${messageId}`);
     } catch (e: any) {
       // The server may already have dropped it (or the id predates this
-      // session): report and keep the local state untouched.
+      // session). The local removal above still stands: the conversation no
+      // longer contains the turn.
       logger.log(`Failed to delete response ${respId}: ${String(e)}`);
-      return false;
     }
 
     this.respIdByMessageId.delete(messageId);
 
     if (isTip) {
-      // REWIND the tip only: the next turn continues from the previous previous
-      // response, and a null predecessor (the deleted one was the FIRST) starts
-      // a fresh chain. Downstream entries cannot exist, because recordResponse
-      // prunes any abandoned branch as soon as the conversation continues.
+      // Rewind the tip so it keeps pointing at the latest response still
+      // recorded; a null predecessor (the deleted one was the first) leaves no
+      // tip.
       this.previousRespId = predecessor;
       logger.log(`Previous response id is now ${this.previousRespId ?? 'empty'}`);
     }
