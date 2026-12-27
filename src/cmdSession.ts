@@ -358,6 +358,104 @@ function shellQuote(word: string): string {
 }
 
 // ---------------------------------------------------------------------------
+// Remote shell helpers
+// ---------------------------------------------------------------------------
+
+/**
+ * A shell expression for a path TYPED BY THE USER on a remote host.
+ *
+ * A leading `~` has to be expanded ON THE HOST: os.homedir() describes THIS
+ * machine, and the remote account's home directory cannot be known here. The
+ * expression therefore leans on the host's own `$HOME` (the same trick the
+ * remote completion listing uses), and everything else is single quoted so a
+ * path with spaces or quotes stays one word.
+ *
+ * Both `''` and `'~'` mean "the remote home directory".
+ */
+function remotePathExpr(raw: string): string {
+  if (raw === '' || raw === '~') {
+    return '"$HOME"';
+  }
+  if (raw.startsWith('~/')) {
+    return '"$HOME"/' + shellQuote(raw.slice(2));
+  }
+  return shellQuote(raw);
+}
+
+/**
+ * Wrap a remote script so the host's shell reads its RC FILE first.
+ *
+ * `client.exec()` hands the command to the user's LOGIN shell run
+ * NON-INTERACTIVELY, so ~/.bashrc is skipped: every distribution's bashrc opens
+ * with the standard `case $- in *i*) ;; *) return;; esac` guard, and that is
+ * what keeps an alias, a PATH edit or an exported variable in it invisible to a
+ * remote command. Re-entering bash as an INTERACTIVE shell reads the rc file
+ * before the script runs - exactly what shellFlags() does for a LOCAL session.
+ *
+ * `-i` and NOT `-l`: a LOGIN shell reads ~/.bash_profile instead of ~/.bashrc,
+ * so `-l -i` would lose the very file this is meant to load.
+ *
+ * `bash` is checked for first, so a host without it keeps its own login shell
+ * and runs the plain script. The `if` propagates the taken branch's exit
+ * status, so the command's own status is still what the channel reports.
+ */
+function wrapRemoteInteractive(script: string): string {
+  return (
+    'if command -v bash >/dev/null 2>&1; then bash -i -c ' +
+    shellQuote(script) +
+    '; else ' +
+    script +
+    '; fi'
+  );
+}
+
+/**
+ * Line filter for a shell's stderr, dropping the complaints an INTERACTIVE
+ * shell makes when it has no terminal (see STARTUP_NOISE_PATTERNS).
+ *
+ * BOTH halves of the runner start an interactive shell: the local one spawns
+ * `bash -i -c` directly, the remote one re-enters the host's shell the same way
+ * (see wrapRemoteInteractive). The noise therefore arrives on both stderr
+ * streams and is dropped in one place. Chunks are buffered until a newline so a
+ * complaint split across two reads is still recognised, and whatever is left in
+ * the buffer is flushed when the stream ends.
+ */
+function createStderrFilter(emit: (text: string) => void): {
+  push(chunk: string): void;
+  flush(): void;
+} {
+  let pending = '';
+  const emitLine = (line: string): void => {
+    if (isStartupNoise(line)) {
+      return;
+    }
+    emit(line + '\n');
+  };
+  return {
+    push(chunk: string): void {
+      pending += chunk;
+      let cut = pending.indexOf('\n');
+      while (cut !== -1) {
+        const line = pending.slice(0, cut);
+        pending = pending.slice(cut + 1);
+        emitLine(line);
+        cut = pending.indexOf('\n');
+      }
+    },
+    flush(): void {
+      if (pending === '') {
+        return;
+      }
+      const rest = pending;
+      pending = '';
+      if (!isStartupNoise(rest)) {
+        emit(rest);
+      }
+    }
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Tab completion
 //
 // Every command is spawned as `shell -c <line>`, so there is NO persistent
@@ -1082,40 +1180,17 @@ export class CmdSessionManager {
       child.stdout.setEncoding('utf8');
       child.stdout.on('data', (chunk: string) => stream(String(chunk)));
     }
-    // STDERR GOES THROUGH A LINE FILTER, because an interactive shell without a
+    // STDERR GOES THROUGH THE LINE FILTER, because an interactive shell without a
     // terminal complains about it before running anything (see
-    // STARTUP_NOISE_PATTERNS above). Chunks are buffered until a newline so a
-    // complaint split across two reads is still recognised, and whatever is
-    // left in the buffer is flushed when the command exits.
-    let stderrPending = '';
-    const emitStderrLine = (line: string): void => {
-      if (isStartupNoise(line)) {
-        return;
-      }
-      stream(line + '\n');
-    };
-    const flushStderr = (): void => {
-      if (stderrPending === '') {
-        return;
-      }
-      const rest = stderrPending;
-      stderrPending = '';
-      if (!isStartupNoise(rest)) {
-        stream(rest);
-      }
-    };
+    // STARTUP_NOISE_PATTERNS above). createStderrFilter buffers chunks until a
+    // newline so a complaint split across two reads is still recognised, and
+    // holds whatever is left until flush() is called when the command exits.
+    const stderrFilter = createStderrFilter((text: string) => stream(text));
 
     if (child.stderr) {
       child.stderr.setEncoding('utf8');
       child.stderr.on('data', (chunk: string) => {
-        stderrPending += String(chunk);
-        let cut = stderrPending.indexOf('\n');
-        while (cut !== -1) {
-          const line = stderrPending.slice(0, cut);
-          stderrPending = stderrPending.slice(cut + 1);
-          emitStderrLine(line);
-          cut = stderrPending.indexOf('\n');
-        }
+        stderrFilter.push(String(chunk));
       });
     }
 
@@ -1144,7 +1219,7 @@ export class CmdSessionManager {
       // event: the exit is what makes the pane paint the next prompt, so any
       // output arriving after it would be printed below the prompt. This also
       // covers a startup complaint that never ended in a newline.
-      flushStderr();
+      stderrFilter.flush();
       emit({ sessionId, type: 'exit', code: status });
     });
 
@@ -1197,11 +1272,19 @@ export class CmdSessionManager {
     const exports = Object.keys(remote.env)
       .map((name) => 'export ' + name + '=' + shellQuote(remote.env[name]))
       .join('; ');
-    let remoteCommand = 'cd ' + shellQuote(remote.remotePath);
+    let script = 'cd ' + shellQuote(remote.remotePath);
     if (exports) {
-      remoteCommand += ' && ' + exports;
+      script += ' && ' + exports;
     }
-    remoteCommand += ' && ' + line;
+    script += ' && ' + line;
+
+    // `exec()` hands the script to the host's LOGIN shell run
+    // non-interactively, which skips ~/.bashrc (its `case $- in *i*)` guard
+    // returns for a non-interactive shell). Re-entering bash as an INTERACTIVE
+    // shell reads the rc file first, so aliases, PATH edits and exported
+    // variables from it reach the command - exactly what the local half does
+    // with shellFlags().
+    const remoteCommand = wrapRemoteInteractive(script);
 
     session.interrupted = false;
     session.streamed = 0;
@@ -1216,11 +1299,19 @@ export class CmdSessionManager {
 
         remote.stream = stream;
 
+        // The remote script runs through an INTERACTIVE shell (see
+        // wrapRemoteInteractive), so its stderr can carry the same 'no job
+        // control in this shell' complaint the local path filters out. It goes
+        // through the same line filter, and the filter is flushed before the
+        // exit event for the same reason: anything surfaced after the exit would
+        // be printed below the next prompt.
+        const stderrFilter = createStderrFilter((text: string) => streamChunk(text));
+
         stream.on('data', (chunk: Buffer) => {
           streamChunk(chunk.toString('utf8'));
         });
         stream.stderr.on('data', (chunk: Buffer) => {
-          streamChunk(chunk.toString('utf8'));
+          stderrFilter.push(chunk.toString('utf8'));
         });
         stream.on('close', (code: number | null) => {
           remote.stream = null;
@@ -1232,6 +1323,7 @@ export class CmdSessionManager {
           } else {
             status = 0;
           }
+          stderrFilter.flush();
           emit({ sessionId, type: 'exit', code: status });
         });
         stream.on('error', (streamErr: Error) => {
@@ -1268,8 +1360,9 @@ export class CmdSessionManager {
     const raw = stripQuotes(argument);
     let target: string;
     if (raw === '') {
-      // `cd` with no argument goes to the remote home directory.
-      target = '~';
+      // `cd` with no argument goes to the remote home directory. The EMPTY
+      // string is what remotePathExpr() turns into the HOST's own $HOME.
+      target = '';
     } else if (raw === '-') {
       const previous = parseSshUrl(session.previousCwd);
       target = previous ? previous.path : remote.remotePath;
@@ -1277,10 +1370,20 @@ export class CmdSessionManager {
       target = raw;
     }
 
-    const command = 'cd -- ' + shellQuote(target) + ' && pwd';
+    // The argument goes through remotePathExpr(), NOT shellQuote(). A quoted `~`
+    // is a LITERAL '~' to the remote shell, so `cd`, `cd ~` and `cd ~/sub` all
+    // looked for a directory of that literal name and reported 'no such
+    // directory' - the remote cd never worked at all. remotePathExpr expands a
+    // leading ~ against the HOST's $HOME (this machine's os.homedir() describes
+    // the wrong account) and single-quotes everything else.
+    const command = 'cd -- ' + remotePathExpr(target) + ' && pwd';
 
+    // Deliberately NOT wrapped in wrapRemoteInteractive(): `cd` and `pwd` are
+    // shell built-ins that need no rc file, and an interactive shell would only
+    // add its startup complaints to stderr.
     let stdout = '';
     let stderr = '';
+    let exitCode: number | null = null;
     try {
       await new Promise<void>((resolve) => {
         remote.client.exec(command, (err: Error | undefined, stream: any) => {
@@ -1295,7 +1398,10 @@ export class CmdSessionManager {
           stream.stderr.on('data', (chunk: Buffer) => {
             stderr += chunk.toString('utf8');
           });
-          stream.on('close', () => resolve());
+          stream.on('close', (code: number | null) => {
+            exitCode = typeof code === 'number' ? code : null;
+            resolve();
+          });
           stream.on('error', (streamErr: Error) => {
             stderr = streamErr.message;
             resolve();
@@ -1306,12 +1412,18 @@ export class CmdSessionManager {
       stderr = error instanceof Error ? error.message : String(error);
     }
 
-    const resolved = stdout.trim().split('\n').pop() || '';
-    if (!resolved || stderr.trim() !== '') {
+    // SUCCESS IS THE CHANNEL'S EXIT STATUS plus an ABSOLUTE path from `pwd`.
+    // A non-empty stderr is NOT a failure any more: the host's own profile
+    // scripts may print anything at all, and `cd` writes its diagnostic to
+    // stderr while the exit status is what actually says whether it worked. The
+    // old test (`stderr !== ''`) therefore reported a failed cd on a host whose
+    // login shell printed a single warning line.
+    const resolved = stdout.trim().split(/\r?\n/).filter(Boolean).pop() || '';
+    if (exitCode !== 0 || !resolved.startsWith('/')) {
       this.sink({
         sessionId: session.id,
         type: 'data',
-        data: 'cd: ' + (stderr.trim() || 'no such directory: ' + target) + '\n'
+        data: 'cd: ' + (stderr.trim() || 'no such directory: ' + (target || '~')) + '\n'
       });
       return;
     }
