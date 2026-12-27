@@ -2134,6 +2134,22 @@
   display: none !important;
 }
 
+/* ---- Host modifier: the Files tab's path row -------------------------------
+   The Files tab mounts this SAME control in its EDITABLE-PATH variant, so the
+   box fills the rest of the row (flex: 1) exactly where the bare
+   .files-card-path <input> used to sit, and its 26px height is stretched to
+   the 28px button height beside it so the row keeps one visual line. */
+.path-box.path-box-files {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+/* A typed path was rejected (verification failed): flash the box red, mirroring
+   the old .files-card-path.files-invalid treatment. */
+.path-box.invalid {
+  border-color: #c62828;
+}
+
 /* ============================================================
    Rendered markdown tab (view space)
    ------------------------------------------------------------
@@ -2445,4 +2461,46 @@
   padding: 6px 8px;
   opacity: 0.65;
   font-style: italic;
+}
+
+/* ==========================================================================
+   QUICK FILE SEARCH POPUP (Ctrl+P on the main screen)
+
+   src/quickSearch.ts. Ctrl+P is handled once, application-wide, with three
+   meanings: the view space's path box, the Files tab's path box, or - when
+   neither area is expanded - THIS popup. The control inside it is the same
+   shared .path-box (in its search mode), so the popup is only the dimmed
+   backdrop and the centred panel around it.
+   ========================================================================== */
+
+.quick-search-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 10020;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding-top: 12vh;
+  background-color: rgba(0, 0, 0, 0.35);
+}
+
+.quick-search-panel {
+  width: min(620px, 80vw);
+  box-sizing: border-box;
+  padding: 10px;
+  background-color: #252526;
+  border: 1px solid #444;
+  border-radius: 8px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+}
+
+/* The shared box fills the panel; a taller field reads as an input rather than
+   a header chip. The dropdown keeps its absolute anchoring under the box. */
+.quick-search-panel .path-box {
+  height: 32px;
+  font-size: 13px;
+}
+
+.quick-search-panel .path-box-results {
+  max-height: 320px;
 }

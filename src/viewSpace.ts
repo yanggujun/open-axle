@@ -1170,35 +1170,13 @@ function ensureDom(): boolean {
   }
   if (resizerEl) resizerEl.addEventListener('mousedown', onResizerMouseDown);
 
-  // ---- Ctrl+P: start the file search of the visible path box ----
-  // Inside the view space, Ctrl+P means 'find a file', not 'print'. The
-  // listener is installed ONCE, here, and uses the CAPTURE phase so Monaco
-  // (whose own key handling listens on its textarea) can never consume the
-  // shortcut first.
-  document.addEventListener('keydown', (ev: KeyboardEvent) => {
-    // Ctrl+P only - not Ctrl+Shift+P / Ctrl+Alt+P, which editors use for
-    // other commands. Meta is accepted so the gesture also works on macOS.
-    if (!(ev.ctrlKey || ev.metaKey) || ev.altKey || ev.shiftKey) return;
-    if (ev.key !== 'p' && ev.key !== 'P') return;
-
-    // Nothing to search when the area is closed.
-    if (!rootEl || rootEl.classList.contains('hidden')) return;
-
-    // A text box OUTSIDE this area (the chat input) keeps its own meaning for
-    // the shortcut; only the area's own surfaces hand it over to the search.
-    const target = ev.target as HTMLElement | null;
-    if (target && !rootEl.contains(target)) {
-      const tag = target.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || target.isContentEditable) return;
-    }
-
-    // Open the box that is actually on screen. preventDefault only when a box
-    // was found, so the shortcut is never swallowed for nothing.
-    if (rootEl && enterSearchInVisiblePathBox(rootEl)) {
-      ev.preventDefault();
-      ev.stopPropagation();
-    }
-  }, true);
+  // ---- Ctrl+P ----
+  //
+  // The shortcut is handled ONCE, application-wide, in src/renderer.ts (see
+  // installGlobalCtrlP): Ctrl+P has three meanings depending on what is on
+  // screen, and only one place can decide between them. This module no longer
+  // listens for it at all - it only answers the question the global handler
+  // asks, through enterViewSpaceSearch() below.
 
   // ---- Escape on the CHROME: hand the keyboard back to the buffer ----
   //
@@ -2471,6 +2449,23 @@ export function openInViewSpace(entry: ViewSpaceEntry): boolean {
  */
 export function isViewSpaceOpen(): boolean {
   return !!rootEl && !rootEl.classList.contains('hidden');
+}
+
+/**
+ * Start the file SEARCH of the path box that is on screen in this area.
+ *
+ * Ctrl+P is dispatched by ONE application-wide handler (src/renderer.ts): this
+ * area answers when it is the surface on screen, and answers FALSE otherwise so
+ * the shortcut can fall through to its next meaning (the Files tab, or the
+ * quick search popup on the main screen).
+ *
+ * The area path box is hidden in command-line mode, so nothing here can put a
+ * box that is not painted into search mode - the visibility test is layout
+ * based, exactly as before.
+ */
+export function enterViewSpaceSearch(): boolean {
+  if (!rootEl || rootEl.classList.contains('hidden')) return false;
+  return enterSearchInVisiblePathBox(rootEl);
 }
 
 

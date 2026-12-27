@@ -140,6 +140,18 @@ export interface PathBoxOptions {
   onSearchModeChange?: (searching: boolean) => void;
   /** Mount point; the root is appended here when given. */
   parent?: HTMLElement;
+  /**
+   * EDITABLE PATH variant (the Files tab): the box is an editable path field
+   * from the start instead of a read-only line. The in-box magnifier still
+   * turns the SAME field into a file SEARCH and back, so one control carries
+   * both jobs exactly as it does in the view space and the editors.
+   */
+  editablePath?: boolean;
+  /**
+   * A typed path was confirmed (Enter, or leaving the field). Return false to
+   * reject it: the box then restores the path it was showing and flashes red.
+   */
+  onPathCommit?: (typed: string) => boolean | Promise<boolean>;
 }
 
 /** Live handle returned by buildPathBox. */
@@ -186,6 +198,8 @@ const ICON_SEARCH = [
 const TOGGLE_LABEL = 'Search for a file';
 const TOGGLE_LABEL_ACTIVE = 'Show the file path';
 const SEARCH_PLACEHOLDER = 'Search files by name or regular expression';
+/** Placeholder of the EDITABLE PATH variant (the Files tab) while it is not searching. */
+const PATH_PLACEHOLDER = 'Type a directory path and press Enter';
 const DEFAULT_EMPTY_LABEL = 'No file open';
 
 /** Directory part of a path; both separators are understood. */
@@ -276,12 +290,36 @@ export function buildPathBox(options: PathBoxOptions = {}): PathBoxHandle {
   /** Keyboard-selected row, -1 when nothing is selectable. */
   let selected = -1;
 
+  /**
+   * EDITABLE PATH variant (the Files tab): the box is an editable path field
+   * instead of a read-only line, so the SAME control is the directory box and,
+   * once the magnifier is pressed, the file search. One control, two jobs - the
+   * Files tab no longer needs its own markup beside the shared box.
+   */
+  const editablePath = options.editablePath === true;
+
   /** Paint the read-only line (and its tooltip). */
   const renderPath = (): void => {
     textEl.textContent = currentPath || emptyLabel;
     textEl.title = currentPath;
+    // The editable variant keeps its text in the INPUT, so the value follows the
+    // path whenever the box is not in search mode (in search mode the field
+    // holds the query and must not be overwritten).
+    if (editablePath && !searchMode) {
+      inputEl.value = currentPath;
+      inputEl.title = currentPath;
+    }
   };
   renderPath();
+
+  // The editable variant starts as a FIELD: the read-only line is hidden and the
+  // box carries the directory placeholder instead of the search one.
+  if (editablePath) {
+    textEl.classList.add('hidden');
+    inputEl.classList.remove('hidden');
+    inputEl.placeholder = PATH_PLACEHOLDER;
+    inputEl.setAttribute('aria-label', PATH_PLACEHOLDER);
+  }
 
   // ---- Dropdown ----
   const showResults = (): void => {
@@ -565,8 +603,19 @@ export function buildPathBox(options: PathBoxOptions = {}): PathBoxHandle {
     toggleEl.title = on ? TOGGLE_LABEL_ACTIVE : TOGGLE_LABEL;
     toggleEl.setAttribute('aria-label', toggleEl.title);
 
-    textEl.classList.toggle('hidden', on);
-    inputEl.classList.toggle('hidden', !on);
+    // The editable variant is a FIELD in both modes: only the placeholder and
+    // the value change, so toggling never swaps the element the user is typing
+    // into (which would drop focus mid-gesture).
+    if (editablePath) {
+      textEl.classList.add('hidden');
+      inputEl.classList.remove('hidden');
+      inputEl.placeholder = on ? SEARCH_PLACEHOLDER : PATH_PLACEHOLDER;
+      inputEl.setAttribute('aria-label', inputEl.placeholder);
+    } else {
+      textEl.classList.toggle('hidden', on);
+      inputEl.classList.toggle('hidden', !on);
+    }
+
     if (on) {
       inputEl.value = '';
       inputEl.focus();
@@ -591,16 +640,86 @@ export function buildPathBox(options: PathBoxOptions = {}): PathBoxHandle {
   // ---- Events ----
   const onToggleClick = (): void => setSearchMode(!searchMode);
 
-  const onInput = (): void => scheduleSearch();
+  const onInput = (): void => {
+    // While the box is a PLAIN PATH field (the editable variant, magnifier off)
+    // typing is editing a directory, not a query: no search is started.
+    if (!searchMode) return;
+    scheduleSearch();
+  };
+
+  /** True while a typed path is being verified, so blur after Enter cannot re-commit. */
+  let committing = false;
+
+  /** Commit the typed directory (editable variant only). */
+  const commitTypedPath = (): void => {
+    if (!editablePath || searchMode || disposed || committing) return;
+    const typed = inputEl.value.trim();
+    if (!typed || typed === currentPath) {
+      inputEl.value = currentPath;
+      return;
+    }
+    const commit = options.onPathCommit;
+    if (!commit) return;
+
+    committing = true;
+    const finish = (ok: boolean): void => {
+      committing = false;
+      if (disposed) return;
+      if (ok) {
+        // The host has already reported the applied path through setPath(), so
+        // the field shows the directory it now stands for.
+        inputEl.value = currentPath;
+      } else {
+        rejected();
+      }
+    };
+
+    try {
+      const pending = commit(typed);
+      if (typeof pending === 'boolean') {
+        finish(pending);
+      } else {
+        void Promise.resolve(pending).then(finish, (err) => {
+          console.error('[pathBox] onPathCommit handler failed', err);
+          finish(false);
+        });
+      }
+    } catch (err) {
+      console.error('[pathBox] onPathCommit handler failed', err);
+      finish(false);
+    }
+  };
+
+  /** Reject a typed path: restore the shown one and flash the box red. */
+  const rejected = (): void => {
+    inputEl.value = currentPath;
+    rootEl.classList.add('invalid');
+    window.setTimeout(() => {
+      if (!disposed) rootEl.classList.remove('invalid');
+    }, 1200);
+  };
 
   const onKeyDown = (ev: KeyboardEvent): void => {
     if (ev.key === 'Escape') {
       ev.preventDefault();
       ev.stopPropagation();
+      // In PATH mode the field cannot be left by Escape: the value is restored
+      // and the box keeps showing the directory it already stands for.
+      if (!searchMode) {
+        inputEl.value = currentPath;
+        inputEl.blur();
+        return;
+      }
       setSearchMode(false);
       return;
     }
     if (ev.key === 'Enter') {
+      if (!searchMode) {
+        if (!editablePath) return;
+        ev.preventDefault();
+        commitTypedPath();
+        return;
+      }
       if (matches.length === 0) return;
       ev.preventDefault();
       const index = selected >= 0 ? selected : 0;
@@ -629,9 +748,23 @@ export function buildPathBox(options: PathBoxOptions = {}): PathBoxHandle {
     setSearchMode(false);
   };
 
+  /**
+   * Leaving the field confirms the typed directory (editable variant only), so
+   * clicking away behaves like Enter instead of silently discarding the edit.
+   * The magnifier is excluded: pressing it moves focus out of the field and
+   * that gesture MEANS 'search', not 'change directory'.
+   */
+  const onInputBlur = (ev: FocusEvent): void => {
+    if (!editablePath || searchMode) return;
+    const related = ev.relatedTarget as Node | null;
+    if (related && rootEl.contains(related)) return;
+    commitTypedPath();
+  };
+
   toggleEl.addEventListener('click', onToggleClick);
   inputEl.addEventListener('input', onInput);
   inputEl.addEventListener('keydown', onKeyDown);
+  inputEl.addEventListener('blur', onInputBlur);
   // Capture phase, so a click on a match row still reaches the row first.
   document.addEventListener('mousedown', onDocumentMouseDown, true);
 
@@ -643,7 +776,12 @@ export function buildPathBox(options: PathBoxOptions = {}): PathBoxHandle {
     setPath(path: string): void {
       if (disposed || path === currentPath) return;
       currentPath = path;
-      renderPath();
+      // A directory change reported WHILE the user is typing in the editable
+      // field must not rewrite what they are typing; the value is painted on
+      // the next renderPath (blur / leave) instead.
+      if (!editablePath || document.activeElement !== inputEl) {
+        renderPath();
+      }
       // A different file means a different neighbourhood: drop the query.
       if (searchMode) setSearchMode(false);
     },
@@ -669,6 +807,7 @@ export function buildPathBox(options: PathBoxOptions = {}): PathBoxHandle {
       toggleEl.removeEventListener('click', onToggleClick);
       inputEl.removeEventListener('input', onInput);
       inputEl.removeEventListener('keydown', onKeyDown);
+      inputEl.removeEventListener('blur', onInputBlur);
       document.removeEventListener('mousedown', onDocumentMouseDown, true);
       rootEl.remove();
       pathBoxHandles.delete(rootEl);

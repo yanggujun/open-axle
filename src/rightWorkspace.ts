@@ -367,6 +367,23 @@ export function isRightTabOpen(id: string): boolean {
 }
 
 /**
+ * Whether a tab is the one the user can actually SEE right now: it must be the
+ * active tab, the dock must be visible and the dock must not be collapsed into
+ * the far-right strip (a collapsed dock hides its whole content panel).
+ *
+ * Used by the application-wide Ctrl+P handler, which must only take over the
+ * Files tab's path box when that box is really on screen.
+ */
+export function isRightTabVisible(id: string): boolean {
+  if (!rightEl || rightEl.classList.contains('hidden')) return false;
+  if (collapsed) return false;
+  if (activeId !== id) return false;
+  const tab = openTabs.get(id);
+  if (!tab) return false;
+  return tab.panel.getClientRects().length > 0;
+}
+
+/**
  * Open a registered tab type. On first open the tab's panel is created and its
  * mount() is called; afterwards it is merely re-activated. Unknown ids log an
  * error and do nothing.

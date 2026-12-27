@@ -71,6 +71,11 @@ import { FILES_IMAGE_DRAG_MIME, isImageFileName } from './attachment';
 import { openInViewSpace, isMarkdownFilePath } from './viewSpace';
 import { showGitView } from './gitView';
 import { openHtmlPreview } from './htmlPreview';
+// The shared searchable path box (src/pathBox.ts). The Files tab mounts the
+// EDITABLE-PATH variant of that same control: it is the directory box, and the
+// magnifier inside it turns the very same field into a file search.
+import { buildPathBox } from './pathBox';
+import type { PathBoxHandle } from './pathBox';
 
 /** The dock tab id used to open this view. */
 export const FILES_TAB_ID = 'files';
@@ -240,6 +245,19 @@ interface AxleWithFiles {
 
 // ---- Module state (single instance inside its dock tab) ----
 let bodyEl: HTMLElement | null = null;
+
+/**
+ * The shared searchable path box mounted in the path row (src/pathBox.ts),
+ * in its EDITABLE-PATH variant: the box IS the directory field, and its in-box
+ * magnifier turns that same field into a file search.
+ */
+let pathBox: PathBoxHandle | null = null;
+
+/**
+ * The raw <input> of that box, resolved from its root. Kept as a separate
+ * handle because the path row still needs the element itself (invalid flash,
+ * value sync) and the box's root is the control, not the field.
+ */
 let pathInputEl: HTMLInputElement | null = null;
 
 /** The model whose working directory this view reflects (set by renderer). */
@@ -2394,8 +2412,13 @@ function showHint(text: string): void {
 /** Reflect a directory (or ssh:// label) in the editable path box. */
 function setDisplayedPath(value: string): void {
   displayedPath = value;
+  // The shared path box owns the field: setPath repaints the read-only line
+  // AND (for the editable variant) the field, and refuses to clobber a value
+  // the user is typing in.
+  if (pathBox) {
+    pathBox.setPath(value);
+  }
   if (pathInputEl) {
-    pathInputEl.value = value;
     pathInputEl.title = value;
   }
 }
@@ -3242,32 +3265,96 @@ export async function highlightFile(filePath: string): Promise<boolean> {
 }
 
 /**
+ * Turn the Files tab's path box into its file SEARCH (the Ctrl+P gesture while
+ * this tab is the one on screen).
+ *
+ * Returns FALSE when the box is not really painted - the tab is not the active
+ * dock tab, the dock is collapsed, or the card was never built - so the caller
+ * can fall through to the next Ctrl+P meaning instead of swallowing the
+ * shortcut for nothing.
+ */
+export function enterFilesTabSearch(): boolean {
+  if (!pathBox) return false;
+  const el = pathBox.el;
+  if (!el.isConnected) return false;
+  if (el.getClientRects().length === 0) return false;
+  pathBox.enterSearch();
+  return true;
+}
+
+/**
+ * Open a file picked out of a SEARCH RESULT, exactly like the row's own
+ * Edit/View action: an editable file opens in an editor tab of the view space,
+ * anything else in a read-only tab, and the entry is highlighted in the listing
+ * so the user can see where it lives.
+ *
+ * The highlight is best-effort: a match can sit outside the directory the tab
+ * currently shows (the search runs against the model's working directory), in
+ * which case there is nothing to reveal but the file still opens.
+ */
+export async function openFileAtPath(filePath: string): Promise<void> {
+  if (!filePath) return;
+  // AWAITED: the Files tab is revealed and the entry highlighted FIRST, and
+  // only then does the view space open the file - the same order as clicking
+  // the file in the listing by hand.
+  try {
+    await highlightFile(filePath);
+  } catch (e) {
+    console.error('[filesTab] highlight failed for the search result', filePath, e);
+  }
+
+  const cut = Math.max(filePath.lastIndexOf('/'), filePath.lastIndexOf('\\'));
+  const fileName = cut >= 0 ? filePath.slice(cut + 1) : filePath;
+  if (!fileName) return;
+
+  const remote = filePath.indexOf('ssh://') === 0;
+  const axle = getAxle();
+  const modelName = currentModelName ?? undefined;
+
+  // Editable first: a picked source file should open where it can be typed in,
+  // the way the row's Edit button does.
+  if (axle && typeof axle.canEditFile === 'function') {
+    try {
+      const verdict = await axle.canEditFile(filePath, modelName);
+      if (verdict && verdict.editable) {
+        await startEditFile(filePath, fileName, true, remote);
+        return;
+      }
+    } catch (e) {
+      console.error('[filesTab] canEditFile failed for the search result', filePath, e);
+    }
+  }
+
+  if (!axle || typeof axle.canViewFile !== 'function') return;
+  try {
+    const preview = await axle.canViewFile(filePath, modelName);
+    if (!preview || !preview.viewable) return;
+    const kind = (preview.kind || '') as 'image' | 'text' | '';
+    await startViewFile(filePath, fileName, true, kind);
+  } catch (e) {
+    console.error('[filesTab] canViewFile failed for the search result', filePath, e);
+  }
+}
+
+/**
  * Commit a user-typed path from the editable box: hand it to the renderer's
  * typed-path handler, which VERIFIES it and, only when valid, changes the
  * active model's working directory. On success the box keeps the typed value
  * (the renderer then refreshes the listing); on failure the box reverts to the
  * last shown directory and flashes an invalid state.
  */
-async function commitTypedPath(): Promise<void> {
-  if (!pathInputEl) return;
+async function commitTypedPath(typed: string): Promise<boolean> {
+  const value = (typed ?? '').trim();
 
-  const typed = pathInputEl.value.trim();
+  // Nothing typed, or unchanged from what is already shown: nothing to do.
+  if (!value || value === displayedPath) return true;
 
-  // Nothing typed, or unchanged from what is already shown: reset and stop.
-  if (!typed || typed === displayedPath) {
-    pathInputEl.value = displayedPath;
-    return;
-  }
-
-  if (!setDirHandler) {
-    // Renderer handler not registered yet: cannot verify/apply. Revert.
-    pathInputEl.value = displayedPath;
-    return;
-  }
+  // Renderer handler not registered yet: cannot verify/apply.
+  if (!setDirHandler) return false;
 
   let ok = false;
   try {
-    ok = await setDirHandler(typed);
+    ok = await setDirHandler(value);
   } catch (e) {
     console.error('[filesTab] change dir failed:', e);
     ok = false;
@@ -3276,16 +3363,9 @@ async function commitTypedPath(): Promise<void> {
   if (ok) {
     // The renderer reloads the listing (refreshFiles) and that will set the box
     // to the new directory; reflect it immediately for responsiveness too.
-    setDisplayedPath(typed);
-  } else {
-    // Verification failed: revert and flash an invalid state briefly.
-    const el = pathInputEl;
-    el.value = displayedPath;
-    el.classList.add('files-invalid');
-    window.setTimeout(() => {
-      if (pathInputEl === el) el.classList.remove('files-invalid');
-    }, 1200);
+    setDisplayedPath(value);
   }
+  return ok;
 }
 
 /**
@@ -3572,38 +3652,31 @@ export function buildFilesView(ctx: RightTabContext): RightTabInstance {
   pathRow.appendChild(changeDirBtn);
 
   // Editable current-dir box: the user can type a directory and press Enter.
-  // On Enter/blur the typed path is verified and (when valid) applied to the
-  // active model via the renderer-supplied handler (setFilesSetDirHandler).
-  const input = document.createElement('input');
-  input.type = 'text';
-  input.className = 'files-card-path';
-  input.placeholder = 'Type a directory path and press Enter';
-  input.spellcheck = false;
-  input.autocomplete = 'off';
-  input.title = '';
-
-  input.addEventListener('keydown', (e: KeyboardEvent) => {
-    if (e.key === 'Enter') {
-      e.preventDefault();
-      // Commit via the blur handler so there is a single code path.
-      input.blur();
-    } else if (e.key === 'Escape') {
-      e.preventDefault();
-      input.value = displayedPath;
-      input.blur();
-    }
+  //
+  // This is the SHARED searchable path box (src/pathBox.ts) in its
+  // EDITABLE-PATH variant, so the Files tab carries the SAME control the view
+  // space and the viewers mount: the field is the directory, and the magnifier
+  // pinned inside it on the right turns that very field into a FILE SEARCH.
+  // The box owns the key handling (Enter commits, Escape restores, the
+  // magnifier does not commit), and a picked match opens the file in the view
+  // space exactly like the row's own Edit/View action.
+  pathBox = buildPathBox({
+    path: displayedPath,
+    editablePath: true,
+    className: 'path-box-files',
+    // Search the directory the tab is SHOWING (local path or ssh:// label),
+    // which is what the user is looking at, not the model's default cwd.
+    searchBaseDir: () => displayedPath,
+    onPathCommit: (typed: string) => commitTypedPath(typed),
+    // openFileAtPath is a hoisted declaration in this module: a match picked
+    // from the box opens and highlights exactly like a row's Edit/View action.
+    onPick: (filePath: string) => openFileAtPath(filePath),
+    parent: pathRow
   });
-
-  input.addEventListener('blur', (ev: FocusEvent) => {
-    // When focus moves to the '...' button, let the chooser handle the change
-    // instead of committing the (possibly stale) typed text.
-    const related = ev.relatedTarget as Node | null;
-    if (related === changeDirBtn) return;
-    void commitTypedPath();
-  });
-
-  pathInputEl = input;
-  pathRow.appendChild(input);
+  pathInputEl = pathBox.el.querySelector('.path-box-input') as HTMLInputElement | null;
+  if (pathInputEl) {
+    pathInputEl.title = displayedPath;
+  }
 
   body.appendChild(pathRow);
   const refreshBtn = document.createElement('button');
@@ -3934,6 +4007,13 @@ export function buildFilesView(ctx: RightTabContext): RightTabInstance {
       clearDirTracking();
 
       bodyEl = null;
+      // The shared path box owns document-level listeners (the outside-click
+      // that leaves search mode), so it must be disposed rather than merely
+      // dropped with the DOM.
+      if (pathBox) {
+        pathBox.dispose();
+        pathBox = null;
+      }
       pathInputEl = null;
 
       // Drop the OS-clipboard focus probe so a closed tab leaves no listener

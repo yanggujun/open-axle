@@ -29,10 +29,15 @@ import {
   initRightWorkspace,
   handleRightWorkspaceResize,
   collapseRightWorkspace,
+  expandRightWorkspace,
+  isRightTabVisible,
   type RightWorkspaceApi,
 } from './rightWorkspace';
+// The Ctrl+P quick search popup shown on the main screen when neither the view
+// space nor the Files tab is expanded.
+import { openQuickSearch, isQuickSearchOpen } from './quickSearch';
 import { LOGS_TAB_ID, buildLogView } from './logView';
-import { FILES_TAB_ID, buildFilesView, refreshFiles, highlightFile, setFilesModelName, setFilesChangeDirHandler, setFilesSetDirHandler, setFilesInsertToChatHandler, setFilesCmdOpenHandler, getFilesHighlightedFolder } from './filesTab';
+import { FILES_TAB_ID, buildFilesView, refreshFiles, highlightFile, setFilesModelName, setFilesChangeDirHandler, setFilesSetDirHandler, setFilesInsertToChatHandler, setFilesCmdOpenHandler, getFilesHighlightedFolder, enterFilesTabSearch, openFileAtPath } from './filesTab';
 import { SESSIONS_TAB_ID, buildSessionsView, setSessionsModelName } from './sessionsTab';
 import { attachHoverTip, textTipRows } from './hoverTip';
 import {
@@ -40,7 +45,8 @@ import {
   closeViewSpace,
   destroyCmdTabs,
   openCmdViewSpace,
-  setViewSpaceWorkingDirProvider
+  setViewSpaceWorkingDirProvider,
+  enterViewSpaceSearch
 } from './viewSpace';
 import {
   createAttachmentState,
@@ -3837,6 +3843,67 @@ async function applyTypedDir(path: string): Promise<boolean> {
   return true;
 }
 
+/**
+ * Install the ONE application-wide Ctrl+P handler.
+ *
+ * Ctrl+P means 'find a file' everywhere in this application, and WHICH control
+ * performs the search depends on what is on screen:
+ *
+ *   1. the VIEW SPACE is expanded   -> the path box in its header
+ *   2. the FILES TAB is expanded    -> the path box in that tab's path row
+ *   3. neither is expanded          -> a search popup over the main screen
+ *
+ * The listener is installed ONCE and uses the CAPTURE phase, so Monaco (whose
+ * own key handling listens on its textarea) can never consume the shortcut
+ * first, and so the three cases are decided in exactly one place instead of
+ * each surface competing for the same key.
+ *
+ * A match picked in case 3 opens the Files tab (revealing the right dock when
+ * it is collapsed), highlights the entry, and opens the view space to edit it -
+ * the same result as picking the file in the Files tab itself.
+ */
+function installGlobalCtrlP(): void {
+  document.addEventListener('keydown', (ev: KeyboardEvent) => {
+    // Ctrl+P only - not Ctrl+Shift+P / Ctrl+Alt+P, which editors use for other
+    // commands. Meta is accepted so the gesture also works on macOS.
+    if (!(ev.ctrlKey || ev.metaKey) || ev.altKey || ev.shiftKey) return;
+    if (ev.key !== 'p' && ev.key !== 'P') return;
+
+    // The quick search popup owns the shortcut while it is open: a second
+    // Ctrl+P must not wipe the query the user is typing.
+    if (isQuickSearchOpen()) return;
+
+    // 1) The view space has the searchable path box in its header.
+    if (enterViewSpaceSearch()) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      return;
+    }
+
+    // 2) The Files tab has the same box in its path row - but only when that
+    //    tab is the one really on screen (visible dock, active tab).
+    if (isRightTabVisible(FILES_TAB_ID) && enterFilesTabSearch()) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      return;
+    }
+
+    // 3) Neither is expanded: pop the search box up over the main screen.
+    ev.preventDefault();
+    ev.stopPropagation();
+    openQuickSearch((filePath: string) => {
+      // The SAME order as doing it by hand: bring the Files tab up first (a
+      // collapsed dock must expand too - openRightTab alone early-returns when
+      // the Files tab is already the active one, which left the dock collapsed
+      // and the highlight invisible), then let the shared opener highlight the
+      // entry in that listing and open the view space on the file.
+      openRightTab(FILES_TAB_ID);
+      expandRightWorkspace();
+      void openFileAtPath(filePath);
+    });
+  }, true);
+}
+
 function setupRightWorkspace(): void {
   // Register the change-dir handler invoked by the Files tab's '...' button.
   // It operates on the model currently in focus (currentModelName).
@@ -3986,6 +4053,10 @@ async function init(): Promise<void> {
 
   // Bring up the pluggable right-side dock (Logs, Sessions and Files tabs).
   setupRightWorkspace();
+
+  // One application-wide Ctrl+P: view space / Files tab / quick search popup,
+  // decided by what is on screen.
+  installGlobalCtrlP();
 
   // Keep the right workspace at its current SHOW PERCENTAGE when the main
   // window is resized: recompute --right-width from the retained fraction.
