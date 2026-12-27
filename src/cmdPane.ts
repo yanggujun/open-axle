@@ -309,9 +309,61 @@ export function openCmdPane(options: CmdPaneOptions): CmdPaneHandle {
 
   const promptText = (): string => PROMPT_PATH_COLOR + shortCwd() + RESET + DIM + ' $' + RESET + ' ';
 
+  /** Visible width of the prompt in terminal cells (the SGR escapes take none). */
+  const promptWidth = (): number => shortCwd().length + ' $ '.length;
+
+  /**
+   * Columns available on one terminal row.
+   *
+   * Guarded so it is never 0: an UNSIZED terminal reports cols === 0 before
+   * the first fit, and every width calculation below divides by this.
+   */
+  const termCols = (): number => Math.max(1, term.cols || 80);
+
+  /**
+   * Terminal cell occupied by a caret `offset` visible characters into the
+   * edit line.
+   *
+   * The line is painted from column 0, so the character just before the caret
+   * lives on row floor((offset - 1) / cols). When the offset is an exact
+   * multiple of the width xterm has NOT wrapped yet: the last character filled
+   * the row and the cursor is parked on that row's LAST column with the wrap
+   * still pending, so the column clamps to cols - 1 instead of 0. Getting that
+   * right is what puts the caret on the correct cell of a full row.
+   */
+  const caretCell = (offset: number): { row: number; col: number } => {
+    const cols = termCols();
+    if (offset <= 0) {
+      return { row: 0, col: 0 };
+    }
+    const row = Math.floor((offset - 1) / cols);
+    const rem = offset % cols;
+    return { row, col: rem === 0 ? cols - 1 : rem };
+  };
+
+  /**
+   * Row of the edit line the terminal cursor is sitting on, counted from the
+   * FIRST row of that line.
+   *
+   * The prompt plus the buffer wraps once it is wider than the terminal, so the
+   * cursor ends up on a continuation row - and a repaint that only issues `\r`
+   * followed by `\x1b[K` clears just the row it is on, leaving the wrapped rows
+   * above it untouched. The line is then drawn a second time underneath the
+   * stale copy, which is the "first line appears twice on every keystroke"
+   * symptom.
+   *
+   * Every paint writes this (redrawLine and the echo fast path in insertText)
+   * and every path that abandons, wipes or re-measures the line resets it, so
+   * the value always describes what is actually on screen.
+   */
+  let paintedCaretRow = 0;
+
   const writePrompt = (): void => {
     if (disposed) return;
     term.write(promptText());
+    // A fresh prompt starts a fresh line: the cursor now sits on the prompt's
+    // own row, whatever the line before it left behind.
+    paintedCaretRow = caretCell(promptWidth()).row;
   };
 
   /**
@@ -340,7 +392,7 @@ export function openCmdPane(options: CmdPaneOptions): CmdPaneHandle {
     if (disposed) return;
     // The selection is drawn with reverse video (SGR 7 / 27) so the span that
     // Ctrl+C and Ctrl+X act on is visible. The escapes occupy no columns, so
-    // the caret is still measured from `input.length`.
+    // the caret is measured from the VISIBLE width of the line.
     const sel = selectionRange();
     const body = sel
       ? input.slice(0, sel.start) +
@@ -349,11 +401,40 @@ export function openCmdPane(options: CmdPaneOptions): CmdPaneHandle {
         '\x1b[27m' +
         input.slice(sel.end)
       : input;
-    term.write('\r\x1b[K' + promptText() + body);
-    const back = input.length - cursor;
-    if (back > 0) {
-      term.write('\x1b[' + back + 'D');
+
+    // Go back to the FIRST row of the line that is on screen, then erase from
+    // there DOWN. `\r` + `\x1b[K` only clears the row the cursor happens to sit
+    // on, so once the prompt and the buffer wrapped over several terminal rows
+    // the rows above kept their stale copy and the whole line was drawn again
+    // underneath on every keystroke - the line appeared twice per character.
+    if (paintedCaretRow > 0) {
+      term.write('\x1b[' + paintedCaretRow + 'A');
     }
+    term.write('\r\x1b[J' + promptText() + body);
+
+    // Row the cursor lands on after that write, measured from the VISIBLE width
+    // (prompt included) because the prompt is part of what wraps.
+    const endRow = caretCell(promptWidth() + input.length).row;
+    if (cursor === input.length) {
+      // Typing at the END of the line: leave the cursor where the write put it.
+      // Stepping it back by hand would drop xterm's pending-wrap state and make
+      // the next character jump to column 0 before the row is actually full.
+      paintedCaretRow = endRow;
+      return;
+    }
+
+    // The caret is INSIDE the line: move it up to its own row, then across to
+    // its column. A single `CSI n D` cannot do this once the line wraps, since
+    // it counts cells rather than rows.
+    const cell = caretCell(promptWidth() + cursor);
+    if (endRow > cell.row) {
+      term.write('\x1b[' + (endRow - cell.row) + 'A');
+    }
+    term.write('\r');
+    if (cell.col > 0) {
+      term.write('\x1b[' + cell.col + 'C');
+    }
+    paintedCaretRow = cell.row;
   };
 
   const updateBar = (): void => {
@@ -379,6 +460,9 @@ export function openCmdPane(options: CmdPaneOptions): CmdPaneHandle {
       input += text;
       cursor = input.length;
       term.write(text);
+      // The echo wrapped the line on its own, so the row the terminal cursor is
+      // sitting on has to follow - the next repaint walks back up from HERE.
+      paintedCaretRow = caretCell(promptWidth() + input.length).row;
       return;
     }
     input = input.slice(0, cursor) + text + input.slice(cursor);
@@ -519,6 +603,10 @@ export function openCmdPane(options: CmdPaneOptions): CmdPaneHandle {
       term.write(text);
       term.write('\r\n');
     }
+    // The listing left the cursor on a FRESH row (every row ended with \r\n),
+    // so the repaint below starts a new line instead of walking back over the
+    // candidates.
+    paintedCaretRow = 0;
     // redrawLine repaints the prompt AND the buffer, so the line under the
     // listing looks exactly as it did before the Tab.
     redrawLine();
@@ -608,6 +696,9 @@ export function openCmdPane(options: CmdPaneOptions): CmdPaneHandle {
     historyIndex = -1;
     draft = '';
     term.write('\r\n');
+    // The submitted line is behind us now: the cursor is on a fresh row, so the
+    // next repaint must not walk back up over the command that was just run.
+    paintedCaretRow = 0;
 
     if (line.trim() !== '') {
       if (history.length === 0 || history[history.length - 1] !== line) {
@@ -670,6 +761,9 @@ export function openCmdPane(options: CmdPaneOptions): CmdPaneHandle {
       case 'clear':
         // A `clear` built-in: wipe the screen the way a terminal would.
         term.write('\x1b[2J\x1b[H');
+        // The cursor is at the top-left now, so there is no painted line above
+        // it to walk back up over.
+        paintedCaretRow = 0;
         return;
 
       case 'cwd':
@@ -753,11 +847,17 @@ export function openCmdPane(options: CmdPaneOptions): CmdPaneHandle {
         selAnchor = null;
         historyIndex = -1;
         draft = '';
+        // The dropped line is behind us: the prompt below starts on a fresh row,
+        // so there is no painted line above it to walk back up over.
+        paintedCaretRow = 0;
         writePrompt();
         return;
 
       case '\u000c': // Ctrl+L: clear the screen and repaint the line at the top
         term.write('\x1b[2J\x1b[H');
+        // The screen is blank and the cursor is at the top-left, so the repaint
+        // below draws the line from scratch rather than over the old one.
+        paintedCaretRow = 0;
         redrawLine();
         return;
 
@@ -1181,7 +1281,13 @@ export function openCmdPane(options: CmdPaneOptions): CmdPaneHandle {
       fit.fit();
     } catch {
       // The terminal may not be measurable yet; the next resize retries.
+      return;
     }
+    // A resize changes how many columns a row holds, so the line on screen may
+    // have re-wrapped. Re-derive the row the cursor sits on from the new column
+    // count, or the next repaint would walk up the wrong number of rows and
+    // leave - or erase - text that does not belong to this line.
+    paintedCaretRow = caretCell(promptWidth() + cursor).row;
   };
 
   let observer: ResizeObserver | null = null;
