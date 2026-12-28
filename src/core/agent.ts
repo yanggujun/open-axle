@@ -678,6 +678,18 @@ export class AxleAgent {
       } else {
         result = new ExecutionResponse('Unrecognized response', '', false, true);
       }
+    } else if (textType === TextType.XML) {
+      // The response is a well-formed XML document rather than action JSON. The
+      // WHOLE string is logged so the offending payload can be inspected, and
+      // the model is asked to re-emit the same content as action JSON.
+      logger.log(`[${this.name}]: XML response received instead of JSON. attempt = ${attempt}. XML:\n${response}`);
+      if (attempt < 3) {
+        const retryPrompt = 'Please regenerate previous response in action JSON';
+        result = new ExecutionResponse('', retryPrompt, true, false);
+        attempt += 1;
+      } else {
+        result = new ExecutionResponse('Unrecognized response', '', false, true);
+      }
     } else if (textType === TextType.JSON || textType == TextType.TRAILING_JSON) {
       result = await this.execute(payload, msgId) as ExecutionResponse | string;
       // A sequential result is handed back to the LLM to decide what to do

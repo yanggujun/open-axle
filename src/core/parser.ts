@@ -1,9 +1,12 @@
+import { DOMParser } from '@xmldom/xmldom';
+
 export enum TextType {
   JSON = 1,
   TRAILING_JSON = 2,
   TRUNCATED_JSON = 3,
   MALFORMATED_JSON = 4,
-  TEXT = 5
+  TEXT = 5,
+  XML = 6
 }
 
 export class InvalidFormatError extends Error {
@@ -77,7 +80,73 @@ export class JsonParser {
     return this.textType;
   }
 
+  /**
+   * True only when the ENTIRE string is a well-formed XML document and its
+   * first non-empty character is '<'. Anything else (plain text, JSON, a
+   * fragment with trailing prose) returns false and follows the normal JSON
+   * pipeline. Errors reported by the parser, a missing documentElement, a
+   * 'parsererror' root and stray non-whitespace text outside the single root
+   * element all disqualify the string.
+   */
+  private _isXmlDocument(text: string): boolean {
+    if (!text) {
+      return false;
+    }
+    const first = text.trimStart().charAt(0);
+    if (first !== '<') {
+      return false;
+    }
+    const errors: string[] = [];
+    const onError = (level: string, message: string): void => {
+      // Warnings are tolerated; errors and fatal errors invalidate the document.
+      if (level !== 'warning') {
+        errors.push(`${level}: ${message}`);
+      }
+    };
+    let doc: any;
+    try {
+      // @xmldom/xmldom 0.9 replaced the old `errorHandler` option with `onError`.
+      const parser = new DOMParser({ onError });
+      doc = parser.parseFromString(text, 'text/xml');
+    } catch (error) {
+      return false;
+    }
+    if (errors.length > 0) {
+      return false;
+    }
+    if (!doc || !doc.documentElement) {
+      return false;
+    }
+    if (doc.documentElement.nodeName === 'parsererror') {
+      return false;
+    }
+    // Exactly one root element, and nothing but whitespace around it.
+    const children = doc.childNodes;
+    let rootCount = 0;
+    for (let i = 0; i < children.length; i++) {
+      const node = children[i];
+      if (node.nodeType === 1) {
+        rootCount += 1;
+      } else if (node.nodeType === 3 && `${node.nodeValue}`.trim().length > 0) {
+        return false;
+      }
+    }
+    return rootCount === 1;
+  }
+
   public parse(json: string): any {
+    // XML is checked BEFORE the JSON walk: a response whose first non-empty
+    // character is '<' is validated as a whole XML document, and a valid one is
+    // reported as TextType.XML so the agent can ask the model to re-emit it as
+    // action JSON instead of failing the JSON parser.
+    if (this._isXmlDocument(json)) {
+      this.json = json;
+      this.len = this.json.length;
+      this.startPos = 0;
+      this.pos = this.len;
+      this.textType = TextType.XML;
+      return;
+    }
     this.json = this._stripFence(json);
     this.len = this.json.length;
     if (this.len < 1) {

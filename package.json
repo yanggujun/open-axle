@@ -116,9 +116,10 @@
     "typescript": "5.7"
   },
   "dependencies": {
+    "@sap/hana-client": "^2.30.27",
+    "@xmldom/xmldom": "^0.9.12",
     "@xterm/addon-fit": "^0.10.0",
     "@xterm/xterm": "^5.5.0",
-    "@sap/hana-client": "^2.30.27",
     "chrome-remote-interface": "^0.34.0",
     "diff": "^9.0.0",
     "electron": "^44.5.1",
