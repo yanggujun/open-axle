@@ -2038,13 +2038,17 @@
 }
 
 /* Matches dropdown: anchored to the box, drawn OVER whatever sits below it.
-   `left/right: 0` (not a fixed width) so it follows the box on every surface,
-   including the narrow header variant. */
+   It is at least as wide as the box (`min-width: 100%`) and grows to fit the
+   longest file NAME (`width: max-content`), so a hit's name is NEVER cut off;
+   the 90vw cap only keeps a freakishly long name from spanning the window. */
 .path-box-results {
   position: absolute;
   top: 100%;
   left: 0;
-  right: 0;
+  right: auto;
+  min-width: 100%;
+  width: max-content;
+  max-width: 90vw;
   z-index: 20;
   max-height: 240px;
   margin-top: 2px;
@@ -2055,6 +2059,15 @@
   border: 1px solid #444;
   border-radius: 4px;
   box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
+}
+
+/* The Files tab lives in the right dock, flush against the window's right edge,
+   so its dropdown has to grow LEFTWARDS: `right: 0` keeps the box's right edge
+   as the anchor and the extra width is taken from the space to its left (the
+   editor area), which is what lets a long file name stay fully readable. */
+.path-box.path-box-files .path-box-results {
+  left: auto;
+  right: 0;
 }
 
 /* One match, on ONE line: the file NAME first, then its DIRECTORY dimmed after
@@ -2071,7 +2084,9 @@
   gap: 8px;
   padding: 3px 8px;
   cursor: pointer;
-  overflow: hidden;
+  /* No clipping: the NAME is never cut, the dropdown is sized to hold it, and
+     only the directory span below truncates itself. */
+  overflow: visible;
 }
 
 .path-box-result:hover {
@@ -2082,29 +2097,29 @@
   background-color: #094771;
 }
 
-/* The file name: kept as wide as it needs to be, then allowed to shrink and
-   ellipsise. `flex: 0 1 auto` (not `1 1 auto`) means it only gives up width
-   when the row is genuinely too narrow, so a short name is never squeezed by a
-   long directory beside it. Its 16px line box sets the row height. */
+/* The file name: the ONE part of the row that never gives up width. `flex: 0 0
+   auto` cannot shrink, and no overflow/ellipsis rule is declared, so a long name
+   is drawn in full and the dropdown grows around it - the row's own text is the
+   content that sets `width: max-content` above. Its 16px line box sets the row
+   height. */
 .path-box-result-name {
-  flex: 0 1 auto;
-  min-width: 0;
+  flex: 0 0 auto;
   font-size: 12px;
   line-height: 16px;
   color: #ccc;
-  overflow: hidden;
-  text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-/* The directory, on the SAME line, to the right of the name. It takes the
-   remaining width (`flex: 1 1 auto`) and truncates from the LEFT - the `rtl`
-   trick below - so the END of a long path stays visible, which is the part that
-   identifies it. `line-height` matches the name's 16px so baseline alignment
+/* The directory, on the SAME line, to the right of the name. It is the
+   FLEXIBLE part (`flex: 1 1 auto` with `min-width: 0`) and the only thing that
+   truncates: the `rtl` trick below keeps the END of a long path visible, and
+   the 40ch cap stops an absurdly deep path from bloating the dropdown past the
+   name's own width. `line-height` matches the name's 16px so baseline alignment
    cannot make the row taller than one line. */
 .path-box-result-dir {
   flex: 1 1 auto;
   min-width: 0;
+  max-width: 40ch;
   font-size: 11px;
   line-height: 16px;
   color: #808080;
@@ -2146,6 +2161,21 @@
      directory" button beside it in the path row. */
   height: auto;
   align-self: stretch;
+}
+
+/* The Files tab's dropdown has to be free to extend past the dock: its row of
+   matches is as wide as the longest file NAME (see .path-box-results), which is
+   routinely wider than the dock itself. Every ancestor between the box and the
+   window declares `overflow: hidden` to keep the listing inside the dock, so
+   that chain is relaxed WHILE A DROPDOWN IS OPEN - `:has()` makes the unclipping
+   follow the -.hidden toggle on .path-box-results, so nothing changes when no
+   search is running and the list still scrolls (`overflow-y: auto` on
+   .files-card-list), only the horizontal cut disappears. */
+.files-card:has(.path-box-results:not(.hidden)),
+.files-card-body:has(.path-box-results:not(.hidden)),
+.right-panel:has(.path-box-results:not(.hidden)),
+.right-panels:has(.path-box-results:not(.hidden)) {
+  overflow: visible;
 }
 
 /* A typed path was rejected (verification failed): flash the box red, mirroring
