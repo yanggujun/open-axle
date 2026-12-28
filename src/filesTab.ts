@@ -672,18 +672,35 @@ function restoreSelectedRow(row: HTMLElement, key: string, entry: SelectedEntry)
 }
 
 /**
- * Scroll `row` into the listing's viewport, but only when it is not already
- * fully visible, so a row that happens to be on screen does not jump.
+ * Scroll `row` to the MIDDLE of the listing's viewport.
+ *
+ * Centering (instead of block: 'nearest') is what keeps the highlighted entry
+ * visible in a long listing: 'nearest' parks the row against the edge of the
+ * scroll box, where it is easy to miss and can be clipped by the dock. A row
+ * can be nested inside the .files-children of its expanded folders, so the
+ * position is measured with rects rather than offsetTop.
  */
 function scrollRowIntoView(row: HTMLElement): void {
+  const scroller =
+    (row.closest('.files-card-list') as HTMLElement | null) || bodyEl || null;
+  if (scroller) {
+    const box = scroller.getBoundingClientRect();
+    const rect = row.getBoundingClientRect();
+    if (box.height > 0 && rect.height > 0) {
+      // Scroll so the row's middle lands on the box's middle. A row that is
+      // already centered yields a delta of 0 and the list does not jump.
+      const delta = rect.top - box.top - (box.height - rect.height) / 2;
+      scroller.scrollTop = Math.max(0, Math.round(scroller.scrollTop + delta));
+      return;
+    }
+  }
+  // Fallback when the container cannot be measured (detached row, old engine).
   if (typeof row.scrollIntoView !== 'function') {
     return;
   }
   try {
-    row.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    row.scrollIntoView({ block: 'center', inline: 'nearest' });
   } catch {
-    // A very old engine rejects the options object: fall back to the plain
-    // form rather than losing the reveal entirely.
     row.scrollIntoView();
   }
 }
@@ -3260,6 +3277,14 @@ export async function highlightFile(filePath: string): Promise<boolean> {
   if (pendingScrollKey === key) {
     pendingScrollKey = null;
     return false;
+  }
+
+  // The row was centered while it was being built, but folders are listed
+  // asynchronously, so rows of an earlier sibling folder can still be inserted
+  // ABOVE it afterwards and push it off-center. Center it once more now that
+  // the tree has settled; a row already in the middle does not move.
+  if (selectedRowEl) {
+    scrollRowIntoView(selectedRowEl);
   }
   return true;
 }
