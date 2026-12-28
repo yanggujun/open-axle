@@ -2256,6 +2256,28 @@ function updatePathBox(): void {
 }
 
 /**
+ * Highlight the entry of a match picked in a path box inside the Files tab's
+ * listing, or null when no host can do it.
+ *
+ * The Files tab owns the highlight, but this module must not import it (src/
+ * filesTab.ts already imports this one, so the dependency graph would become
+ * cyclic). The concrete opener is therefore injected by src/renderer.ts, which
+ * imports both modules, and the hook keeps a match picked here behaving exactly
+ * like one picked from the Files tab: the file opens AND its row is highlighted.
+ */
+let searchResultHighlight: ((filePath: string) => void) | null = null;
+
+/**
+ * Register the action that highlights a picked search result in the Files tab.
+ *
+ * Called once by src/renderer.ts. Passing null clears it, which leaves the
+ * picker opening files without any listing highlight.
+ */
+export function setViewSpaceSearchResultHighlight(handler: ((filePath: string) => void) | null): void {
+  searchResultHighlight = handler;
+}
+
+/**
  * Open a match picked in a path box, in the view space.
  *
  * The file is read through the channels that already guard reads (readFileRaw
@@ -2271,6 +2293,19 @@ function updatePathBox(): void {
  * ever importing a host that imports it back.
  */
 async function openSearchResult(filePath: string): Promise<void> {
+  // Highlight the entry FIRST, exactly like picking it in the Files tab does:
+  // the listing marks the row and scrolls it into view, so the match the user
+  // searched for stays visible there while the file opens here. Best-effort -
+  // a path outside the directory the tab shows simply has nothing to reveal,
+  // and the file must still open.
+  if (searchResultHighlight) {
+    try {
+      searchResultHighlight(filePath);
+    } catch (e) {
+      console.error('[viewSpace] highlight failed for the search result', filePath, e);
+    }
+  }
+
   const bridge = getBridge();
   if (!bridge) return;
 

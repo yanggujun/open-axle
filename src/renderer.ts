@@ -46,7 +46,8 @@ import {
   destroyCmdTabs,
   openCmdViewSpace,
   setViewSpaceWorkingDirProvider,
-  enterViewSpaceSearch
+  enterViewSpaceSearch,
+  setViewSpaceSearchResultHighlight
 } from './viewSpace';
 import {
   createAttachmentState,
@@ -3908,6 +3909,19 @@ function setupRightWorkspace(): void {
   // Register the change-dir handler invoked by the Files tab's '...' button.
   // It operates on the model currently in focus (currentModelName).
   setFilesChangeDirHandler(() => { void changeActiveDir(); });
+
+  // A file picked out of a SEARCH RESULT must highlight its row in the Files
+  // tab, no matter WHICH path box did the picking: the quick search popup
+  // already does it (openFileAtPath), and the path boxes in the view space, the
+  // code editor and the image preview all end up in the one shared opener
+  // (openSearchResult in src/viewSpace.ts). That module cannot import the Files
+  // tab (src/filesTab.ts already imports it), so the highlighter is injected
+  // here, where both sides are visible. Without this the highlight only landed
+  // on the FIRST match - the one opened before the view space had a path box to
+  // search from - and every later pick opened the file with nothing selected.
+  setViewSpaceSearchResultHighlight((filePath: string) => {
+    void highlightFile(filePath);
+  });
 
   // Register the typed-path handler invoked by the Files tab's editable path
   // box; it verifies the typed directory and applies it to the active model.
