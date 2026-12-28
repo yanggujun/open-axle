@@ -114,6 +114,19 @@ interface ViewSpaceBridge {
     filePath: string,
     modelName?: string
   ): Promise<{ ok: boolean; base64?: string; mimeType?: string; error?: string; }>;
+  /**
+   * Persist an edited buffer back to disk.
+   *
+   * OPTIONAL and only reached by an EDITABLY-opened tab (a .txt picked out of
+   * the path box search) - every other text tab here is view-only and carries
+   * no save callback at all. A bridge that does not offer it simply leaves the
+   * tab unable to save, which is the pre-existing behaviour.
+   */
+  writeFileRaw?(
+    filePath: string,
+    content: string,
+    modelName?: string
+  ): Promise<{ ok: boolean; error?: string; }>;
 }
 
 /** Read the bridge (it may be undefined during early startup). */
@@ -236,6 +249,24 @@ const RASTER_IMAGE_EXTENSIONS = new Set<string>([
  */
 const PICTURE_ONLY_IMAGE_EXTENSIONS = new Set<string>(['.svg']);
 
+/**
+ * Extensions this area shows in VIEW mode instead of the editor.
+ *
+ * There is NO view mode for code: a `.ts`, `.json`, `.yaml` or a Makefile has
+ * nothing to preview, so a read-only Monaco tab over it only gets in the way -
+ * it can be scrolled and selected, but not corrected. Those files open straight
+ * in EDIT mode, the way the Files tab's own row action does (it offers a View
+ * button only for images, html and markdown - see the viewAllowed test in
+ * src/filesTab.ts).
+ *
+ * What is left is exactly the markup whose point is to be LOOKED at: SVG
+ * pictures, HTML pages and markdown documents. A path outside this set is
+ * editable.
+ */
+const VIEW_ONLY_EXTENSIONS = new Set<string>([
+  '.svg', '.html', '.htm', '.md', '.markdown'
+]);
+
 /** Either path separator, so Windows and POSIX paths both work. */
 const PATH_SEPARATOR = /[\\/]/;
 
@@ -300,6 +331,20 @@ export function isTextFilePath(filePath: string): boolean {
 export function isMarkdownFilePath(filePath: string): boolean {
   const ext = extensionOf(filePath);
   return ext === '.md' || ext === '.markdown';
+}
+
+/**
+ * True when this area should show the file in VIEW mode (a read-only tab)
+ * rather than opening it in the editor.
+ *
+ * ONLY markup qualifies - svg, html, md (see VIEW_ONLY_EXTENSIONS). A code
+ * file is never view-only here: it has nothing to preview, so a read-only tab
+ * over it could be read but not corrected. Both openers in the application ask
+ * THIS helper (this module's search opener and the Files tab's View action), so
+ * the rule has one home.
+ */
+export function isViewOnlyTextFilePath(filePath: string): boolean {
+  return VIEW_ONLY_EXTENSIONS.has(extensionOf(filePath));
 }
 
 /**
@@ -2282,9 +2327,13 @@ export function setViewSpaceSearchResultHighlight(handler: ((filePath: string) =
  *
  * The file is read through the channels that already guard reads (readFileRaw
  * for text, readImageFile for images) and then mounted exactly the way the
- * 'Files' tab mounts a file, so a match behaves like any other View request: a
- * text file opens in a VIEW-ONLY tab, an image in an image tab, and the modal
- * dialogs remain the fallback if this area declines the request.
+ * 'Files' tab mounts a file, so a match behaves like any other View request.
+ *
+ * VIEW MODE IS FOR MARKUP ONLY: an svg / html / md match opens a read-only text
+ * tab, because those files are meant to be LOOKED at. Every other text file -
+ * code, json, yaml, a Makefile - opens straight in an EDIT tab (there is no
+ * view mode for code), an image in an image tab, and the modal dialogs remain
+ * the fallback if this area declines the request.
  *
  * This is the ONE opener for every path box in the application: it is handed to
  * setPathBoxOpenHandler at module scope, so a match picked in the code editor's
@@ -2309,8 +2358,23 @@ async function openSearchResult(filePath: string): Promise<void> {
   const bridge = getBridge();
   if (!bridge) return;
 
-  // Already open: just bring that tab to the front.
-  const existing = tabs.find((t) => t.filePath === filePath);
+  // VIEW MODE IS FOR MARKUP ONLY. A code file (.ts, .json, Makefile, ...) has
+  // nothing to preview, so a read-only tab over it can be read but never
+  // corrected - it opens EDITABLE, like the Files tab's row action does. Only
+  // the markup set in VIEW_ONLY_EXTENSIONS (svg / html / md) is view-only.
+  //
+  // The early return below is MODE-AWARE for that reason: an existing
+  // READ-ONLY tab of the same path must not swallow a request that wants an
+  // edit tab, or the user would land in exactly the view-only tab this is
+  // meant to avoid. Only a tab already in the mode this file should get counts
+  // as 'already open'; otherwise we fall through and openInViewSpace mounts
+  // (or focuses) the right one.
+  const viewOnlyTab = isViewOnlyTextFilePath(filePath);
+  const existing = tabs.find(
+    (t) =>
+      t.filePath === filePath &&
+      (viewOnlyTab ? t.key.startsWith('text|v|') : !t.key.startsWith('text|v|'))
+  );
   if (existing) {
     show();
     activate(existing.key);
@@ -2349,6 +2413,9 @@ async function openSearchResult(filePath: string): Promise<void> {
   const raster = isRasterImagePath(filePath);
   const textRoute = verdict ? !raster : isTextFilePath(filePath);
 
+  // The tab's mode follows viewOnlyTab (see above): markup is view-only,
+  // everything else - code included - is editable.
+
   // TEXT first: a file that is both (an SVG) opens as XML text, matching the
   // text route the 'Files' tab takes for an Edit request.
   if (textRoute && typeof bridge.readFileRaw === 'function') {
@@ -2358,13 +2425,22 @@ async function openSearchResult(filePath: string): Promise<void> {
         window.alert((read && read.error) || 'Unable to read this file.');
         return;
       }
+      // An EDITABLE tab needs a way to persist: without this callback Monaco
+      // would let the user type and then offer no Save, and the tab would ask
+      // to discard edits that could never be written. The bridge may not expose
+      // the write channel (older preload); in that case no callback is supplied
+      // and the editor simply opens without saving, like a view-only one.
+      const save = !viewOnlyTab && typeof bridge.writeFileRaw === 'function'
+        ? async (text: string) => await bridge.writeFileRaw!(filePath, text)
+        : undefined;
       if (
         openInViewSpace({
           filePath,
           fileName,
           kind: 'text',
           content: read.content,
-          readOnly: true
+          readOnly: viewOnlyTab,
+          save
         })
       ) {
         return;
@@ -2373,7 +2449,8 @@ async function openSearchResult(filePath: string): Promise<void> {
         fileName,
         filePath,
         content: read.content,
-        readOnly: true
+        readOnly: viewOnlyTab,
+        save
       });
     } catch (e) {
       console.error('[viewSpace] Failed to open the search result', filePath, e);

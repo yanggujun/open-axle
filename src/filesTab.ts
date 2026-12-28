@@ -68,7 +68,7 @@ import { FILES_IMAGE_DRAG_MIME, isImageFileName } from './attachment';
 // unlisted or absent extension (Makefile, .gitignore, README, ...) and sent it
 // to a modal dialog. isMarkdownFilePath still gates the RENDERED-markdown
 // preview, which only .md/.markdown may use.
-import { openInViewSpace, isMarkdownFilePath } from './viewSpace';
+import { openInViewSpace, isMarkdownFilePath, isViewOnlyTextFilePath } from './viewSpace';
 import { showGitView } from './gitView';
 import { openHtmlPreview } from './htmlPreview';
 // The shared searchable path box (src/pathBox.ts). The Files tab mounts the
@@ -1831,10 +1831,12 @@ async function startViewFile(
         return;
       }
 
-      // Default destination: a VIEW-ONLY tab in the view space. readOnly keeps
-      // the same guarantees as the modal editor (no Save button, no edits, no
-      // discard prompt), because openFileEditor is asked for a view-only
-      // instance either way. A declined request falls back to the modal below.
+      // VIEW MODE IS FOR MARKUP ONLY (svg / html / md - see
+      // isViewOnlyTextFilePath in src/viewSpace.ts). A code file has nothing to
+      // preview, so it opens EDITABLE here: a read-only Monaco tab over a .ts
+      // can be scrolled but never corrected. readOnly keeps the view-only
+      // guarantees (no Save button, no edits, no discard prompt) for the markup
+      // that really is view-only. A declined request falls back to the modal.
       //
       // The view space is asked FIRST and unconditionally, exactly like the
       // 'Edit' path in startEditFile: a text file has already passed the
@@ -1848,13 +1850,23 @@ async function startViewFile(
       // area is missing or refuses the requested kind (a raster image is
       // refused for 'text'), and that remains the ONLY cue for the fallback
       // below, so a genuinely unrenderable file still reaches the modal.
+      const viewOnly = isViewOnlyTextFilePath(filePath);
+      // An EDITABLE tab (a code file, which has no view mode) must be able to
+      // persist, so it gets the same write channel startEditFile uses. A
+      // view-only markup tab gets none: the editor then renders no Save button
+      // and refuses edits, exactly as before.
+      const save =
+        !viewOnly && typeof axle.writeFileRaw === 'function'
+          ? async (text: string) => await axle.writeFileRaw!(filePath, text, modelName)
+          : undefined;
       if (
         openInViewSpace({
           filePath,
           fileName,
           kind: 'text',
           content: read.content,
-          readOnly: true
+          readOnly: viewOnly,
+          save: viewOnly ? undefined : save
         })
       ) {
         return;
@@ -1864,7 +1876,8 @@ async function startViewFile(
         fileName,
         filePath,
         content: read.content,
-        readOnly: true
+        readOnly: viewOnly,
+        save: viewOnly ? undefined : save
       });
     } catch (e) {
       console.error('[filesTab] Failed to view the text file', filePath, e);
