@@ -21,7 +21,7 @@ import { buildSshCacheKey, buildSshConnectConfig, getSshConn, sshExec, SshTarget
 import { findFiles, matchesNamePattern } from './common/find';
 // The .gitignore engine behind that search: generated output (node_modules/,
 // dist/, .webpack/ ...) is excluded so the box only offers real project files.
-import { createGitIgnoreFilter } from './common/gitignore';
+import { createContentGitIgnoreFilter, createGitIgnoreFilter } from './common/gitignore';
 import { execFile } from 'child_process';
 import * as http from 'http';
 import * as https from 'https';
@@ -3825,94 +3825,200 @@ function registerIpc(): void {
           return { ok: false, error: resolved.error || 'Unknown remote server' };
         }
         const dir = parsed.path || '.';
-        // A glob and a plain word both mean "this text is part of the file
-        // name"; only a genuine regular expression goes to -iregex, wrapped so
-        // it stays UNANCHORED (a bare 'view' must still match
-        // '/src/viewSpace.ts', which default -regex anchoring would refuse).
-        const findCmd = kind === 'regex'
-          ? 'find ' + quoteShellWord(dir) +
-            ' -type f -regextype posix-extended -iregex ' + quoteShellWord('.*' + text + '.*')
-          : 'find ' + quoteShellWord(dir) + ' -type f -iname ' + quoteShellWord('*' + text + '*');
-
+        // Every record of the remote listing is a NUL-terminated token, so file
+        // names with spaces or newlines survive the trip untouched:
+        //
+        //   AXLE_ROOT <path>           absolute path of the search root (pwd -P)
+        //   AXLE_GIT                   this directory is inside a repository; the
+        //                              tokens that follow are its `git ls-files`
+        //                              entries (every .gitignore already applied)
+        //   AXLE_IGNORE <text>         the root working directory's .gitignore
+        //   AXLE_SUB_IGNORE <dir> <text>
+        //                              the .gitignore of one IMMEDIATE secondary
+        //                              directory that is a git repository
+        //   AXLE_FILES                 the plain find listing that follows
+        //
+        // The non-repository case (a workspace holding several projects) cannot
+        // lean on git for the whole tree: it asks for the root's .gitignore plus
+        // the .gitignore of every secondary directory that IS a git repository
+        // (the same immediate-child '.git' probe remoteGitScan and gitView use)
+        // and the find listing is filtered HERE with the shared engine, so the
+        // local and the remote search end up agreeing on every pattern.
+        const MARK_ROOT = 'AXLE_ROOT';
         const MARK_GIT = 'AXLE_GIT';
-        const MARK_FALLBACK = 'AXLE_NOGIT';
-        const MARK_MISSING = 'AXLE_MISSING_DIR';
+        const MARK_IGNORE = 'AXLE_IGNORE';
+        const MARK_SUB_IGNORE = 'AXLE_SUB_IGNORE';
+        const MARK_FILES = 'AXLE_FILES';
+        const MARK_MISSING = 'AXLE_MISSING';
 
         // cd first so a missing directory is reported (as before) instead of
-        // silently producing an empty list; git's -z output is NUL separated so
-        // file names with spaces or newlines survive the trip.
-        const remoteCmd =
-          'cd ' + quoteShellWord(dir) +
-          ' 2>/dev/null || { echo ' + MARK_MISSING + '; exit 0; }; ' +
-          'if git rev-parse --show-toplevel >/dev/null 2>&1; then ' +
-            'echo ' + MARK_GIT + '; ' +
-            'git ls-files --cached --others --exclude-standard -z; ' +
-          'else ' +
-            'echo ' + MARK_FALLBACK + '; ' + findCmd + '; ' +
-          'fi';
+        // silently producing an empty list. printf's \0 is what keeps the
+        // record boundaries unambiguous, and -print0 does the same for paths.
+        // A printf format that ends in a NUL byte, quoted for the shell: an
+        // unquoted \0 would have its backslash eaten by the parser, and the
+        // separator would come out as the letter '0' instead of a NUL.
+        const nulFormat = (text: string): string => quoteShellWord(text + '\\0');
+
+        const remoteCmd = [
+          'cd ' + quoteShellWord(dir) + ' 2>/dev/null || { printf ' + nulFormat(MARK_MISSING) + '; exit 0; }',
+          'printf ' + quoteShellWord(MARK_ROOT + '\\0%s\\0') + ' "$(pwd -P)"',
+          'if git rev-parse --show-toplevel >/dev/null 2>&1; then',
+            'printf ' + nulFormat(MARK_GIT) + ';',
+            'git ls-files --cached --others --exclude-standard -z;',
+            'exit 0;',
+          'fi',
+          'printf ' + nulFormat(MARK_IGNORE) + ';',
+          'if [ -f .gitignore ]; then cat .gitignore; fi;',
+          "printf '\\0';",
+          'find . -mindepth 2 -maxdepth 2 -name .git 2>/dev/null | while IFS= read -r gitmark; do',
+            'sub="${gitmark#./}";',
+            'sub="${sub%/.git}";',
+            'if [ -z "$sub" ]; then continue; fi;',
+            'case "$sub" in */*) continue ;; esac;',
+            'if [ -f "$sub/.gitignore" ]; then',
+              'printf ' + quoteShellWord(MARK_SUB_IGNORE + '\\0%s\\0') + ' "$sub";',
+              'cat "$sub/.gitignore";',
+              "printf '\\0';",
+            'fi;',
+          'done;',
+          'printf ' + nulFormat(MARK_FILES) + ';',
+          'find . -type f -print0',
+        ].join(' ');
 
         const stdout = await sshExec(resolved.target, remoteCmd);
         const prefix = 'ssh://' + parsed.serverName;
-        // The remote cwd is NOT the search base, so a relative hit is joined to
-        // `dir` - the old code glued it to a bare '/' and produced paths that
-        // did not exist. git ls-files reports paths relative to the cwd for the
-        // very same reason.
-        const baseDir = (parsed.path || '').replace(/\/+$/, '');
-        const rootPart = baseDir.charAt(0) === '/' ? baseDir : '/' + baseDir;
 
-        const markerEnd = stdout.indexOf('\n');
-        const marker = (markerEnd === -1 ? stdout : stdout.slice(0, markerEnd)).trim();
-        const body = markerEnd === -1 ? '' : stdout.slice(markerEnd + 1);
+        /** Join a posix directory and a relative path with exactly one '/'. */
+        const joinPosix = (base: string, rel: string): string => {
+          const left = base.replace(/\/+$/, '');
+          const right = rel.replace(/^\.\//, '').replace(/^\/+/, '');
+          if (!left) {
+            return '/' + right;
+          }
+          if (!right) {
+            return left;
+          }
+          return left + '/' + right;
+        };
 
-        if (marker === MARK_MISSING) {
+        const tokens = stdout.split('\0');
+        let rootAbs = '';
+        let missing = false;
+        let gitMode = false;
+        const gitEntries: string[] = [];
+        const ignoreSources: { dir: string; content: string }[] = [];
+        const findEntries: string[] = [];
+
+        let index = 0;
+        while (index < tokens.length) {
+          const token = tokens[index];
+          if (token === MARK_MISSING) {
+            missing = true;
+            break;
+          }
+          if (token === MARK_ROOT) {
+            rootAbs = tokens[index + 1] || '';
+            index += 2;
+            continue;
+          }
+          if (token === MARK_GIT) {
+            gitMode = true;
+            for (let i = index + 1; i < tokens.length; i++) {
+              if (tokens[i]) {
+                gitEntries.push(tokens[i]);
+              }
+            }
+            break;
+          }
+          if (token === MARK_IGNORE) {
+            const content = tokens[index + 1] || '';
+            if (content) {
+              ignoreSources.push({ dir: rootAbs, content: content });
+            }
+            index += 2;
+            continue;
+          }
+          if (token === MARK_SUB_IGNORE) {
+            const sub = tokens[index + 1] || '';
+            const content = tokens[index + 2] || '';
+            if (sub && content) {
+              ignoreSources.push({ dir: joinPosix(rootAbs, sub), content: content });
+            }
+            index += 3;
+            continue;
+          }
+          if (token === MARK_FILES) {
+            for (let i = index + 1; i < tokens.length; i++) {
+              if (tokens[i]) {
+                findEntries.push(tokens[i]);
+              }
+            }
+            break;
+          }
+          index++;
+        }
+
+        if (missing) {
           return {
             ok: false,
             error: 'Cannot search ' + parsed.path + ' on ' + parsed.serverName +
               ': the directory is missing or unreadable.'
           };
         }
+        if (!rootAbs) {
+          // pwd -P failed for some reason: fall back to the requested path.
+          const baseDir = (parsed.path || '').replace(/\/+$/, '');
+          rootAbs = baseDir.charAt(0) === '/' ? baseDir : '/' + baseDir;
+        }
+
+        // One matcher shape for both listings: a basename glob/substring, or an
+        // UNANCHORED case-insensitive regex over the remote path, exactly as
+        // the local engine applies them.
+        let regex: RegExp | null = null;
+        if (kind === 'regex') {
+          try {
+            regex = new RegExp(text, 'i');
+          } catch (err) {
+            regex = null;
+          }
+        }
+        const matchesQuery = (remotePath: string): boolean => {
+          if (kind === 'glob' || kind === 'substring') {
+            return matchesNamePattern(path.posix.basename(remotePath), text, kind, true);
+          }
+          if (regex) {
+            return regex.test(remotePath);
+          }
+          return false;
+        };
 
         const found: string[] = [];
-
-        if (marker === MARK_GIT) {
+        if (gitMode) {
           // The git listing: paths are already filtered by .gitignore, so only
-          // the query match is left to apply - basename glob/substring, or an
-          // unanchored case-insensitive regex over the remote path, exactly as
-          // the local engine does.
-          let regex: RegExp | null = null;
-          if (kind === 'regex') {
-            try {
-              regex = new RegExp(text, 'i');
-            } catch (err) {
-              regex = null;
-            }
-          }
-          const chunks = body.split('\0');
-          for (let i = 0; i < chunks.length && found.length < FIND_MAX_RESULTS; i++) {
-            const rel = chunks[i];
-            if (!rel) continue;
-            if (kind === 'glob' || kind === 'substring') {
-              const base = path.posix.basename(rel);
-              if (!matchesNamePattern(base, text, kind, true)) continue;
-            } else if (regex) {
-              if (!regex.test(rootPart + '/' + rel)) continue;
-            } else {
+          // the query match is left to apply.
+          for (let i = 0; i < gitEntries.length && found.length < FIND_MAX_RESULTS; i++) {
+            const rel = gitEntries[i];
+            if (!matchesQuery(rootAbs + '/' + rel)) {
               continue;
             }
-            found.push(prefix + rootPart + '/' + rel);
+            found.push(prefix + joinPosix(rootAbs, rel));
           }
         } else {
-          // The find fallback: one path per line, absolute or relative to dir.
-          const lines = body.split(/\r?\n/);
-          for (let i = 0; i < lines.length && found.length < FIND_MAX_RESULTS; i++) {
-            const line = lines[i].trim();
-            if (!line) continue;
-            if (line.charAt(0) === '/') {
-              found.push(prefix + line);
-            } else {
-              const rel = line.replace(/^\.\//, '');
-              found.push(prefix + rootPart + '/' + rel);
+          // The find listing is filtered HERE: the root working directory's
+          // .gitignore covers the whole search, and each secondary repository's
+          // .gitignore covers its own subtree - exactly what
+          // createContentGitIgnoreFilter evaluates.
+          const filter = createContentGitIgnoreFilter(rootAbs, ignoreSources);
+          for (let i = 0; i < findEntries.length && found.length < FIND_MAX_RESULTS; i++) {
+            const entry = findEntries[i];
+            const abs = entry.charAt(0) === '/' ? entry : joinPosix(rootAbs, entry);
+            if (filter.isIgnored(abs, false)) {
+              continue;
             }
+            if (!matchesQuery(abs)) {
+              continue;
+            }
+            found.push(prefix + abs);
           }
         }
         return { ok: true, paths: found, truncated: found.length >= FIND_MAX_RESULTS };

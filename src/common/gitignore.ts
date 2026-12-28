@@ -21,6 +21,13 @@
  *   - the LAST matching pattern wins, and nested .gitignore files apply to
  *     their own directory and below, on top of the ones above them
  *
+ * Which .gitignore files are READ is narrower than git itself: the ROOT working
+ * directory's file always applies, and a SECONDARY directory's file only applies
+ * when that directory is a git repository of its own (it carries a '.git'
+ * entry). Nothing deeper is probed. That keeps a multi-project workspace honest
+ * - each project's own .gitignore is honoured - while a plain, non-repository
+ * sub-directory can never hide files from the search.
+ *
  * Deciding that a DIRECTORY is ignored is what prunes its whole subtree, so a
  * walker that asks about every entry - and stops descending into an ignored
  * directory - reproduces git's behaviour, including the fact that a '!'
@@ -235,13 +242,77 @@ function isWithin(base: string, target: string): boolean {
   return !path.isAbsolute(rel);
 }
 
+/** True when a relative path is plain: non-empty and not escaping its base. */
+function isPlainRelative(rel: string): boolean {
+  if (!rel || rel === '..') {
+    return false;
+  }
+  if (rel.indexOf('..' + path.sep) === 0 || rel.indexOf('../') === 0) {
+    return false;
+  }
+  return !path.isAbsolute(rel) && rel.indexOf('/') !== 0 && rel.indexOf('\\') !== 0;
+}
+
+/** Normalize a posix-style path: backslashes to '/', no trailing slash. */
+function normalizePosix(p: string): string {
+  const text = (p || '').replace(/\\/g, '/');
+  if (text === '/') {
+    return '/';
+  }
+  return text.replace(/\/+$/, '');
+}
+
 /** posix-style path of target relative to base, or null when outside it. */
 function relativePosix(baseDir: string, targetPath: string): string | null {
   const rel = path.relative(baseDir, targetPath);
-  if (!rel || rel === '..' || rel.indexOf('..' + path.sep) === 0 || path.isAbsolute(rel)) {
+  if (!isPlainRelative(rel)) {
     return null;
   }
   return rel.split(path.sep).join('/');
+}
+
+/** Posix-style path of target relative to a posix base, or null when outside it. */
+function relativePosixPath(baseDir: string, targetPath: string): string | null {
+  const base = normalizePosix(baseDir);
+  const target = normalizePosix(targetPath);
+  if (!target || target === base) {
+    return null;
+  }
+  if (base !== '' && base !== '/') {
+    if (target.indexOf(base + '/') !== 0) {
+      return null;
+    }
+    return target.slice(base.length + 1);
+  }
+  if (base === '/') {
+    if (target.charAt(0) !== '/') {
+      return null;
+    }
+    return target.slice(1);
+  }
+  return isPlainRelative(target) ? target : null;
+}
+
+/** Match one rule against an already relative posix path. */
+function ruleMatchesRel(rule: IgnoreRule, rel: string, isDirectory: boolean): boolean {
+  if (rule.dirOnly && !isDirectory) {
+    return false;
+  }
+  if (rule.anchored) {
+    return rule.regex.test(rel);
+  }
+  const slash = rel.lastIndexOf('/');
+  const base = slash === -1 ? rel : rel.slice(slash + 1);
+  return rule.regex.test(base);
+}
+
+/** True when one rule matches a filesystem path. */
+function ruleMatches(rule: IgnoreRule, target: string, isDirectory: boolean): boolean {
+  const rel = relativePosix(rule.baseDir, target);
+  if (rel === null) {
+    return false;
+  }
+  return ruleMatchesRel(rule, rel, isDirectory);
 }
 
 /**
@@ -310,8 +381,39 @@ export function createGitIgnoreFilter(startDir: string): GitIgnoreFilter {
     return rules;
   };
 
-  // Rules in effect for entries DIRECTLY inside dir: every .gitignore from
-  // rootDir down to dir, outermost first, so the last match is the innermost.
+  /**
+   * Whether a directory's .gitignore contributes to this search.
+   *
+   * Only two places are trusted:
+   *
+   *  - the ROOT working directory (the enclosing repository's root, or the
+   *    search root itself when it is not inside a repository), and
+   *  - its SECONDARY directories that are git repositories themselves - the
+   *    same immediate-child '.git' probe gitView.ts uses to list sub-projects.
+   *
+   * A workspace holding several projects therefore honours each project's own
+   * .gitignore without honouring the .gitignore of a plain, non-repository
+   * sub-directory; deeper .gitignore files are ignored (only the secondary
+   * level is probed). The search root keeps contributing as well, so pointing
+   * the search at a sub-directory still honours the working directory's file.
+   */
+  const contributesRules = (dir: string): boolean => {
+    if (dir === rootDir || dir === resolvedStart) {
+      return true;
+    }
+    if (path.dirname(dir) !== rootDir) {
+      return false;
+    }
+    try {
+      return fs.existsSync(path.join(dir, '.git'));
+    } catch {
+      return false;
+    }
+  };
+
+  // Rules in effect for entries DIRECTLY inside dir: the contributing
+  // .gitignore files from rootDir down to dir, outermost first, so the last
+  // match is the innermost.
   const rulesForDir = (dir: string): IgnoreRule[] => {
     const cached = chainCache.get(dir);
     if (cached) {
@@ -322,39 +424,36 @@ export function createGitIgnoreFilter(startDir: string): GitIgnoreFilter {
       chainCache.set(dir, empty);
       return empty;
     }
-    const own = loadDir(dir);
-    let rules: IgnoreRule[];
-    if (dir === rootDir) {
-      rules = own.slice();
-    } else {
-      const parent = path.dirname(dir);
-      if (parent === dir) {
-        rules = own.slice();
-      } else {
-        rules = rulesForDir(parent).slice();
-        for (let i = 0; i < own.length; i++) {
-          rules.push(own[i]);
-        }
+    // Collect the ancestor chain from dir up to rootDir, then apply outermost
+    // first so an inner rule wins over an outer one.
+    const chain: string[] = [];
+    let current = dir;
+    while (true) {
+      chain.push(current);
+      if (current === rootDir) {
+        break;
+      }
+      const parent = path.dirname(current);
+      if (parent === current || !isWithin(rootDir, parent)) {
+        break;
+      }
+      current = parent;
+    }
+    chain.reverse();
+
+    const rules: IgnoreRule[] = [];
+    for (let i = 0; i < chain.length; i++) {
+      const candidate = chain[i];
+      if (!contributesRules(candidate)) {
+        continue;
+      }
+      const own = loadDir(candidate);
+      for (let j = 0; j < own.length; j++) {
+        rules.push(own[j]);
       }
     }
     chainCache.set(dir, rules);
     return rules;
-  };
-
-  const ruleMatches = (rule: IgnoreRule, target: string, isDirectory: boolean): boolean => {
-    if (rule.dirOnly && !isDirectory) {
-      return false;
-    }
-    const rel = relativePosix(rule.baseDir, target);
-    if (rel === null) {
-      return false;
-    }
-    if (rule.anchored) {
-      return rule.regex.test(rel);
-    }
-    const slash = rel.lastIndexOf('/');
-    const base = slash === -1 ? rel : rel.slice(slash + 1);
-    return rule.regex.test(base);
   };
 
   return {
@@ -372,6 +471,87 @@ export function createGitIgnoreFilter(startDir: string): GitIgnoreFilter {
         const rule = rules[i];
         if (ruleMatches(rule, target, isDirectory)) {
           ignored = !rule.negated;
+        }
+      }
+      return ignored;
+    },
+  };
+}
+
+/** One .gitignore file's text, identified by its posix directory. */
+export interface GitIgnoreSource {
+  /** Posix directory the file lives in (absolute, no trailing slash). */
+  dir: string;
+  /** The file's text. */
+  content: string;
+}
+
+/**
+ * Build an ignore predicate from .gitignore TEXT instead of the filesystem.
+ *
+ * The remote file search cannot call createGitIgnoreFilter: the .gitignore
+ * files it must honour live on another host. It reads the text over SSH and
+ * hands the contents here, so the very same rule engine decides what to keep -
+ * the local and the remote search therefore agree on every pattern.
+ *
+ * `rootDir` is the search root the listing is relative to (a posix path) and
+ * `sources` holds the collected files. A source only contributes to the paths
+ * BELOW it, which is what makes the rule chain work: the root's .gitignore
+ * covers the whole search, while a secondary repository's .gitignore only
+ * covers that repository's own subtree.
+ */
+export function createContentGitIgnoreFilter(
+  rootDir: string,
+  sources: GitIgnoreSource[]
+): GitIgnoreFilter {
+  const base = normalizePosix(rootDir);
+  const compiled: { baseDir: string; rules: IgnoreRule[] }[] = [];
+  for (let i = 0; i < sources.length; i++) {
+    const source = sources[i];
+    if (!source || !source.content) {
+      continue;
+    }
+    const dir = normalizePosix(source.dir);
+    const rules = parseIgnoreFile(source.content, dir);
+    if (rules.length > 0) {
+      compiled.push({ baseDir: dir, rules: rules });
+    }
+  }
+  // Shallowest first, so a deeper file's rule is evaluated AFTER (and wins
+  // over) the outer one - the precedence .gitignore nesting relies on.
+  compiled.sort((a, b) => a.baseDir.length - b.baseDir.length);
+
+  const chainFor = (target: string): { baseDir: string; rules: IgnoreRule[] }[] => {
+    const chain: { baseDir: string; rules: IgnoreRule[] }[] = [];
+    for (let i = 0; i < compiled.length; i++) {
+      const entry = compiled[i];
+      if (relativePosixPath(entry.baseDir, target) !== null) {
+        chain.push(entry);
+      }
+    }
+    return chain;
+  };
+
+  return {
+    rootDir: base,
+    hasRules: (): boolean => compiled.length > 0,
+    isIgnored: (targetPath: string, isDirectory: boolean): boolean => {
+      const target = normalizePosix(targetPath);
+      if (!target) {
+        return false;
+      }
+      const chain = chainFor(target);
+      let ignored = false;
+      for (let i = 0; i < chain.length; i++) {
+        const entry = chain[i];
+        const rel = relativePosixPath(entry.baseDir, target);
+        if (rel === null) {
+          continue;
+        }
+        for (let j = 0; j < entry.rules.length; j++) {
+          if (ruleMatchesRel(entry.rules[j], rel, isDirectory)) {
+            ignored = !entry.rules[j].negated;
+          }
         }
       }
       return ignored;
