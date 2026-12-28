@@ -3882,7 +3882,10 @@ function registerIpc(): void {
             'fi;',
           'done;',
           'printf ' + nulFormat(MARK_FILES) + ';',
-          'find . -type f -print0',
+          // -prune on every '.git' directory: the repository metadata is never
+          // offered (and never walked - a real project's .git holds tens of
+          // thousands of objects), which is what the local search does too.
+          "find . -path './.git' -prune -o -path '*/.git' -prune -o -type f -print0",
         ].join(' ');
 
         const stdout = await sshExec(resolved.target, remoteCmd);

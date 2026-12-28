@@ -306,6 +306,30 @@ function ruleMatchesRel(rule: IgnoreRule, rel: string, isDirectory: boolean): bo
   return rule.regex.test(base);
 }
 
+/**
+ * True when a relative path has a '.git' component.
+ *
+ * git never tracks its own metadata directory, so a search must never offer a
+ * file inside it either: '.git/config', '.git/objects/...' and so on. The check
+ * is a HARD exclusion - it is applied before the .gitignore rules are consulted,
+ * so no '!' negation can bring a .git path back, and it is what lets the walker
+ * prune the whole directory instead of descending into it (the repository of a
+ * real project can hold tens of thousands of objects). Both the local filter
+ * and the content filter (remote listings) use it, so the two agree.
+ */
+function hasGitComponent(relPosix: string): boolean {
+  if (!relPosix) {
+    return false;
+  }
+  const parts = relPosix.split('/');
+  for (let i = 0; i < parts.length; i++) {
+    if (parts[i] === '.git') {
+      return true;
+    }
+  }
+  return false;
+}
+
 /** True when one rule matches a filesystem path. */
 function ruleMatches(rule: IgnoreRule, target: string, isDirectory: boolean): boolean {
   const rel = relativePosix(rule.baseDir, target);
@@ -465,6 +489,12 @@ export function createGitIgnoreFilter(startDir: string): GitIgnoreFilter {
       if (!isWithin(rootDir, dir)) {
         return false;
       }
+      // .git is never part of a search: excluded before the rules, so no '!'
+      // pattern can re-include it and the walker prunes the whole directory.
+      const relToRoot = relativePosix(rootDir, target);
+      if (relToRoot !== null && hasGitComponent(relToRoot)) {
+        return true;
+      }
       const rules = rulesForDir(dir);
       let ignored = false;
       for (let i = 0; i < rules.length; i++) {
@@ -539,6 +569,12 @@ export function createContentGitIgnoreFilter(
       const target = normalizePosix(targetPath);
       if (!target) {
         return false;
+      }
+      // .git is never part of a search (see hasGitComponent): a hard exclusion,
+      // so a remote listing drops it even with no .gitignore in sight.
+      const relToRoot = relativePosixPath(base, target);
+      if (relToRoot !== null && hasGitComponent(relToRoot)) {
+        return true;
       }
       const chain = chainFor(target);
       let ignored = false;
