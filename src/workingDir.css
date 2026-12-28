@@ -2174,7 +2174,12 @@
 .files-card:has(.path-box-results:not(.hidden)),
 .files-card-body:has(.path-box-results:not(.hidden)),
 .right-panel:has(.path-box-results:not(.hidden)),
-.right-panels:has(.path-box-results:not(.hidden)) {
+.right-panels:has(.path-box-results:not(.hidden)),
+.right-dock-inner:has(.path-box-results:not(.hidden)),
+#right-workspace:has(.path-box-results:not(.hidden)),
+.right-workspace:has(.path-box-results:not(.hidden)),
+#main:has(.path-box-results:not(.hidden)),
+.main:has(.path-box-results:not(.hidden)) {
   overflow: visible;
 }
 
