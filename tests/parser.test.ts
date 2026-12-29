@@ -263,3 +263,38 @@ describe('JsonParser', () => {
     expect(parser.getTextType()).toBe(TextType.MALFORMATED_JSON);
   });
 });
+
+describe('JsonParser', () => {
+  it('Action json with empty action and build verification properties', () => {
+    const inner = `{
+  "action": "",
+  "thinking": "Build verification finished. No further action needed.",
+  "properties": [
+    { "name": "status", "value": "success" },
+    { "name": "build_result", "value": "Full build succeeded. Rust engine and ArkTS HAP built, signed, installed and launched." },
+    { "name": "find_rs_diagnostics", "value": "None. The module compiles cleanly with no errors and no remaining warnings." }
+  ]
+}`;
+    const json = '```json\n' + inner + '\n```';
+    const parser = new JsonParser();
+
+    parser.parse(json);
+
+    expect(parser.getTextType()).toBe(TextType.JSON);
+    expect(parser.getStartPos()).toBe(0);
+    expect(parser.getEndPos()).toBe(inner.length);
+  });
+});
+
+describe('JsonParser', () => {
+  it('XML document as input', () => {
+    const json = '<?xml version="1.0" encoding="UTF-8"?>\n<note>\n  <to>Tove</to>\n  <from>Jani</from>\n  <body>Don\'t forget me this weekend!</body>\n</note>';
+    const parser = new JsonParser();
+
+    parser.parse(json);
+
+    expect(parser.getTextType()).toBe(TextType.XML);
+    expect(parser.getStartPos()).toBe(0);
+    expect(parser.getEndPos()).toBe(json.length);
+  });
+});

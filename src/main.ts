@@ -3886,7 +3886,7 @@ function registerIpc(): void {
           // offered (and never walked - a real project's .git holds tens of
           // thousands of objects), which is what the local search does too.
           "find . -path './.git' -prune -o -path '*/.git' -prune -o -type f -print0",
-        ].join(' ');
+        ].join('\n');
 
         const stdout = await sshExec(resolved.target, remoteCmd);
         const prefix = 'ssh://' + parsed.serverName;

@@ -3,6 +3,7 @@ import * as path from 'path';
 import * as os from 'os';
 import { app } from 'electron';
 import { logger } from './logger';
+import { getAppHome } from './config';
 import { execCommand } from '../common/common';
 import { WorkingDir } from '../common/common';
 import { shellQuote } from '../common/common';
@@ -30,6 +31,15 @@ export class AxlePrompt {
    * shaped as `{ name: <file name>, content: <file content> }`.
    */
   local: { projectPrompts: Array<{ name: string; content: string }> } = { projectPrompts: [] };
+
+  /**
+   * App-home prompt state. `globalPrompts` holds the Markdown prompt files
+   * loaded from `<appHome>/skills/*.md` by `buildGlobalPrompt`; each entry is
+   * shaped as `{ name: <file name>, content: <file content> }`. It is the
+   * GLOBAL counterpart of `local.projectPrompts` and is built BEFORE the dir
+   * prompt so the global instructions precede the project ones.
+   */
+  global: { globalPrompts: Array<{ name: string; content: string }> } = { globalPrompts: [] };
 
   constructor(skillsFolder: string = 'skills') {
     this.skillsFolder = skillsFolder;
@@ -103,7 +113,10 @@ export class AxlePrompt {
       this.osPrompt = await this._detectRemoteOsPrompt(workingDir);
     }
     logger.log(`Current OS: ${this.osPrompt}`);
-    this.buildDirPrompt(workingDir);
+    // The GLOBAL prompts (app home) are built BEFORE the dir prompt, so the
+    // global instructions always precede the project ones in the prompt.
+    await this.buildGlobalPrompt(workingDir);
+    await this.buildDirPrompt(workingDir);
     this._invalidateCache();
   }
 
@@ -197,6 +210,48 @@ export class AxlePrompt {
     return this.local.projectPrompts;
   }
 
+  /** Convenience accessor for `global.globalPrompts`. */
+  get globalPrompts(): Array<{ name: string; content: string }> {
+    return this.global.globalPrompts;
+  }
+
+  /**
+   * Load all Markdown prompt files found in the global `skills` folder into
+   * `globalPrompts`.
+   *
+   * This is the GLOBAL counterpart of `buildDirPrompt`: the same `*.md`
+   * convention, but read from the APPLICATION HOME instead of the working
+   * directory's `.axle/skills`, so the instructions apply to EVERY model and
+   * EVERY working directory. It is built BEFORE the dir prompt so the global
+   * prompt always precedes the project prompt.
+   *
+   * Where the app home lives depends on where the work happens:
+   *   - LOCAL  working directory: `<getAppHome()>/skills`, resolved by this
+   *     process (config.getAppHome()).
+   *   - REMOTE working directory: the REMOTE login user's home, i.e.
+   *     `$HOME/.axle/skills` read over SSH. The remote is always a POSIX
+   *     system, so the login user's home is asked for as `$HOME` instead of
+   *     trying to guess it from the server configuration.
+   */
+  async buildGlobalPrompt(workingDir?: WorkingDir): Promise<void> {
+    this.global.globalPrompts = [];
+
+    try {
+      if (workingDir && workingDir.kind === 'remote') {
+        this.global.globalPrompts = await this._readRemoteGlobalPrompts(workingDir);
+      } else {
+        this.global.globalPrompts = this._readLocalProjectPrompts(
+          path.join(getAppHome(), 'skills')
+        );
+      }
+    } catch (e: any) {
+      logger.log(`Error loading global prompts: ${e}`);
+      this.global.globalPrompts = [];
+    }
+
+    logger.log(`Loaded ${this.global.globalPrompts.length} global prompt(s).`);
+  }
+
   /**
    * Load all Markdown prompt files found in the `.axle/skills` folder of the
    * given working directory into `projectPrompts`. Mirrors `buildOsPrompt`: it
@@ -259,6 +314,39 @@ export class AxlePrompt {
   private async _readRemoteProjectPrompts(
     workingDir: WorkingDir
   ): Promise<Array<{ name: string; content: string }>> {
+    const baseDir = (workingDir.path || '.').replace(/\/+$/, '');
+    const axleDir = `${baseDir}/.axle/skills`;
+    return this._readRemotePrompts(workingDir, shellQuote(axleDir), axleDir, 'project');
+  }
+
+  /**
+   * Read `*.md` files from the REMOTE login user's global skills folder
+   * (`$HOME/.axle/skills`) over SSH.
+   *
+   * The remote side is always POSIX, so the login user's home is asked for as
+   * `$HOME` and expanded BY THE REMOTE SHELL - the local process cannot know
+   * that path from the server configuration alone.
+   */
+  private async _readRemoteGlobalPrompts(
+    workingDir: WorkingDir
+  ): Promise<Array<{ name: string; content: string }>> {
+    return this._readRemotePrompts(workingDir, '"$HOME/.axle/skills"', '$HOME/.axle/skills', 'global');
+  }
+
+  /**
+   * Read `*.md` files from one remote directory over SSH.
+   *
+   * `dirExpr` is a shell expression that must be safe to embed in the remote
+   * script and evaluate to the directory to read (already quoted for a literal
+   * path, or a quoted `$HOME/...` expansion for the home-relative one).
+   * `label` only shapes the log messages.
+   */
+  private async _readRemotePrompts(
+    workingDir: WorkingDir,
+    dirExpr: string,
+    dirLabel: string,
+    label: string
+  ): Promise<Array<{ name: string; content: string }>> {
     const prompts: Array<{ name: string; content: string }> = [];
     const serverName = workingDir.serverName ?? '';
     const server = workingDir.server;
@@ -268,8 +356,6 @@ export class AxlePrompt {
       return prompts;
     }
 
-    const baseDir = (workingDir.path || '.').replace(/\/+$/, '');
-    const axleDir = `${baseDir}/.axle/skills`;
     const delimiter = '<<<AXLE_PROJECT_PROMPT>>>';
 
     try {
@@ -278,7 +364,7 @@ export class AxlePrompt {
       const target = this._toSshTarget(serverName, server);
       const conn = await getSshConn(buildSshCacheKey(target), buildSshConnectConfig(target));
 
-      const axleDirQuoted = shellQuote(axleDir);
+      const axleDirQuoted = dirExpr;
       const script =
         `if [ -d ${axleDirQuoted} ]; then ` +
         `for f in ${axleDirQuoted}/*.md; do ` +
@@ -291,7 +377,7 @@ export class AxlePrompt {
 
       const out = await execCommand(conn, script);
       if (out.code !== 0) {
-        logger.log(`Failed to list remote project prompts in '${axleDir}' (exit code ${out.code}).`);
+        logger.log(`Failed to list remote ${label} prompts in '${dirLabel}' (exit code ${out.code}).`);
         return prompts;
       }
 
@@ -313,7 +399,7 @@ export class AxlePrompt {
         }
       }
     } catch (e: any) {
-      logger.log(`Failed to read project prompts on remote server '${serverName}': ${e}`);
+      logger.log(`Failed to read ${label} prompts on remote server '${serverName}': ${e}`);
       return prompts;
     }
 
@@ -405,6 +491,17 @@ export class AxlePrompt {
       }
     }
 
+    // Append the GLOBAL prompts loaded from `<appHome>/skills/*.md` (see
+    // buildGlobalPrompt) BEFORE the project prompts, so the global
+    // instructions precede the working directory's own.
+    if (this.global.globalPrompts.length > 0) {
+      parts.push("\n---\n" + "## Global Prompts\n");
+      for (const globalPrompt of this.global.globalPrompts) {
+        parts.push(`\n### ${globalPrompt.name}\n\n${globalPrompt.content}\n`);
+      }
+      logger.log(`Appended ${this.global.globalPrompts.length} global prompt(s) to the system prompt.`);
+    }
+
     // Append the project prompts loaded from `<workingDir>/.axle/*.md` (see
     // buildDirPrompt) so they land at the END of the system prompt.
     if (this.local.projectPrompts.length > 0) {
@@ -430,10 +527,11 @@ export class AxlePrompt {
     // Project prompts loaded from `<workingDir>/.axle/*.md` (see
     // _loadProjectPrompts). They are appended to the system prompt exactly
     // like the skills, so they belong in this summary too.
+    const globalPrompts = this.global.globalPrompts;
     const projectPrompts = this.local.projectPrompts;
 
     // Nothing to report at all: keep the original short answer.
-    if (skillNames.length === 0 && projectPrompts.length === 0) {
+    if (skillNames.length === 0 && globalPrompts.length === 0 && projectPrompts.length === 0) {
       return 'No skills loaded.';
     }
 
@@ -451,6 +549,22 @@ export class AxlePrompt {
       lines.push(`Total: ${skillNames.length} skill(s)`);
     } else {
       lines.push('No skills loaded.');
+    }
+
+    // The GLOBAL prompts (`<appHome>/skills/*.md`) are part of the system
+    // prompt too, and come BEFORE the project prompts, so they are listed
+    // first here as well.
+    if (globalPrompts.length > 0) {
+      if (lines.length > 0) lines.push('');
+      lines.push('Loaded Global Prompts:');
+      lines.push('-'.repeat(40));
+      let k = 1;
+      for (const globalPrompt of globalPrompts) {
+        lines.push(`  ${k}. ${globalPrompt.name}`);
+        k++;
+      }
+      lines.push('-'.repeat(40));
+      lines.push(`Total: ${globalPrompts.length} global prompt(s)`);
     }
 
     // The local project prompts were previously missing here even though they
