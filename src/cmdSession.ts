@@ -1376,7 +1376,14 @@ export class CmdSessionManager {
     // directory' - the remote cd never worked at all. remotePathExpr expands a
     // leading ~ against the HOST's $HOME (this machine's os.homedir() describes
     // the wrong account) and single-quotes everything else.
-    const command = 'cd -- ' + remotePathExpr(target) + ' && pwd';
+    // Each exec channel is a FRESH shell rooted in the login HOME directory,
+    // so a RELATIVE argument (`cd sub`, `cd ..`) has to be applied AFTER
+    // entering the session's own directory; otherwise it is resolved against
+    // $HOME and reports 'no such directory'. listRemoteEntries() has always
+    // primed its `cd` this way - this one did not, which is why only an
+    // absolute remote `cd` ever worked.
+    const command =
+      'cd ' + shellQuote(remote.remotePath) + ' && cd -- ' + remotePathExpr(target) + ' && pwd';
 
     // Deliberately NOT wrapped in wrapRemoteInteractive(): `cd` and `pwd` are
     // shell built-ins that need no rc file, and an interactive shell would only
