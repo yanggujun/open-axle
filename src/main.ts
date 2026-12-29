@@ -259,6 +259,166 @@ function initAgents(): void {
 /** Open SFTP sessions, keyed by the SSH cache key of their target. */
 const remoteSftpCache = new Map<string, any>();
 
+/**
+ * ---- Remote quicksearch listing cache ----
+ *
+ * A remote directory is listed ONCE per app session. The round trip that runs
+ * `git ls-files` over a work tree - or, outside a repository, the `find` walk
+ * plus the .gitignore of every immediate secondary repository - is the
+ * expensive part of a remote search, and it does not change while the box is
+ * being typed into. The parsed listing is therefore kept here, keyed by the
+ * SSH target cache key AND the requested directory, so several tabs on one
+ * host share it and a secondary repository searched on its own is listed once
+ * as well.
+ */
+interface RemoteListing {
+  /** Absolute path of the search root, from `pwd -P`. */
+  rootAbs: string;
+  /** The directory did not exist or could not be entered. */
+  missing: boolean;
+  /** The listing came from `git ls-files` (ignore rules already applied). */
+  gitMode: boolean;
+  /** `git ls-files` output, relative to rootAbs. */
+  gitEntries: string[];
+  /** Collected .gitignore texts (root + immediate secondary repositories). */
+  ignoreSources: { dir: string; content: string }[];
+  /** Plain `find` output, relative paths beginning with './'. */
+  findEntries: string[];
+}
+
+/** NUL-delimited record markers of the remote listing command. */
+const MARK_ROOT = 'AXLE_ROOT';
+const MARK_GIT = 'AXLE_GIT';
+const MARK_IGNORE = 'AXLE_IGNORE';
+const MARK_SUB_IGNORE = 'AXLE_SUB_IGNORE';
+const MARK_FILES = 'AXLE_FILES';
+const MARK_MISSING = 'AXLE_MISSING';
+
+/** Join a posix directory and a relative path with exactly one '/'. */
+const joinPosix = (base: string, rel: string): string => {
+  const left = base.replace(/\/+$/, '');
+  const right = rel.replace(/^\.\//, '').replace(/^\/+/, '');
+  if (!left) {
+    return '/' + right;
+  }
+  if (!right) {
+    return left;
+  }
+  return left + '/' + right;
+};
+
+/** Parse the NUL-delimited token stream produced by the remote listing command. */
+function parseRemoteListing(stdout: string): RemoteListing {
+  const tokens = stdout.split('\0');
+  const listing: RemoteListing = {
+    rootAbs: '',
+    missing: false,
+    gitMode: false,
+    gitEntries: [],
+    ignoreSources: [],
+    findEntries: [],
+  };
+
+  let index = 0;
+  while (index < tokens.length) {
+    const token = tokens[index];
+    if (token === MARK_MISSING) {
+      listing.missing = true;
+      break;
+    }
+    if (token === MARK_ROOT) {
+      listing.rootAbs = tokens[index + 1] || '';
+      index += 2;
+      continue;
+    }
+    if (token === MARK_GIT) {
+      listing.gitMode = true;
+      for (let i = index + 1; i < tokens.length; i++) {
+        if (tokens[i]) {
+          listing.gitEntries.push(tokens[i]);
+        }
+      }
+      break;
+    }
+    if (token === MARK_IGNORE) {
+      const content = tokens[index + 1] || '';
+      if (content) {
+        listing.ignoreSources.push({ dir: listing.rootAbs, content: content });
+      }
+      index += 2;
+      continue;
+    }
+    if (token === MARK_SUB_IGNORE) {
+      const sub = tokens[index + 1] || '';
+      const content = tokens[index + 2] || '';
+      if (sub && content) {
+        listing.ignoreSources.push({ dir: joinPosix(listing.rootAbs, sub), content: content });
+      }
+      index += 3;
+      continue;
+    }
+    if (token === MARK_FILES) {
+      for (let i = index + 1; i < tokens.length; i++) {
+        if (tokens[i]) {
+          listing.findEntries.push(tokens[i]);
+        }
+      }
+      break;
+    }
+    index++;
+  }
+  return listing;
+}
+
+/** Listings already fetched in this app session, keyed by SSH target + directory. */
+const remoteListingCache = new Map<string, RemoteListing>();
+
+/**
+ * Requests still in flight, keyed like the cache. Typing a query fires one
+ * search per keystroke; without this the first stroke would open a channel and
+ * the next few would open more instead of waiting for the one already running.
+ */
+const remoteListingInFlight = new Map<string, Promise<RemoteListing>>();
+
+/**
+ * Fetch one remote listing and remember it.
+ *
+ * A missing directory is NOT cached (it may be created later), and a failed
+ * SSH call rejects to the caller so the same error is reported as before
+ * instead of being remembered as an empty listing.
+ */
+function fetchRemoteListing(
+  key: string,
+  target: SshTarget,
+  command: string
+): Promise<RemoteListing> {
+  const pending = sshExec(target, command).then(parseRemoteListing);
+  pending
+    .then(
+      (listing) => {
+        if (!listing.missing && listing.rootAbs) {
+          remoteListingCache.set(key, listing);
+        }
+      },
+      (): undefined => undefined
+    )
+    .then(() => {
+      if (remoteListingInFlight.get(key) === pending) {
+        remoteListingInFlight.delete(key);
+      }
+    });
+  remoteListingInFlight.set(key, pending);
+  return pending;
+}
+
+/**
+ * Drop every cached remote listing. Called after a remote file mutation so the
+ * next search sees the new tree instead of a stale one.
+ */
+function clearRemoteListingCache(): void {
+  remoteListingCache.clear();
+}
+
 /** Bytes inspected when sniffing a REMOTE file to decide whether it is text. */
 const REMOTE_SNIFF_BYTES = 8192;
 
@@ -924,6 +1084,10 @@ function registerIpc(): void {
     if (agent) {
       await agent.cd(dir);
     }
+    // A directory change (the Change button's setWorkingDir + cd pair, or a
+    // plain cd) starts a new context, so the remote listings cached for the
+    // previous one are dropped.
+    clearRemoteListingCache();
     return true;
   });
 
@@ -1778,6 +1942,8 @@ function registerIpc(): void {
           const message = err instanceof Error ? err.message : String(err);
           return { ok: false, error: message };
         }
+        // The file is gone from the work tree: the search listing is stale.
+        clearRemoteListingCache();
         return { ok: true, removed: true };
       }
 
@@ -1789,10 +1955,13 @@ function registerIpc(): void {
         absDir
       );
       if (restored.ok) {
+        // The file is back in the work tree: the search listing is stale.
+        clearRemoteListingCache();
         return { ok: true, removed: false };
       }
       const checkedOut = await runRemoteGit(target, ['checkout', 'HEAD', '--', rel], absDir);
       if (checkedOut.ok) {
+        clearRemoteListingCache();
         return { ok: true, removed: false };
       }
       return {
@@ -2404,6 +2573,9 @@ function registerIpc(): void {
         remoteKey = resolved.key;
         const sftp = await getRemoteSftp(resolved.target, resolved.key);
         await sftpWriteFile(sftp, parsed.path, content ?? '');
+        // The directory listing behind the quick search is stale now (the file
+        // may be new, or it may be a .gitignore that just changed the rules).
+        clearRemoteListingCache();
         return { ok: true };
       }
 
@@ -2558,6 +2730,8 @@ function registerIpc(): void {
           return { ok: false, error: 'A file or folder named "' + name + '" already exists.' };
         }
         await sftpWriteBuffer(sftp, parsed.path, Buffer.from('', 'utf-8'));
+        // The new entry must show up in the next quick search.
+        clearRemoteListingCache();
         return { ok: true };
       }
 
@@ -2602,6 +2776,8 @@ function registerIpc(): void {
           return { ok: false, error: 'A file or folder named "' + name + '" already exists.' };
         }
         await sftpMkdirStrict(sftp, parsed.path);
+        // The new folder must show up in the next quick search.
+        clearRemoteListingCache();
         return { ok: true };
       }
 
@@ -2862,6 +3038,11 @@ function registerIpc(): void {
         await copyLocalTreeToRemote(destSftp, src.path, finalPath);
       }
 
+      // Only a REMOTE destination changes a cached remote listing.
+      if (dest.kind === 'remote') {
+        clearRemoteListingCache();
+      }
+
       return {
         ok: true,
         path: dest.kind === 'remote' ? 'ssh://' + (dest.serverName || '') + finalPath : finalPath
@@ -2952,6 +3133,8 @@ function registerIpc(): void {
           return { ok: false, error: 'A file or folder with that name already exists there.' };
         }
         await sftpRename(sftp, src.path, finalPath);
+        // Both the old and the new location are stale in the search listing.
+        clearRemoteListingCache();
         return { ok: true, path: 'ssh://' + (src.serverName || '') + finalPath };
       }
 
@@ -2997,6 +3180,8 @@ function registerIpc(): void {
         } else {
           await sftpUnlink(sftp, parsed.path);
         }
+        // The deleted entry (and its whole subtree) must leave the search.
+        clearRemoteListingCache();
         return { ok: true };
       }
 
@@ -3844,12 +4029,8 @@ function registerIpc(): void {
         // (the same immediate-child '.git' probe remoteGitScan and gitView use)
         // and the find listing is filtered HERE with the shared engine, so the
         // local and the remote search end up agreeing on every pattern.
-        const MARK_ROOT = 'AXLE_ROOT';
-        const MARK_GIT = 'AXLE_GIT';
-        const MARK_IGNORE = 'AXLE_IGNORE';
-        const MARK_SUB_IGNORE = 'AXLE_SUB_IGNORE';
-        const MARK_FILES = 'AXLE_FILES';
-        const MARK_MISSING = 'AXLE_MISSING';
+        // The MARK_* record names live at module scope, next to the parser that
+        // reads them (parseRemoteListing), so the listing format has one owner.
 
         // cd first so a missing directory is reported (as before) instead of
         // silently producing an empty list. printf's \0 is what keeps the
@@ -3888,86 +4069,37 @@ function registerIpc(): void {
           "find . -path './.git' -prune -o -path '*/.git' -prune -o -type f -print0",
         ].join('\n');
 
-        const stdout = await sshExec(resolved.target, remoteCmd);
+        // ONE round trip per remote directory per app SESSION. The listing is
+        // cached by SSH target AND directory, so the `git ls-files` call (or,
+        // outside a repository, the find walk plus the .gitignore of every
+        // immediate secondary repository) happens on the first search into a
+        // directory and every later keystroke reuses the parsed result - which
+        // is what makes typing in the box cheap. A request already in flight is
+        // awaited rather than starting a second one.
         const prefix = 'ssh://' + parsed.serverName;
-
-        /** Join a posix directory and a relative path with exactly one '/'. */
-        const joinPosix = (base: string, rel: string): string => {
-          const left = base.replace(/\/+$/, '');
-          const right = rel.replace(/^\.\//, '').replace(/^\/+/, '');
-          if (!left) {
-            return '/' + right;
-          }
-          if (!right) {
-            return left;
-          }
-          return left + '/' + right;
-        };
-
-        const tokens = stdout.split('\0');
-        let rootAbs = '';
-        let missing = false;
-        let gitMode = false;
-        const gitEntries: string[] = [];
-        const ignoreSources: { dir: string; content: string }[] = [];
-        const findEntries: string[] = [];
-
-        let index = 0;
-        while (index < tokens.length) {
-          const token = tokens[index];
-          if (token === MARK_MISSING) {
-            missing = true;
-            break;
-          }
-          if (token === MARK_ROOT) {
-            rootAbs = tokens[index + 1] || '';
-            index += 2;
-            continue;
-          }
-          if (token === MARK_GIT) {
-            gitMode = true;
-            for (let i = index + 1; i < tokens.length; i++) {
-              if (tokens[i]) {
-                gitEntries.push(tokens[i]);
-              }
-            }
-            break;
-          }
-          if (token === MARK_IGNORE) {
-            const content = tokens[index + 1] || '';
-            if (content) {
-              ignoreSources.push({ dir: rootAbs, content: content });
-            }
-            index += 2;
-            continue;
-          }
-          if (token === MARK_SUB_IGNORE) {
-            const sub = tokens[index + 1] || '';
-            const content = tokens[index + 2] || '';
-            if (sub && content) {
-              ignoreSources.push({ dir: joinPosix(rootAbs, sub), content: content });
-            }
-            index += 3;
-            continue;
-          }
-          if (token === MARK_FILES) {
-            for (let i = index + 1; i < tokens.length; i++) {
-              if (tokens[i]) {
-                findEntries.push(tokens[i]);
-              }
-            }
-            break;
-          }
-          index++;
+        const cacheKey =
+          (resolved.key || buildSshCacheKey(resolved.target)) + '|' + (parsed.path || '.');
+        let listing = remoteListingCache.get(cacheKey);
+        if (!listing) {
+          const inFlight = remoteListingInFlight.get(cacheKey);
+          listing = inFlight
+            ? await inFlight
+            : await fetchRemoteListing(cacheKey, resolved.target, remoteCmd);
         }
 
-        if (missing) {
+        if (listing.missing) {
           return {
             ok: false,
             error: 'Cannot search ' + parsed.path + ' on ' + parsed.serverName +
               ': the directory is missing or unreadable.'
           };
         }
+
+        const gitMode = listing.gitMode;
+        const gitEntries = listing.gitEntries;
+        const ignoreSources = listing.ignoreSources;
+        const findEntries = listing.findEntries;
+        let rootAbs = listing.rootAbs;
         if (!rootAbs) {
           // pwd -P failed for some reason: fall back to the requested path.
           const baseDir = (parsed.path || '').replace(/\/+$/, '');
@@ -4220,6 +4352,12 @@ function registerIpc(): void {
     try {
       const cfg = new LlmConfig();
       const ok = cfg.setWorkingDir(modelName, dir);
+      // Switching the working directory (the Change button) starts a new
+      // context: the cached remote listings from the previous one are dropped so
+      // the next quick search re-reads the tree and its .gitignore rules.
+      if (ok) {
+        clearRemoteListingCache();
+      }
       return ok;
     } catch {
       return false;

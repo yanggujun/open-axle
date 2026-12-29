@@ -562,6 +562,33 @@ export function createContentGitIgnoreFilter(
     return chain;
   };
 
+  // Evaluate the rule chain for one posix path against every .gitignore file
+  // that sits above it. Kept separate from isIgnored so the ancestor walk can
+  // reuse it.
+  const evaluate = (target: string, isDirectory: boolean): boolean => {
+    // .git is never part of a search (see hasGitComponent): a hard exclusion,
+    // so a remote listing drops it even with no .gitignore in sight.
+    const relToRoot = relativePosixPath(base, target);
+    if (relToRoot !== null && hasGitComponent(relToRoot)) {
+      return true;
+    }
+    const chain = chainFor(target);
+    let ignored = false;
+    for (let i = 0; i < chain.length; i++) {
+      const entry = chain[i];
+      const rel = relativePosixPath(entry.baseDir, target);
+      if (rel === null) {
+        continue;
+      }
+      for (let j = 0; j < entry.rules.length; j++) {
+        if (ruleMatchesRel(entry.rules[j], rel, isDirectory)) {
+          ignored = !entry.rules[j].negated;
+        }
+      }
+    }
+    return ignored;
+  };
+
   return {
     rootDir: base,
     hasRules: (): boolean => compiled.length > 0,
@@ -570,27 +597,25 @@ export function createContentGitIgnoreFilter(
       if (!target) {
         return false;
       }
-      // .git is never part of a search (see hasGitComponent): a hard exclusion,
-      // so a remote listing drops it even with no .gitignore in sight.
+      // The remote listing is a flat list of FILES - `find` never reports a
+      // directory - so a rule naming one ('node_modules/', 'dist/') could never
+      // be matched by the entry itself. git prunes such a directory and never
+      // walks into it, so every ancestor between the search root and the entry
+      // is tested FIRST, as a directory. An ignored ancestor is a HARD
+      // exclusion, which is exactly git's behaviour: a '!' cannot re-include
+      // something inside an excluded directory.
       const relToRoot = relativePosixPath(base, target);
-      if (relToRoot !== null && hasGitComponent(relToRoot)) {
-        return true;
-      }
-      const chain = chainFor(target);
-      let ignored = false;
-      for (let i = 0; i < chain.length; i++) {
-        const entry = chain[i];
-        const rel = relativePosixPath(entry.baseDir, target);
-        if (rel === null) {
-          continue;
-        }
-        for (let j = 0; j < entry.rules.length; j++) {
-          if (ruleMatchesRel(entry.rules[j], rel, isDirectory)) {
-            ignored = !entry.rules[j].negated;
+      if (relToRoot !== null) {
+        const parts = relToRoot.split('/');
+        for (let i = 1; i < parts.length; i++) {
+          const prefix = parts.slice(0, i).join('/');
+          const ancestor = base === '/' ? '/' + prefix : base + '/' + prefix;
+          if (evaluate(ancestor, true)) {
+            return true;
           }
         }
       }
-      return ignored;
+      return evaluate(target, isDirectory);
     },
   };
 }

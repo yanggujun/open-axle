@@ -27,19 +27,32 @@ export class AxlePrompt {
 
   /**
    * Local-side prompt state. `projectPrompts` holds the Markdown prompt files
-   * loaded from `<workingDir>/.axle/*.md` by `buildDirPrompt`; each entry is
-   * shaped as `{ name: <file name>, content: <file content> }`.
+   * loaded from `<workingDir>/.axle/skills/*.md` by `buildDirPrompt`; each
+   * entry is shaped as
+   * `{ name: <file name>, content: <file content>, path: <source file path> }`.
+   * `path` is the resolved path of the file the prompt was read from and is
+   * used to skip project prompts already included as global prompts.
    */
-  local: { projectPrompts: Array<{ name: string; content: string }> } = { projectPrompts: [] };
+  local: {
+    projectPrompts: Array<{ name: string; content: string; path: string }>;
+  } = { projectPrompts: [] };
 
   /**
    * App-home prompt state. `globalPrompts` holds the Markdown prompt files
    * loaded from `<appHome>/skills/*.md` by `buildGlobalPrompt`; each entry is
-   * shaped as `{ name: <file name>, content: <file content> }`. It is the
-   * GLOBAL counterpart of `local.projectPrompts` and is built BEFORE the dir
-   * prompt so the global instructions precede the project ones.
+   * shaped as
+   * `{ name: <file name>, content: <file content>, path: <source file path> }`.
+   * It is the GLOBAL counterpart of `local.projectPrompts` and is built BEFORE
+   * the dir prompt so the global instructions precede the project ones.
+   *
+   * Every global prompt remembers the path of the file it was read from, so
+   * `buildDirPrompt` can skip a project prompt pointing at the very same file
+   * (e.g. when the working directory's `.axle/skills` IS the app-home skills
+   * folder).
    */
-  global: { globalPrompts: Array<{ name: string; content: string }> } = { globalPrompts: [] };
+  global: {
+    globalPrompts: Array<{ name: string; content: string; path: string }>;
+  } = { globalPrompts: [] };
 
   constructor(skillsFolder: string = 'skills') {
     this.skillsFolder = skillsFolder;
@@ -206,12 +219,12 @@ export class AxlePrompt {
 
 
   /** Convenience accessor for `local.projectPrompts`. */
-  get projectPrompts(): Array<{ name: string; content: string }> {
+  get projectPrompts(): Array<{ name: string; content: string; path: string }> {
     return this.local.projectPrompts;
   }
 
   /** Convenience accessor for `global.globalPrompts`. */
-  get globalPrompts(): Array<{ name: string; content: string }> {
+  get globalPrompts(): Array<{ name: string; content: string; path: string }> {
     return this.global.globalPrompts;
   }
 
@@ -260,28 +273,72 @@ export class AxlePrompt {
   async buildDirPrompt(workingDir: WorkingDir): Promise<void> {
     this.local.projectPrompts = [];
 
+    let prompts: Array<{ name: string; content: string; path: string }> = [];
     try {
       if (!workingDir || workingDir.kind === 'local') {
         const baseDir = workingDir && workingDir.path ? workingDir.path : process.cwd();
-        this.local.projectPrompts = this._readLocalProjectPrompts(
+        prompts = this._readLocalProjectPrompts(
           path.join(baseDir, '.axle', 'skills')
         );
       } else {
-        this.local.projectPrompts = await this._readRemoteProjectPrompts(workingDir);
+        prompts = await this._readRemoteProjectPrompts(workingDir);
       }
     } catch (e: any) {
       logger.log(`Error loading project prompts: ${e}`);
-      this.local.projectPrompts = [];
+      prompts = [];
     }
+
+    // A project prompt may point at the very same file as a global prompt
+    // (e.g. when `<workingDir>/.axle/skills` IS `<appHome>/skills`). Every
+    // global prompt remembers its source path, so such duplicates are skipped
+    // instead of being appended to the system prompt twice.
+    this.local.projectPrompts = this._skipGlobalPromptDuplicates(prompts);
 
     logger.log(`Loaded ${this.local.projectPrompts.length} project prompt(s).`);
   }
 
   /**
+   * Drop the project prompts whose source file is already included as a
+   * global prompt.
+   *
+   * `<workingDir>/.axle/skills` can resolve to the same folder as the global
+   * `<appHome>/skills` (for instance when the working directory is the app
+   * home). Each global prompt remembers the path of the file it was read from,
+   * so comparing those paths keeps the file from being appended twice.
+   */
+  private _skipGlobalPromptDuplicates(
+    prompts: Array<{ name: string; content: string; path: string }>
+  ): Array<{ name: string; content: string; path: string }> {
+    const globalPaths = new Set<string>();
+    for (const globalPrompt of this.global.globalPrompts) {
+      if (globalPrompt.path) {
+        globalPaths.add(globalPrompt.path);
+      }
+    }
+
+    if (globalPaths.size === 0) {
+      return prompts;
+    }
+
+    const kept: Array<{ name: string; content: string; path: string }> = [];
+    for (const prompt of prompts) {
+      if (prompt.path && globalPaths.has(prompt.path)) {
+        logger.log(`Skipping project prompt '${prompt.name}': already loaded as a global prompt.`);
+        continue;
+      }
+      kept.push(prompt);
+    }
+
+    return kept;
+  }
+
+  /**
    * Read `*.md` files from a local `.axle/skills` directory.
    */
-  private _readLocalProjectPrompts(axleDir: string): Array<{ name: string; content: string }> {
-    const prompts: Array<{ name: string; content: string }> = [];
+  private _readLocalProjectPrompts(
+    axleDir: string
+  ): Array<{ name: string; content: string; path: string }> {
+    const prompts: Array<{ name: string; content: string; path: string }> = [];
 
     if (!fs.existsSync(axleDir) || !fs.statSync(axleDir).isDirectory()) {
       logger.log(`Project prompt folder '${axleDir}' not found.`);
@@ -298,7 +355,14 @@ export class AxlePrompt {
         continue;
       }
       try {
-        prompts.push({ name: entry, content: fs.readFileSync(fullPath, 'utf8') });
+        prompts.push({
+          name: entry,
+          content: fs.readFileSync(fullPath, 'utf8'),
+          // Remember the source file so a global prompt read from the very
+          // same file is not appended a second time (see
+          // _skipGlobalPromptDuplicates).
+          path: path.resolve(fullPath)
+        });
       } catch (e: any) {
         logger.log(`Error reading project prompt '${fullPath}': ${e}`);
       }
@@ -313,7 +377,7 @@ export class AxlePrompt {
    */
   private async _readRemoteProjectPrompts(
     workingDir: WorkingDir
-  ): Promise<Array<{ name: string; content: string }>> {
+  ): Promise<Array<{ name: string; content: string; path: string }>> {
     const baseDir = (workingDir.path || '.').replace(/\/+$/, '');
     const axleDir = `${baseDir}/.axle/skills`;
     return this._readRemotePrompts(workingDir, shellQuote(axleDir), axleDir, 'project');
@@ -329,7 +393,7 @@ export class AxlePrompt {
    */
   private async _readRemoteGlobalPrompts(
     workingDir: WorkingDir
-  ): Promise<Array<{ name: string; content: string }>> {
+  ): Promise<Array<{ name: string; content: string; path: string }>> {
     return this._readRemotePrompts(workingDir, '"$HOME/.axle/skills"', '$HOME/.axle/skills', 'global');
   }
 
@@ -346,8 +410,8 @@ export class AxlePrompt {
     dirExpr: string,
     dirLabel: string,
     label: string
-  ): Promise<Array<{ name: string; content: string }>> {
-    const prompts: Array<{ name: string; content: string }> = [];
+  ): Promise<Array<{ name: string; content: string; path: string }>> {
+    const prompts: Array<{ name: string; content: string; path: string }> = [];
     const serverName = workingDir.serverName ?? '';
     const server = workingDir.server;
 
@@ -365,6 +429,19 @@ export class AxlePrompt {
       const conn = await getSshConn(buildSshCacheKey(target), buildSshConnectConfig(target));
 
       const axleDirQuoted = dirExpr;
+
+      // Resolve the directory to an ABSOLUTE remote path first, so every
+      // prompt can record a stable `path` that is directly comparable with
+      // the other side's paths (the global one is derived from `$HOME`, which
+      // the local process cannot expand by itself).
+      let resolvedDir = dirLabel;
+      const pwdOut = await execCommand(conn, `cd ${axleDirQuoted} 2>/dev/null && pwd`);
+      if (pwdOut.code === 0) {
+        const resolved = pwdOut.stdout.trim();
+        if (resolved) {
+          resolvedDir = resolved.replace(/\/+$/, '');
+        }
+      }
       const script =
         `if [ -d ${axleDirQuoted} ]; then ` +
         `for f in ${axleDirQuoted}/*.md; do ` +
@@ -395,7 +472,14 @@ export class AxlePrompt {
           content = content.slice(0, -1);
         }
         if (name) {
-          prompts.push({ name, content });
+          prompts.push({
+            name,
+            content,
+            // `${resolvedDir}/${name}` is an absolute remote path, so it can
+            // be compared with a global prompt's path (see
+            // _skipGlobalPromptDuplicates).
+            path: `${resolvedDir}/${name}`
+          });
         }
       }
     } catch (e: any) {
