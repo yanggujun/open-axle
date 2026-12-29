@@ -368,22 +368,45 @@
 }
 
 /* Path row: the '...' (Change Dir) button on the LEFT of the current-dir
-   name box. A horizontal flex row keeps the button snug against the box. */
+   name box. A horizontal flex row keeps the button snug against the box.
+
+   align-items: CENTER, not stretch. The path box is the tallest item in the
+   row (its 8px padding plus the 12px font give it ~34px), while every
+   .files-refresh button carries a FIXED 28px height from the rule below - and
+   a definite cross-size makes `stretch` behave as `flex-start`. Those 28px
+   buttons therefore sat flush with the TOP of the row with an empty band
+   underneath, which is what read as 'not centred'. Only .files-change-dir
+   looked right, because its height is auto so it really did stretch.
+   Centring the cross axis lines the refresh glyph - and every icon button
+   built on .files-refresh - up on the path input's vertical midpoint. */
 .files-card-pathrow {
   flex: 0 0 auto;
   display: flex;
-  align-items: stretch;
+  align-items: center;
   gap: 4px;
   min-width: 0;
 }
 
-/* The '...' Change Dir button. Mirrors the dialog's footer button look
-   (dark, bordered, rounded) and sits to the LEFT of the path box. */
+/* The '...' Change Dir button (and the '<<' command-line button beside it,
+   which reuses this class). Mirrors the dialog's footer button look (dark,
+   bordered, rounded) and sits to the LEFT of the path box.
+
+   SIZED TO MATCH .files-refresh: a 28x28 SQUARE. Its old `padding: 8px 12px`
+   plus `font-size: 14px` gave a 32px tall, ~44px wide box, so the two text-era
+   buttons towered over the 28px icon buttons beside them. Now padding is 0 and
+   the size is declared exactly like .files-refresh, leaving 5px of air per
+   side around the 18px inline SVG they both carry (28 - 18 = 10).
+
+   box-sizing is spelled out because this button HAS a 1px border while
+   .files-refresh does not: under content-box the frame would make it 30px and
+   the row's three buttons would no longer line up. */
 .files-change-dir {
   flex: 0 0 auto;
-  padding: 8px 12px;
+  box-sizing: border-box;
+  width: 28px;
+  height: 28px;
+  padding: 0;
   font: inherit;
-  font-size: 14px;
   line-height: 1;
   color: #ccc;
   background-color: #3c3c3c;
@@ -395,6 +418,19 @@
 
 .files-change-dir:hover {
   background-color: #4a4a4a;
+}
+
+/* The command-line toggle while the command line IS on screen (filesTab.ts adds
+   .active and swaps the glyph to '>>'). Tinted with the app accent so the open
+   state reads at a glance, exactly like the view-space mode toggle. */
+.files-change-dir.files-cmd-open.active {
+  color: #4fc3f7;
+  border-color: #4fc3f7;
+  background-color: rgba(79, 195, 247, 0.18);
+}
+
+.files-change-dir.files-cmd-open.active:hover {
+  background-color: rgba(79, 195, 247, 0.32);
 }
 
 /* Editable current-dir box: mirrors .dir-dialog-path's look but is an
@@ -710,6 +746,48 @@
   opacity: 0.5;
   cursor: default;
   background: none;
+}
+
+/* ================================================================== */
+/* Files tab - hover toolbar under the path row                        */
+/* ------------------------------------------------------------------ */
+/* The path row holds only the path box and the '\u2026' (More actions) */
+/* button. Pointing at that button drops this bar straight under the   */
+/* row, listing the buttons that used to sit beside the path box -     */
+/* Refresh first, then New file, New folder and the git-view toggle.   */
+/* src/filesTab.ts (openPathToolbar) re-parents the view's own buttons */
+/* into it, so their handlers and disabled states are untouched.       */
+/* ================================================================== */
+
+.files-path-toolbar {
+  /* Absolutely positioned against .files-card (position: relative) with its
+     left/top written inline by openPathToolbar, exactly like .files-ctxmenu. */
+  position: absolute;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 2px;
+  padding: 3px 4px;
+  background-color: #2d2d30;
+  border: 1px solid #444;
+  border-radius: 6px;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
+  z-index: 9000;
+  /* Content-sized, and RIGHT-aligned with the '\u2026' (More actions) button it
+     drops out of: openPathToolbar writes left/top inline from the button's
+     measured rect, so the bar's right edge sits on the button's right edge. */
+  box-sizing: border-box;
+  width: max-content;
+  min-width: 0;
+  font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+  font-size: 13px;
+}
+
+/* The buttons keep their .files-refresh look (28px square icon buttons), so
+   the bar reads as the same control group that used to live on the row. */
+.files-path-toolbar .files-refresh {
+  flex: 0 0 auto;
+  margin: 0;
 }
 
 /* ================================================================== */

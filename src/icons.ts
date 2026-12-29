@@ -757,6 +757,24 @@ export const FILE_MORE_ACTIONS_ICON_PATH =
   '<circle cx="8" cy="8" r="1.35" fill="currentColor" stroke="none"/>' +
   '<circle cx="12.8" cy="8" r="1.35" fill="currentColor" stroke="none"/>';
 
+/**
+ * Double DOWN chevron: the Files card's More-actions button ('open the toolbar
+ * under this row').
+ *
+ * The SAME geometry as CHEVRON_ALL_DOWN_SVG above - the double down arrow the
+ * conversation list already uses for 'expand all' - but written as path
+ * FRAGMENTS so makeActionButton() can wrap it in the row's shared 16x16 shell
+ * (18px box, 1.4 stroke). CHEVRON_ALL_DOWN_SVG is a finished 12px <svg> with a
+ * 1.6 stroke, so it cannot be dropped into that shell without drawing a
+ * different-weight mark beside the other row icons.
+ *
+ * The glyph points DOWN because the button opens a bar that drops down beneath
+ * the path row.
+ */
+export const FILE_DOUBLE_DOWN_ICON_PATH =
+  '<path d="M4 4l4 4 4-4"/>' +
+  '<path d="M4 9l4 4 4-4"/>';
+
 /* ---- shared row action glyphs ---- */
 
 /**

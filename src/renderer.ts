@@ -37,7 +37,7 @@ import {
 // space nor the Files tab is expanded.
 import { openQuickSearch, isQuickSearchOpen } from './quickSearch';
 import { LOGS_TAB_ID, buildLogView } from './logView';
-import { FILES_TAB_ID, buildFilesView, refreshFiles, highlightFile, setFilesModelName, setFilesChangeDirHandler, setFilesSetDirHandler, setFilesInsertToChatHandler, setFilesCmdOpenHandler, getFilesHighlightedFolder, enterFilesTabSearch, openFileAtPath } from './filesTab';
+import { FILES_TAB_ID, buildFilesView, refreshFiles, highlightFile, setFilesModelName, setFilesChangeDirHandler, setFilesSetDirHandler, setFilesInsertToChatHandler, setFilesCmdOpenHandler, setFilesCmdCloseHandler, setFilesCmdLineOpen, getFilesHighlightedFolder, enterFilesTabSearch, openFileAtPath } from './filesTab';
 import { SESSIONS_TAB_ID, buildSessionsView, setSessionsModelName } from './sessionsTab';
 import { attachHoverTip, textTipRows } from './hoverTip';
 import {
@@ -45,6 +45,8 @@ import {
   closeViewSpace,
   destroyCmdTabs,
   openCmdViewSpace,
+  closeCmdView,
+  onCmdViewStateChange,
   setViewSpaceWorkingDirProvider,
   enterViewSpaceSearch,
   setViewSpaceSearchResultHighlight
@@ -3927,10 +3929,16 @@ function setupRightWorkspace(): void {
   // box; it verifies the typed directory and applies it to the active model.
   setFilesSetDirHandler((p: string) => applyTypedDir(p));
 
-  // Register the handler behind the Files tab's '<<' (Open command line)
-  // button: it reveals the view space directly in command-line mode. The view
-  // space owns the command line, so the Files tab only forwards the request.
+  // Register BOTH halves of the Files tab's command-line TOGGLE: the button
+  // opens the view space in command-line mode, and a second click puts it away
+  // again. The view space owns the command line, so the Files tab only forwards
+  // the requests.
   setFilesCmdOpenHandler(() => openCmdViewSpace());
+  setFilesCmdCloseHandler(() => closeCmdView());
+  // Keep the button's glyph in step with the real state, including when the
+  // command line is closed somewhere else (the view-space header x, its mode
+  // toggle, a working-directory change, or the last terminal tab closing).
+  onCmdViewStateChange((open) => setFilesCmdLineOpen(open));
 
   // Tell the view space where its command line should start. The working
   // directory is per model and is displayed in that model's workspace header,

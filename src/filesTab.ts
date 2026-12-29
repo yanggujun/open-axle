@@ -46,6 +46,7 @@ import {
   FILE_GIT_VIEW_ICON_PATH,
   FILE_DELETE_ICON_PATH,
   FILE_MORE_ACTIONS_ICON_PATH,
+  FILE_DOUBLE_DOWN_ICON_PATH,
   VIEW_ICON_PATHS
 } from './icons';
 import { openFileEditor } from './fileEditor';
@@ -3414,182 +3415,219 @@ async function commitTypedPath(typed: string): Promise<boolean> {
  * .files-card holds a header, a path row (the '...' Change Dir button plus an
  * EDITABLE current-dir box) and a scrollable list.
  */
-// ---- '\u2026' (More actions) popup: Copy / Paste / Delete off the row ----
+// ---- '\u2026' (More actions) button + hover toolbar -----------------------
 //
-// The path row is kept short by moving Copy, Paste and Delete into a small popup
-// opened by the '\u2026' button at its right end - the last thing on the row. The
-// SAME button elements are MOVED into the panel (appendChild re-parents a node),
-// so their click handlers and their enabled/disabled state - driven by
+// The path row is kept short: the ONLY control on it is the '\u2026' (More
+// actions) button at its right end. Every other action of the tab - Refresh,
+// New file, New folder, the git-view toggle, Copy, Paste, Rename and Delete -
+// lives in a toolbar that drops down directly UNDER the path row while the
+// pointer rests on that button (or when it is clicked, which pins the bar open).
+//
+// The SAME button elements are MOVED into the bar (appendChild re-parents a
+// node), so their click handlers and their enabled/disabled state - driven by
 // updateActionButtons - keep working exactly as before, and the Ctrl+C / Ctrl+V
 // shortcuts are untouched. Delete keeps its own confirmation prompt; only its
 // PLACEMENT changed, never what it does.
 
-/** The '\u2026' (More actions) button at the right end of the path row. */
+/** The '\u2026' (More actions) button - the ONLY button left on the path row. */
 let miscButtonEl: HTMLButtonElement | null = null;
 
-/** The single open '\u2026' popup, if any. */
-let miscMenuEl: HTMLElement | null = null;
+// ---- Hover toolbar under the path row ------------------------------------
+//
+// The path row now holds just the path box and the '\u2026' (More actions)
+// button. The buttons that used to sit beside the path box - Refresh, New
+// file, New folder and the git-view toggle - are collected in a toolbar that
+// drops down directly UNDER the path row while the pointer rests on the More
+// actions button (or travels from it onto the toolbar itself).
+//
+// The toolbar shows the SAME button elements the view builds, so
+// updateActionButtons keeps driving their enabled/disabled state exactly as
+// before - nothing about the actions themselves changed, only where they sit.
 
-/** Teardown callbacks for the open popup's dismiss listeners. */
-let miscDismissers: Array<() => void> = [];
+/** The buttons shown in the hover toolbar, in left-to-right order. */
+let toolbarButtons: HTMLButtonElement[] = [];
+
+/** The single open hover toolbar, if any. */
+let pathToolbarEl: HTMLElement | null = null;
+
+/** Teardown callbacks for the open toolbar's dismiss listeners. */
+let pathToolbarDismissers: Array<() => void> = [];
+
+/** Pending 'hide' timer, so the pointer can cross from button to toolbar. */
+let pathToolbarHideTimer: number | null = null;
+
+/** The path row the toolbar drops out of (the anchor for its coordinates). */
+let pathRowEl: HTMLElement | null = null;
 
 /**
- * Close the '\u2026' popup (if open) and detach every dismiss listener.
- * Idempotent, so it is safe to call from the view's dispose() as well.
- *
- * The Copy / Paste / Delete buttons are NOT destroyed: they simply leave the DOM
- * with the panel and are re-appended the next time the popup opens, so the
- * toolbar keeps owning exactly one instance of each and its disabled state
- * stays correct.
+ * True while the toolbar was opened by a CLICK on the More-actions button.
+ * A pinned toolbar does not hide when the pointer leaves it, so it can be used
+ * with the keyboard or a slow pointer; hovering only ever opens it transiently.
  */
-function closeMiscMenu(): void {
-  for (const off of miscDismissers) {
+let pathToolbarPinned = false;
+
+// ---- Hover toolbar under the path row ------------------------------------
+
+/** Cancel a pending hide, so the pointer can travel from the button to the bar. */
+function cancelPathToolbarHide(): void {
+  if (pathToolbarHideTimer !== null) {
+    window.clearTimeout(pathToolbarHideTimer);
+    pathToolbarHideTimer = null;
+  }
+}
+
+/** Hide the toolbar after a short grace period (a hover menu, not a click popup). */
+function schedulePathToolbarHide(): void {
+  // A toolbar opened by a CLICK stays up until something dismisses it, so
+  // leaving the bar with the pointer never closes it behind the user's back.
+  if (pathToolbarPinned) return;
+  cancelPathToolbarHide();
+  pathToolbarHideTimer = window.setTimeout(() => {
+    pathToolbarHideTimer = null;
+    closePathToolbar();
+  }, 220);
+}
+
+/** Close the hover toolbar (if open) and detach every dismiss listener. */
+function closePathToolbar(): void {
+  cancelPathToolbarHide();
+  for (const off of pathToolbarDismissers) {
     try {
       off();
     } catch {
-      // The listener was already removed; nothing to do.
+      // Already removed; nothing to do.
     }
   }
-  miscDismissers = [];
-  if (miscMenuEl) {
-    miscMenuEl.remove();
-    miscMenuEl = null;
+  pathToolbarDismissers = [];
+  pathToolbarPinned = false;
+  if (pathToolbarEl) {
+    pathToolbarEl.remove();
+    pathToolbarEl = null;
   }
 }
 
 /**
- * Open (or toggle shut) the '\u2026' popup holding the Copy, Paste and Delete
- * buttons.
- *
- * The panel is a .files-ctxmenu (absolutely positioned against the card, see
- * workingDir.css) laid out as a single horizontal row, anchored UNDER the '\u2026'
- * button and right-aligned with it so it can never hang off the right edge. All
- * three buttons are re-parented rather than recreated, which is what keeps
- * updateActionButtons useful: it toggles the very elements shown here, so the
- * popup always mirrors the current selection and clipboard availability for
- * LOCAL and REMOTE listings alike. Delete is destructive, so it comes LAST in
- * the group - furthest from the two harmless actions.
+ * Toggle the toolbar from a CLICK on the More-actions button: the first click
+ * pins it open (so it survives the pointer leaving), the second closes it.
  */
-function openMiscMenu(): void {
-  if (!cardEl || !miscButtonEl) return;
+function togglePathToolbar(): void {
+  if (pathToolbarEl) {
+    closePathToolbar();
+    return;
+  }
+  openPathToolbar();
+  pathToolbarPinned = true;
+  cancelPathToolbarHide();
+}
 
-  // Second click on the '\u2026' button toggles the popup shut.
-  if (miscMenuEl) {
-    closeMiscMenu();
+/**
+ * Show the hover toolbar directly UNDER the path row.
+ *
+ * The bar is a single horizontal row of the view's own buttons (Refresh first,
+ * then New file, New folder and the git-view toggle), so every handler and
+ * every enabled/disabled flag set by updateActionButtons keeps working
+ * untouched - the elements are re-parented, never recreated.
+ *
+ * It keeps its CONTENT width (it is deliberately NOT stretched across the row)
+ * and is RIGHT-aligned with the '\u2026' (More actions) button it drops out of:
+ * the bar's right edge sits on the button's right edge, just under the path
+ * row. A bar wider than the available space slides left instead of hanging off
+ * the card.
+ */
+function openPathToolbar(): void {
+  if (!cardEl) return;
+  if (pathToolbarEl) {
+    cancelPathToolbarHide();
     return;
   }
 
   // Only one popup may be open at a time.
   closeFileContextMenu();
 
-  const panel = document.createElement('div');
-  panel.className = 'files-ctxmenu';
-  panel.style.position = 'absolute';
-  panel.style.display = 'flex';
-  panel.style.flexDirection = 'row';
-  panel.style.alignItems = 'center';
-  // NO gap and no breathing room of its own: the buttons are meant to sit
-  // FLUSH side by side. .files-ctxmenu is authored for STACKED text items, so
-  // its padding and min-width would otherwise open a wide gulf between them;
-  // width: max-content shrinks the panel to exactly this small button group.
-  panel.style.gap = '0';
-  panel.style.padding = '2px';
-  panel.style.width = 'max-content';
-  panel.style.minWidth = '0';
-  panel.style.justifyContent = 'flex-start';
+  const bar = document.createElement('div');
+  bar.className = 'files-path-toolbar';
 
-  // appendChild MOVES the existing buttons into the panel: no duplicates, and
-  // every listener plus the .disabled flag set by updateActionButtons survives.
-  // The group holds Copy, Paste, Rename and Delete, the DESTRUCTIVE action LAST
-  // so it is the furthest from the harmless ones. All of them are the very
-  // elements the toolbar owns, which is what keeps updateActionButtons in
-  // charge: it decides when Copy needs a selection, when Paste has something to
-  // paste and when Rename or Delete are allowed. Delete keeps showing its own
-  // confirmation dialog - it is only its PLACEMENT that changed, never its
-  // behaviour. Rename moved here too, so the path row could give its slot to
-  // the git view button.
-  if (actionButtons) {
-    for (const btn of [
-      actionButtons.copyFile,
-      actionButtons.paste,
-      actionButtons.rename,
-      actionButtons.deleteEntry,
-    ]) {
-      // Pin each button to its own icon-sized box: .files-refresh lets a button
-      // grow inside a flex row, which would spread the group apart instead of
-      // keeping it tight. Zero margin drops any per-button spacing as well.
-      btn.style.flex = '0 0 auto';
-      btn.style.margin = '0';
-      panel.appendChild(btn);
-    }
+  for (const btn of toolbarButtons) {
+    btn.style.flex = '0 0 auto';
+    btn.style.margin = '0';
+    bar.appendChild(btn);
   }
 
-  cardEl.appendChild(panel);
-  miscMenuEl = panel;
+  cardEl.appendChild(bar);
+  pathToolbarEl = bar;
 
-  // Anchor the panel under the '\u2026' button, right-aligned and clamped inside
-  // the card. Coordinates are relative to the card because the panel is
-  // absolutely positioned against it.
+  // Anchor under the '\u2026' (More actions) button and RIGHT-ALIGN with it: the
+  // bar keeps its content width (width: max-content in workingDir.css, so no
+  // inline width is written) and its right edge lands on the button's right
+  // edge, which is the row's right edge too. The left offset is derived from
+  // the bar's own measured width, then clamped so a wide bar can never hang off
+  // the card - it slides left instead.
   const rect = cardEl.getBoundingClientRect();
-  const btnRect = miscButtonEl.getBoundingClientRect();
-  const panelW = panel.offsetWidth;
-  const panelH = panel.offsetHeight;
-  let left = btnRect.right - rect.left - panelW;
-  if (left + panelW > rect.width - 4) left = rect.width - panelW - 4;
+  const anchor = miscButtonEl?.getBoundingClientRect() || pathRowEl?.getBoundingClientRect();
+  const barW = bar.offsetWidth;
+  const barH = bar.offsetHeight;
+  let left = anchor ? anchor.right - rect.left - barW : rect.width - barW - 4;
+  if (left + barW > rect.width - 4) left = rect.width - barW - 4;
   if (left < 4) left = 4;
-  let top = btnRect.bottom - rect.top + 4;
-  if (top + panelH > rect.height - 4) top = Math.max(4, rect.height - panelH - 4);
-  panel.style.left = Math.round(left) + 'px';
-  panel.style.top = Math.round(top) + 'px';
+  let top = anchor ? anchor.bottom - rect.top + 4 : 4;
+  if (top + barH > rect.height - 4) top = Math.max(4, rect.height - barH - 4);
+  bar.style.left = Math.round(left) + 'px';
+  bar.style.top = Math.round(top) + 'px';
 
-  // Using Copy or Paste closes the popup again, so the row returns to normal.
-  panel.addEventListener('click', () => closeMiscMenu());
+  // A hover menu: leaving the bar (and the button) hides it again.
+  bar.addEventListener('mouseenter', () => cancelPathToolbarHide());
+  bar.addEventListener('mouseleave', () => schedulePathToolbarHide());
+  // Running one of the actions closes the bar again, so the listing returns
+  // to its normal height.
+  bar.addEventListener('click', () => closePathToolbar());
 
-  // Dismiss on an outside click, Escape, a scroll of the listing, or when the
-  // window is resized or loses focus. Every listener is torn down on close.
-  miscDismissers.push(
+  pathToolbarDismissers.push(
     onCtx(
       document,
       'mousedown',
       (e: Event) => {
         const target = e.target as Node | null;
-        // A click on the panel or on the '\u2026' button itself is not 'outside'
-        // (the button toggles the popup in its own click handler).
-        if (target && (panel.contains(target) || miscButtonEl?.contains(target))) return;
-        closeMiscMenu();
+        if (target && (bar.contains(target) || miscButtonEl?.contains(target))) return;
+        closePathToolbar();
       },
       true
     )
   );
-  miscDismissers.push(
+  pathToolbarDismissers.push(
     onCtx(
       window,
       'keydown',
       (e: Event) => {
         if ((e as KeyboardEvent).key === 'Escape') {
           e.preventDefault();
-          closeMiscMenu();
+          closePathToolbar();
         }
       },
       true
     )
   );
-  miscDismissers.push(onCtx(document, 'scroll', () => closeMiscMenu(), true));
-  miscDismissers.push(onCtx(window, 'resize', () => closeMiscMenu(), false));
-  miscDismissers.push(onCtx(window, 'blur', () => closeMiscMenu(), false));
+  pathToolbarDismissers.push(onCtx(document, 'scroll', () => closePathToolbar(), true));
+  pathToolbarDismissers.push(onCtx(window, 'resize', () => closePathToolbar(), false));
+  pathToolbarDismissers.push(onCtx(window, 'blur', () => closePathToolbar(), false));
 }
 
 /**
- * Handler invoked by the '<<' button that sits LEFT of the Change Dir button.
+ * Handlers behind the command-line button that sits LEFT of the Change Dir one.
  *
- * Registered by src/renderer.ts (setFilesCmdOpenHandler) and does one thing:
- * reveal the view space directly in command-line mode. The button lives in this
- * tab because the working directory it runs in is chosen here, but the view
- * space owns the command line itself - this module only forwards the request
- * and never imports the view space (which would import the files tab back
- * through its own path box).
+ * The button is a TOGGLE: the first click opens the command line, the next one
+ * puts it away again (see toggleCmdLine). Both halves are registered by
+ * src/renderer.ts, which owns the view space: this module only forwards the
+ * request and never imports the view space (which would import the files tab
+ * back through its own path box).
  */
 let cmdOpenHandler: (() => void) | null = null;
+let cmdCloseHandler: (() => void) | null = null;
+
+/** True while the command line the button opened is on screen. */
+let cmdLineOpen = false;
+
+/** The command-line button of the CURRENT view, so its glyph can be repainted. */
+let cmdLineBtn: HTMLButtonElement | null = null;
 
 /**
  * Register the handler behind the '<<' (Open command line) button.
@@ -3602,28 +3640,99 @@ export function setFilesCmdOpenHandler(handler: () => void): void {
   cmdOpenHandler = handler;
 }
 
+/** Register the CLOSE half of the command-line toggle (see toggleCmdLine). */
+export function setFilesCmdCloseHandler(handler: () => void): void {
+  cmdCloseHandler = handler;
+}
+
+/**
+ * Tell the Files tab whether the command line is on screen.
+ *
+ * Called by src/renderer.ts from the view space's state notification, so the
+ * button stays in step even when the command line is closed SOMEWHERE ELSE -
+ * the view-space header's x, its mode toggle, a working-directory change or
+ * the last terminal tab being closed. Passing false puts the '<<' glyph back.
+ */
+export function setFilesCmdLineOpen(open: boolean): void {
+  cmdLineOpen = open;
+  paintCmdLineButton();
+}
+
+/**
+ * Repaint the command-line button for the current state: '<<' while the command
+ * line is closed (a click opens it), '>>' while it is open (a click puts it
+ * away). Everything else about the button - class, size, hover - is untouched.
+ */
+function paintCmdLineButton(): void {
+  const btn = cmdLineBtn;
+  if (!btn) return;
+  btn.innerHTML =
+    '<svg viewBox="0 0 16 16" width="18" height="18" fill="none" ' +
+    'stroke="currentColor" stroke-width="1.4" stroke-linecap="round" ' +
+    'stroke-linejoin="round" aria-hidden="true">' +
+    (cmdLineOpen ? CMD_CLOSE_ICON_PATH : CMD_OPEN_ICON_PATH) +
+    '</svg>';
+  const label = cmdLineOpen
+    ? 'Close the command line'
+    : 'Open the command line in the view space';
+  btn.title = label;
+  btn.setAttribute('aria-label', label);
+  btn.setAttribute('aria-pressed', cmdLineOpen ? 'true' : 'false');
+  btn.classList.toggle('active', cmdLineOpen);
+}
+
+/**
+ * Click handler of the command-line button: open while closed, close while open.
+ *
+ * The state is read from the view space's notification (setFilesCmdLineOpen),
+ * so the button acts on what is actually on screen rather than on a local guess
+ * that would go stale the moment the view space was closed by something else.
+ */
+function toggleCmdLine(): void {
+  if (cmdLineOpen) {
+    if (cmdCloseHandler) {
+      cmdCloseHandler();
+    }
+    return;
+  }
+  if (cmdOpenHandler) {
+    cmdOpenHandler();
+  }
+}
+
 /**
  * The '<<' glyph of the Open command line button: two chevrons pointing left.
  *
  * A PATH FRAGMENT, not a complete <svg>, because the Files tab's buttons (this
  * one and Change Dir next to it) share ONE 18x18 inline shell with a 1.4 stroke
- * and round joins - see FILE_MORE_ACTIONS_ICON_PATH and the buttons built in
- * buildFilesView. Keeping the shell identical is what makes the new button sit
- * flush with the three-dot button it is placed beside.
+ * and round joins - see the buttons built in buildFilesView. Keeping the shell
+ * identical is what makes the new button sit flush with the Change Dir button
+ * (FILE_MORE_ACTIONS_ICON_PATH) it is placed beside.
  */
 const CMD_OPEN_ICON_PATH =
   '<path d="M7.2 3.6 3.6 8l3.6 4.4"/>' +
   '<path d="M11.6 3.6 8 8l3.6 4.4"/>';
 
+/**
+ * The '>>' glyph shown while the command line is OPEN - the exact mirror of
+ * CMD_OPEN_ICON_PATH, so the button reads as a toggle: chevrons pointing OUT
+ * (towards the view space) while the command line is closed, chevrons pointing
+ * BACK while it is open and a click puts it away again.
+ */
+const CMD_CLOSE_ICON_PATH =
+  '<path d="M8.8 3.6 12.4 8l-3.6 4.4"/>' +
+  '<path d="M4.4 3.6 8 8l-3.6 4.4"/>';
+
 export function buildFilesView(ctx: RightTabContext): RightTabInstance {
   const root = document.createElement('div');
   root.className = 'files-card';
 
-  // Remember the card: the '\u2026' (More actions) popup is positioned against
-  // it, so the card is the containing block for that menu. There is no
-  // right-click file menu any more - a selected row carries its own copy / view
-  // / edit buttons. closeFileContextMenu is kept only so the listing teardown
-  // and the dialogs can drop any stale dismissers.
+  // Remember the card: the hover toolbar that drops out of the '\u2026' (More
+  // actions) button is positioned against it, so the card is the containing
+  // block for that bar. There is no right-click file menu any more - a selected
+  // row carries its own copy / view / edit buttons. closeFileContextMenu is
+  // kept only so the listing teardown and the dialogs can drop any stale
+  // dismissers.
   cardEl = root;
 
   const body = document.createElement('div');
@@ -3634,10 +3743,12 @@ export function buildFilesView(ctx: RightTabContext): RightTabInstance {
   // handler (setFilesChangeDirHandler); without one it is a harmless no-op.
   const pathRow = document.createElement('div');
   pathRow.className = 'files-card-pathrow';
+  // Remember the row: the hover toolbar drops out directly underneath it.
+  pathRowEl = pathRow;
 
   const changeDirBtn = document.createElement('button');
   changeDirBtn.className = 'files-change-dir';
-  // Drawn with the SAME inline SVG as the More-actions button (the three-dot
+  // Drawn with an 18x18 inline SVG (the three-dot FILE_MORE_ACTIONS_ICON_PATH
   // glyph) instead of the old '...' text: a text ellipsis rendered at the
   // button's font-size sat small and low beside the neighbouring icons, so it
   // now uses the identical 18x18 SVG box the rest of the row uses. The inline
@@ -3663,28 +3774,23 @@ export function buildFilesView(ctx: RightTabContext): RightTabInstance {
   // differ - and the extra files-cmd-open class exists purely so the stylesheet
   // can target this button on its own if it ever needs to.
   //
-  // The button reveals the view space in COMMAND-LINE mode (the handler is
-  // registered by src/renderer.ts through setFilesCmdOpenHandler). Placing it
-  // here is deliberate: the command line runs in the working directory this row
-  // shows, so the two controls belong side by side.
+  // The button TOGGLES the view space's COMMAND-LINE face: the first click
+  // opens it, the next one puts it away (the handlers are registered by
+  // src/renderer.ts through setFilesCmdOpenHandler / setFilesCmdCloseHandler).
+  // Placing it here is deliberate: the command line runs in the working
+  // directory this row shows, so the two controls belong side by side.
+  //
+  // Its glyph is owned by paintCmdLineButton: '<<' while the command line is
+  // closed, '>>' while it is open, so the icon itself shows what the next click
+  // will do. cmdLineBtn is remembered for that repaint.
   const cmdOpenBtn = document.createElement('button');
   cmdOpenBtn.className = 'files-change-dir files-cmd-open';
   cmdOpenBtn.style.display = 'inline-flex';
   cmdOpenBtn.style.alignItems = 'center';
   cmdOpenBtn.style.justifyContent = 'center';
-  cmdOpenBtn.innerHTML =
-    '<svg viewBox="0 0 16 16" width="18" height="18" fill="none" ' +
-    'stroke="currentColor" stroke-width="1.4" stroke-linecap="round" ' +
-    'stroke-linejoin="round" aria-hidden="true">' +
-    CMD_OPEN_ICON_PATH +
-    '</svg>';
-  cmdOpenBtn.title = 'Open the command line in the view space';
-  cmdOpenBtn.setAttribute('aria-label', 'Open the command line');
-  cmdOpenBtn.addEventListener('click', () => {
-    if (cmdOpenHandler) {
-      cmdOpenHandler();
-    }
-  });
+  cmdLineBtn = cmdOpenBtn;
+  paintCmdLineButton();
+  cmdOpenBtn.addEventListener('click', () => toggleCmdLine());
   pathRow.appendChild(cmdOpenBtn);
 
   pathRow.appendChild(changeDirBtn);
@@ -3722,25 +3828,29 @@ export function buildFilesView(ctx: RightTabContext): RightTabInstance {
   refreshBtn.textContent = '\u21bb';
   refreshBtn.title = 'Reload the listing (F5)';
   refreshBtn.addEventListener('click', () => void loadRoot());
-  // Place the Refresh button on the SAME row as the path box (to the right of
-  // the editable current-dir input), next to the '...' (Change Dir) button,
-  // rather than on a separate line below the path row.
-  pathRow.appendChild(refreshBtn);
+  // Refresh opens the hover toolbar: it is pushed FIRST, so the bar always
+  // reads [refresh] [new file] [new folder] [git view].
+  toolbarButtons = [refreshBtn];
+  // The Refresh button does NOT sit on the path row any more. The row keeps
+  // only the path box and the '\u2026' (More actions) button, and Refresh is the
+  // FIRST entry of the toolbar that drops down when that button is hovered (see
+  // openPathToolbar below). Building the view starts a fresh button list, and
+  // Refresh is pushed first so the bar always opens with it on the left.
 
-  // ---- File actions (right of the Refresh button) ----
+  // ---- File actions (they follow Refresh in the hover toolbar) ----
   //
   // New File / New Folder create entries inside the directory currently shown.
   // There is no text box for them: the name is asked for in an inline modal,
   // because window.prompt() does not exist in Electron. Rename still acts on the
-  // SELECTED row, so it stays disabled until something is selected, while Copy,
-  // Paste and Delete now live in the '…' (More actions) popup at the right end
-  // of the row. All of them reuse the .files-refresh class so they look exactly
-  // like Refresh,
-  // and every one of them works for LOCAL and REMOTE listings alike: the
-  // renderer only builds the path, main does the work (over the cached SSH
+  // SELECTED row, so it stays disabled until something is selected, and Copy /
+  // Paste / Rename / Delete ride at the RIGHT end of the same hover toolbar.
+  // All of them reuse the .files-refresh class so they look exactly like
+  // Refresh, and every one of them works for LOCAL and REMOTE listings alike:
+  // the renderer only builds the path, main does the work (over the cached SSH
   // connection for ssh:// targets).
-  // `mount = false` builds the button WITHOUT adding it to the path row, so it
-  // can be mounted into the '\u2026' (More actions) popup instead. The button is
+  // `mount = false` builds the button WITHOUT pushing it into the automatic
+  // toolbar list, so the caller can place it explicitly (which is how the
+  // selection actions end up AFTER the directory actions). The button is
   // otherwise identical: same class, same icon markup, same click handler.
   const makeActionButton = (
     iconPath: string,
@@ -3767,9 +3877,14 @@ export function buildFilesView(ctx: RightTabContext): RightTabInstance {
       iconPath +
       '</svg>';
     btn.addEventListener('click', () => onClick());
-    // A detached button (mount = false) is mounted by the caller into the
-    // '\u2026' (More actions) popup instead of the path row.
-    if (mount) pathRow.appendChild(btn);
+    // A mounted button does NOT go onto the path row any more: it joins the
+    // hover toolbar that drops down from the '\u2026' (More actions) button,
+    // in creation order, so the bar reads left to right exactly as the row used
+    // to. A detached button (mount = false) is pushed into that same list by
+    // the caller (see toolbarButtons.push below) - which is how the selection
+    // actions keep their place at the RIGHT end of the bar instead of the
+    // middle of the directory actions.
+    if (mount) toolbarButtons.push(btn);
     return btn;
   };
 
@@ -3787,20 +3902,21 @@ export function buildFilesView(ctx: RightTabContext): RightTabInstance {
     () => void createEntry('folder')
   );
 
-  // Copy lives in the '\u2026' (More actions) popup rather than on the path row,
-  // so mount = false keeps it detached; openMiscMenu() mounts the SAME element.
+  // Copy rides in the hover toolbar, at the RIGHT end after the directory
+  // actions, so mount = false keeps it out of the automatic list and the
+  // toolbarButtons.push below places it there explicitly.
   const copyFileBtn = makeActionButton(
     // Two overlapping pages.
     FILE_COPY_ICON_PATH,
     'Copy the selected file or folder',
     () => void copySelectedEntry(),
-    // Lives in the '\u2026' (More actions) popup, not on the path row.
+    // Placed in the toolbar explicitly further down.
     false
   );
 
-  // Paste pairs with Copy inside the '\u2026' (More actions) popup at the right
-  // end of the path row, so it is created detached (mount = false) and mounted
-  // by openMiscMenu(). It creates a copy of what Copy last captured INSIDE the
+  // Paste pairs with Copy at the right end of the hover toolbar, so it is
+  // created detached (mount = false) and pushed there explicitly below. It
+  // creates a copy of what Copy last captured INSIDE the
   // directory on screen, so the same pair of buttons works for every
   // combination: within one folder, across folders, and between a local
   // directory and a server (local -> remote and remote -> local). An existing
@@ -3811,29 +3927,29 @@ export function buildFilesView(ctx: RightTabContext): RightTabInstance {
     FILE_PASTE_ICON_PATH,
     'Paste the copied file or folder here',
     () => void pasteClipboard(),
-    // Lives in the '\u2026' (More actions) popup, not on the path row.
+    // Placed in the toolbar explicitly further down.
     false
   );
 
-  // Rename lives in the '\u2026' (More actions) popup now, next to Copy and
-  // Paste: it acts on the SELECTED entry and only changes its name inside the
-  // directory it already lives in, so the same button renames LOCAL and REMOTE
-  // entries (the copy/delete fallback covers ssh:// targets through the cached
-  // connection as well). Disabled until something is selected
-  // (updateActionButtons). mount = false keeps it detached; openMiscMenu()
-  // mounts the SAME element, so its pencil icon, its handler and the disabled
-  // state are all unchanged. Its former slot on the path row is taken by the
-  // git button below.
+  // Rename rides in the hover toolbar next to Copy and Paste: it acts on the
+  // SELECTED entry and only changes its name inside the directory it already
+  // lives in, so the same button renames LOCAL and REMOTE entries (the
+  // copy/delete fallback covers ssh:// targets through the cached connection as
+  // well). Disabled until something is selected (updateActionButtons).
+  // mount = false keeps it detached; the toolbarButtons.push below places the
+  // SAME element, so its pencil icon, its handler and the disabled state are
+  // all unchanged.
   const renameBtn = makeActionButton(
     // A pencil: the classic rename affordance.
     FILE_RENAME_ICON_PATH,
     'Rename the selected file or folder',
     () => void renameSelectedEntry(),
-    // Lives in the '\u2026' (More actions) popup, not on the path row.
+    // Placed in the toolbar explicitly further down.
     false
   );
 
-  // Git view button: it takes the slot Rename used to occupy on the path row.
+  // Git view button: the LAST of the directory actions in the hover toolbar,
+  // just before the selection actions (Copy / Paste / Rename / Delete).
   // It is a SWITCH - one click swaps the LISTING for the git view of the current
   // directory, another click brings the listing back - and it never changes
   // directory or selection. The view reports the changed files of the repository
@@ -3847,41 +3963,78 @@ export function buildFilesView(ctx: RightTabContext): RightTabInstance {
     () => toggleGitView()
   );
 
-  // Delete also lives in the '\u2026' (More actions) popup now, AFTER Copy,
-  // Paste and Rename, so the path row stops at the git button and the '\u2026'
-  // button. mount = false
-  // keeps it detached; openMiscMenu() mounts the SAME element, so its bin icon,
-  // its deleteSelectedEntry handler and the disabled state updateActionButtons
-  // gives it are all unchanged - including the confirmation prompt it shows.
+  // Delete is the LAST entry of the hover toolbar, AFTER Copy, Paste and
+  // Rename, so the destructive action stays furthest from the harmless ones.
+  // mount = false keeps it detached; the toolbarButtons.push below places the
+  // SAME element, so its bin icon, its deleteSelectedEntry handler and the
+  // disabled state updateActionButtons gives it are all unchanged - including
+  // the confirmation prompt it shows.
   const deleteBtn = makeActionButton(
     // A bin with a lid.
     FILE_DELETE_ICON_PATH,
     'Delete the selected file or folder',
     () => void deleteSelectedEntry(),
-    // Lives in the '\u2026' (More actions) popup, not on the path row.
+    // Placed in the toolbar explicitly further down.
     false
   );
 
   // The More-actions button is the LAST item on the path row - nothing sits to
-  // its right. It opens a popup holding Copy, Paste and Delete, so those three
-  // no longer take space on the row itself. The button is always enabled: the
-  // popup's own buttons carry the enabled/disabled state (updateActionButtons
-  // keeps acting on those very elements, so the popup always reflects the
-  // selection).
+  // its right - and it is the ONLY control left on the row besides the path box.
+  // Hovering it drops the hover toolbar under the row (Refresh, New file, New
+  // folder, git view, Copy, Paste, Rename, Delete); clicking it pins that bar
+  // open and a second click closes it. The button is always enabled: the bar's
+  // own buttons carry the enabled/disabled state (updateActionButtons keeps
+  // acting on those very elements, so the bar always reflects the selection).
   //
   // The icon is BUILT BY makeActionButton, exactly like the New File, New
   // Folder, Copy, Rename and Delete icons, so it inherits the identical 18x18
-  // inline-SVG box and the same flex centring. A text glyph (the ellipsis
-  // character) rendered at the .files-refresh font-size sat noticeably smaller
-  // and rode lower than its neighbours, which is why it is drawn instead: three
-  // filled dots on the 16x16 viewBox, their radius matching the 1.4 stroke
-  // weight of the line icons, spaced evenly so the ellipsis reads as one glyph.
+  // inline-SVG box and the same flex centring. It is a DOUBLE DOWN CHEVRON
+  // (FILE_DOUBLE_DOWN_ICON_PATH) rather than the old three-dot ellipsis: the
+  // button no longer opens a sideways menu, it DROPS A BAR DOWN beneath the
+  // row, and the chevron points that way. The glyph itself is the same
+  // double-down geometry the conversation list uses for 'expand all'.
+  // mount = false is REQUIRED here: the '\u2026' button is the ONE control that
+  // stays ON the path row - it is the handle the hover toolbar drops out of, so
+  // it must NOT be collected into toolbarButtons (a button living inside the bar
+  // it opens could never be hovered, and the row would lose its only button).
   const miscBtn = makeActionButton(
-    FILE_MORE_ACTIONS_ICON_PATH,
-    'More actions: copy, paste and delete',
-    () => openMiscMenu()
+    FILE_DOUBLE_DOWN_ICON_PATH,
+    'More actions',
+    // Clicking PINS the toolbar open (a second click closes it) instead of
+    // swapping to a separate popup: the bar already lists every action, so a
+    // second, shorter menu would only repeat a subset of it.
+    () => togglePathToolbar(),
+    false
   );
+  // Put it back on the path row, after the path box.
+  pathRow.appendChild(miscBtn);
   miscButtonEl = miscBtn;
+
+  // The '\u2026' button is the ONLY control left on the path row, so it also
+  // doubles as the handle for the hover toolbar: pointing at it drops the bar
+  // (Refresh, New file, New folder, git view, Copy, Paste, Rename, Delete)
+  // straight under the row. The bar escapes on a short timer so the pointer can
+  // travel from the button onto the bar itself without it vanishing in between.
+  // Clicking PINS the bar open (a second click closes it), which is what makes
+  // it usable with a slow pointer or the keyboard.
+  miscBtn.addEventListener('mouseenter', () => {
+    openPathToolbar();
+  });
+  miscBtn.addEventListener('mouseleave', () => {
+    schedulePathToolbarHide();
+  });
+  // No click listener here: the click handler passed to makeActionButton above
+  // (togglePathToolbar) already pins or closes the bar, and a second listener
+  // closing it would undo that pin on the very same click.
+
+  // The four selection actions used to be reachable ONLY through the click
+  // popup. They now ride at the right end of the same hover toolbar, after the
+  // directory actions, so every action the Files tab owns is in one strip:
+  //   [refresh] [new file] [new folder] [git view] [copy] [paste] [rename] [delete]
+  // The elements are the very ones updateActionButtons drives, so Copy / Paste /
+  // Rename / Delete keep enabling and disabling exactly as before, and the
+  // destructive Delete stays LAST - furthest from the harmless actions.
+  toolbarButtons.push(copyFileBtn, pasteBtn, renameBtn, deleteBtn);
 
   actionButtons = {
     newFile: newFileBtn,
@@ -4033,10 +4186,18 @@ export function buildFilesView(ctx: RightTabContext): RightTabInstance {
       // Drop any open context menu and its dismiss listeners before teardown,
       // and forget the card element the menu was parented to.
       closeFileContextMenu();
-      // Close the '\u2026' (More actions) popup too and forget the button it was
-      // anchored to: the panel and its dismiss listeners must not outlive the tab.
-      closeMiscMenu();
+      // Forget the '\u2026' (More actions) button the toolbar was anchored to.
       miscButtonEl = null;
+      // Forget the command-line button as well. cmdLineOpen is deliberately
+      // NOT reset: the command line belongs to the view space, which keeps
+      // running after this tab closes, and a rebuilt view repaints from the
+      // live state when it next asks.
+      cmdLineBtn = null;
+      // Drop the hover toolbar and its dismissers too, and forget the elements
+      // its button list and anchoring referred to.
+      closePathToolbar();
+      toolbarButtons = [];
+      pathRowEl = null;
       cardEl = null;
 
       // Stop the background refresh loop and drop every tracked directory and

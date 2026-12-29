@@ -869,6 +869,10 @@ function syncModeUi(): void {
   } else {
     updatePathBox();
   }
+
+  // The Files tab's '<<' button is a toggle, so it must mirror the state even
+  // when the mode flipped from here rather than from that button.
+  notifyCmdState();
 }
 
 /**
@@ -1107,6 +1111,33 @@ export function openCmdViewSpace(): void {
   openCmdTab();
 }
 
+/**
+ * Put the command line away again - the CLOSE half of the Files tab's toggle.
+ *
+ * Prefers the file face when there is a file tab to go back to (nothing is
+ * disposed either way, exactly like the view-space header toggle), and
+ * otherwise hides the area. A running terminal SURVIVES in both cases: its
+ * session is only ended when its own tab is closed, which is the same rule the
+ * header x and closeViewSpace follow.
+ */
+export function closeCmdView(): void {
+  if (!ensureDom()) return;
+  if (!isCmdViewOpen()) return;
+
+  if (lastFileTab()) {
+    setViewMode('file');
+    return;
+  }
+
+  if (rootEl) {
+    rootEl.classList.add('hidden');
+  }
+  if (pathBox) pathBox.exitSearch();
+  updatePathBox();
+  setFileRefreshActive(false);
+  notifyCmdState();
+}
+
 /** The most recently opened FILE tab, if any. */
 function lastFileTab(): ViewTab | undefined {
   for (let i = tabs.length - 1; i >= 0; i -= 1) {
@@ -1178,6 +1209,50 @@ export function isCmdViewOpen(): boolean {
   }
   const active = activeTab();
   return !!active && active.kind === 'cmd';
+}
+
+/* ---- command-line state notifications ---------------------------------- */
+
+/**
+ * Subscribers told whenever the command-line face is shown or hidden.
+ *
+ * The Files tab's '<<' button is a TOGGLE (it opens the command line, then
+ * closes it again), so it has to know whether the command line is up even when
+ * that changed somewhere else: the view-space header's x, the view-space mode
+ * toggle, a working-directory change (which closes the area) or the last
+ * terminal tab being closed. Those all run inside this module, so the
+ * notification is emitted from the few places that change visibility and the
+ * Files tab only has to listen.
+ */
+const cmdStateListeners = new Set<(open: boolean) => void>();
+
+/**
+ * Subscribe to command-line open/closed changes. Returns an unsubscribe
+ * function, and calls the listener once immediately with the current state so a
+ * late subscriber (a rebuilt Files tab) starts in sync.
+ */
+export function onCmdViewStateChange(listener: (open: boolean) => void): () => void {
+  cmdStateListeners.add(listener);
+  try {
+    listener(isCmdViewOpen());
+  } catch {
+    // A listener must never break the reveal it was told about.
+  }
+  return () => {
+    cmdStateListeners.delete(listener);
+  };
+}
+
+/** Tell every subscriber what the command-line state is now. */
+function notifyCmdState(): void {
+  const open = isCmdViewOpen();
+  for (const listener of cmdStateListeners) {
+    try {
+      listener(open);
+    } catch {
+      // Ignore a failing listener: the state itself is already settled.
+    }
+  }
 }
 
 /**
@@ -1377,6 +1452,9 @@ function show(): void {
   // same-mode file to the front (openInViewSpace's early return): the thread is
   // already running, so the call changes nothing.
   setFileRefreshActive(true);
+  // Revealing the area can make a command-line tab the one on screen (a reveal
+  // of an already-open cmd tab), so the Files tab's toggle is told.
+  notifyCmdState();
 }
 
 /**
@@ -1415,6 +1493,10 @@ function hideIfEmpty(): void {
     if (pathBox) pathBox.exitSearch();
     updatePathBox();
   }
+
+  // Collapsing the area, or falling back off the cmd face, changes what the
+  // Files tab's '<<' toggle must show.
+  notifyCmdState();
 }
 
 /**
@@ -2100,6 +2182,10 @@ export function closeViewSpace(): void {
   }
   if (pathBox) pathBox.exitSearch();
   updatePathBox();
+
+  // The area is gone, so the command line is no longer on screen: the Files
+  // tab's '<<' toggle must fall back to its closed appearance.
+  notifyCmdState();
 }
 
 /**
