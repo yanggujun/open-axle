@@ -291,6 +291,18 @@ const axleApi = {
   /** Return all configured LLM models. */
   getModels: (): Promise<ModelConfig[]> => ipcRenderer.invoke('axle:getModels'),
 
+  /**
+   * Open an http(s) URL in the operating system's default browser.
+   *
+   * The renderer is sandboxed and cannot reach the OS, so the request is
+   * forwarded to the MAIN process, which validates the URL again and hands it
+   * to shell.openExternal. Chat messages render plain <a href> links; every
+   * click on one is routed here instead of navigating the app window.
+   * Resolves true when the URL was accepted and passed to the OS.
+   */
+  openExternal: (url: string): Promise<boolean> =>
+    ipcRenderer.invoke('axle:openExternal', url),
+
 
 
   /** Add a new model and persist it to .llm.config. Returns the updated list. */

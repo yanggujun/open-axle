@@ -162,6 +162,12 @@ declare global {
       listModels(baseUrl: string, apiKey: string): Promise<{ ok: boolean; models: string[]; error?: string }>;
       /** Toggle a model's active (open) flag. */
       setModelActive(modelName: string, active: boolean): Promise<boolean>;
+      /**
+       * Open an http(s) URL in the operating system's default browser. Used
+       * for links inside chat messages so a click never navigates the app
+       * window. Only http/https is accepted; anything else is refused.
+       */
+      openExternal(url: string): Promise<boolean>;
 
       talk(text: string, modelName?: string, attachments?: { format: string; content: string }[], prevRespId?: string, messageId?: string): Promise<void>;
       /** Delete one request/response pair, addressed by its message id. */
@@ -1531,6 +1537,41 @@ function buildWorkspace(model: ModelConfig): Workspace {
   const chatLog = document.createElement('div');
   chatLog.className = 'chat-log';
   chatLogWrap.appendChild(chatLog);
+
+  // Links inside chat messages open in the system default browser instead of
+  // navigating the app window.
+  //
+  // ONE delegated listener on the log covers every bubble, including the ones
+  // rendered later from a broadcast, and every link markdown-it emits: a
+  // markdown link, a linkified bare URL, or a `target="_blank"` anchor. The
+  // click is always cancelled locally (the anchor must never start a
+  // navigation in this window) and the URL is handed to the MAIN process,
+  // which validates it again and passes it to shell.openExternal. Only
+  // http/https is forwarded; other schemes (file:, javascript:, custom
+  // handlers) are dropped so a message can never launch an arbitrary handler.
+  chatLog.addEventListener('click', (e: MouseEvent) => {
+    const target = e.target as Element | null;
+    if (!target || typeof target.closest !== 'function') {
+      return;
+    }
+    const anchor = target.closest('a[href]') as HTMLAnchorElement | null;
+    if (!anchor) {
+      return;
+    }
+    let url: URL;
+    try {
+      url = new URL(anchor.getAttribute('href') || '', document.baseURI);
+    } catch {
+      // A relative or malformed href is not something the OS can open.
+      e.preventDefault();
+      return;
+    }
+    e.preventDefault();
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+      return;
+    }
+    void window.axle.openExternal(url.toString());
+  });
 
   // Floating up-arrow button (hidden until a state broadcast arrives).
   const scrollToUserBtn = document.createElement('button');

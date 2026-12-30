@@ -3,7 +3,7 @@
 // session runs on pipes instead of a pty).
 import { CmdSessionManager } from './cmdSession';
 import type { CmdDataEvent } from './common/cmd';
-import { app, BrowserWindow, Menu, ipcMain, dialog, clipboard, ClipboardItem } from 'electron';
+import { app, BrowserWindow, Menu, ipcMain, dialog, clipboard, ClipboardItem, shell } from 'electron';
 import * as fs from 'fs';
 import * as path from 'path';
 import { AxleAgent } from './core/agent';
@@ -116,6 +116,36 @@ function stopAllDirWatchers(): void {
 // One agent per configured LLM model. The key is the model name from .llm.config.
 const agents = new Map<string, AxleAgent>();
 
+/**
+ * Hand a URL to the operating system's default browser.
+ *
+ * Only http(s) URLs are accepted: a chat message can carry any href (file:,
+ * javascript:, a custom scheme), and passing that to shell.openExternal would
+ * launch an arbitrary URL handler. The boolean reports whether the URL was
+ * accepted and handed to the OS.
+ */
+function openExternalUrl(rawUrl: string): boolean {
+  let target: URL;
+  try {
+    target = new URL(String(rawUrl ?? '').trim());
+  } catch {
+    return false;
+  }
+  if (target.protocol !== 'http:' && target.protocol !== 'https:') {
+    return false;
+  }
+  shell.openExternal(target.toString()).catch((error: unknown) => {
+    console.error('[axle] Failed to open the external URL:', error);
+  });
+  return true;
+}
+
+/** Compare two URLs ignoring the query string and the fragment. */
+function samePage(a: string, b: string): boolean {
+  const trim = (value: string): string => value.split('#')[0].split('?')[0];
+  return trim(a) === trim(b);
+}
+
 function createWindow(): void {
   // ---- Custom window chrome ----
   // The OS title bar and the application menu are both removed, so the window
@@ -159,6 +189,28 @@ function createWindow(): void {
       webviewTag: true,
       preload: MAIN_WINDOW_PRELOAD_WEBPACK_ENTRY,
     },
+  });
+
+  // ---- External links open in the system browser ----
+  //
+  // A link inside a chat message must never replace the app UI. Two paths can
+  // navigate the window: `target="_blank"` / window.open (setWindowOpenHandler)
+  // and a plain same-window navigation (will-navigate). Both are intercepted
+  // here: http/https go to the OS default browser, everything else is dropped,
+  // and the app's own entry URL is the ONLY navigation allowed to proceed.
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    if (!samePage(url, MAIN_WINDOW_WEBPACK_ENTRY)) {
+      openExternalUrl(url);
+    }
+    return { action: 'deny' };
+  });
+
+  win.webContents.on('will-navigate', (event, url) => {
+    if (samePage(url, MAIN_WINDOW_WEBPACK_ENTRY)) {
+      return;
+    }
+    event.preventDefault();
+    openExternalUrl(url);
   });
 
   // The chrome differs per platform - traffic lights on macOS, an overlay on
@@ -605,6 +657,16 @@ function httpGetText(
 }
 
 function registerIpc(): void {
+  // ---- External links ----
+  //
+  // A link clicked in the chat window asks HERE to be opened, because the
+  // renderer is sandboxed and cannot reach the operating system. The URL is
+  // validated once more on this side of the IPC boundary: only http(s) is
+  // handed to the OS, anything else is refused.
+  ipcMain.handle('axle:openExternal', (_e, url: string): boolean => {
+    return openExternalUrl(url);
+  });
+
   // ---- Multi-model configuration ----
 
   ipcMain.handle('axle:getModels', (): ModelConfig[] => {
