@@ -59,6 +59,44 @@ export type RemoteTargetResolver = (
 /** POSIX gets a detached process group + real signal delivery. */
 const IS_POSIX = process.platform !== 'win32';
 
+/**
+ * Environment that makes a command COLORIZE its output even though stdout is a
+ * PIPE.
+ *
+ * This runner deliberately uses pipes rather than a pty (see the header), so
+ * every program that follows the usual `isatty(1)` rule switches colour OFF:
+ * `git status` prints plain names, `ls` prints no colours at all and a build's
+ * red errors arrive as unadorned text. xterm.js parses SGR codes perfectly well
+ * - nothing in src/cmdPane.ts has to change - so the only thing missing is the
+ * hint that a terminal is watching.
+ *
+ *   - FORCE_COLOR / CLICOLOR_FORCE are honoured by Node tooling (chalk, jest,
+ *     eslint, npm, tsc) and by many BSD-style tools.
+ *   - GIT_CONFIG_COUNT injects `color.ui=always` into git WITHOUT touching the
+ *     user's own git config, which is what makes `git status`, `git diff` and
+ *     `git log` colourise here. This requires git >= 2.31; older git simply
+ *     ignores the three variables.
+ *   - TERM / COLORTERM advertise the palette xterm.js is configured for, so a
+ *     program that picks 256-colour or truecolor output picks the right one.
+ *
+ * NOTE: GNU `ls` has no environment override - it colours only with
+ * `--color=always` - so a distro alias of `ls --color=auto` still prints plain
+ * text in this pane.
+ */
+function colorEnv(): NodeJS.ProcessEnv {
+  return {
+    TERM: 'xterm-256color',
+    COLORTERM: 'truecolor',
+    // 3 = truecolor, matching the COLORTERM advertised above.
+    FORCE_COLOR: '3',
+    CLICOLOR: '1',
+    CLICOLOR_FORCE: '1',
+    GIT_CONFIG_COUNT: '1',
+    GIT_CONFIG_KEY_0: 'color.ui',
+    GIT_CONFIG_VALUE_0: 'always'
+  };
+}
+
 /** How much output a single command may stream before being cut off. */
 const MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
 
@@ -671,10 +709,11 @@ export class CmdSessionManager {
       id,
       cwd,
       previousCwd: cwd,
+      // colorEnv() forces COLOUR output through the pipe (see its doc comment)
+      // and carries the TERM/COLORTERM this pane's xterm.js is drawn for.
       env: {
         ...process.env,
-        TERM: 'xterm-256color',
-        COLORTERM: 'truecolor'
+        ...colorEnv()
       },
       child: null,
       interrupted: false,
@@ -1269,8 +1308,15 @@ export class CmdSessionManager {
     // Enter the directory, replay this session's exports, then the line itself.
     // Every value is single-quoted so a path with spaces (or a variable whose
     // value contains a quote) cannot break out of the command.
-    const exports = Object.keys(remote.env)
-      .map((name) => 'export ' + name + '=' + shellQuote(remote.env[name]))
+    //
+    // colorEnv() goes UNDERNEATH the session's own exports: the remote shell
+    // does not inherit this machine's environment (forwarding PATH/WINDIR here
+    // would corrupt the host), so the colour hints have to be sent explicitly -
+    // but an `export FORCE_COLOR=0` typed at the prompt must still override
+    // them, exactly as the local half lets it.
+    const remoteVars: Record<string, string> = { ...colorEnv(), ...remote.env } as Record<string, string>;
+    const exports = Object.keys(remoteVars)
+      .map((name) => 'export ' + name + '=' + shellQuote(remoteVars[name]))
       .join('; ');
     let script = 'cd ' + shellQuote(remote.remotePath);
     if (exports) {

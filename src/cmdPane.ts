@@ -146,6 +146,21 @@ function sanitizeLineText(raw: string): string {
   return raw.replace(/[\r\n\t]/g, ' ').replace(/[\u0000-\u001f\u007f]/g, '');
 }
 
+/**
+ * True when xterm's data event carries an ESCAPE SEQUENCE rather than text.
+ *
+ * A terminal delivers every special key as a CSI/SS3 sequence: Delete is
+ * `ESC [ 3 ~`, Ctrl+Left is `ESC [ 1 ; 5 D`, PgUp is `ESC [ 5 ~`, a function
+ * key is `ESC O P`, and so on. sanitizeLineText() strips the leading ESC as a
+ * control character, which silently turns those into the literal ASCII tail
+ * ('[3~', '[1;5D') and types it into the command line. Anything that starts
+ * with ESC and was NOT claimed by the explicit cases in the onData switch is
+ * therefore dropped instead of inserted.
+ */
+function isEscapeSequence(raw: string): boolean {
+  return raw.charCodeAt(0) === 0x1b;
+}
+
 /** Options for opening a command pane inside a view-space panel. */
 export interface CmdPaneOptions {
   /** Element the pane fills (a .view-space-panel). */
@@ -358,9 +373,40 @@ export function openCmdPane(options: CmdPaneOptions): CmdPaneHandle {
    */
   let paintedCaretRow = 0;
 
+  /**
+   * True while the screen cursor sits at the START of its own line.
+   *
+   * Every byte a command prints goes out through this module, so the tail of
+   * the last chunk is what knows where the cursor ended up. The prompt is
+   * painted assuming column 0 - all of the row math above measures from the
+   * start of a row - so a command whose last output (or an interrupt's '^C')
+   * had no trailing newline has to be given one before the prompt is drawn.
+   * Without that the prompt lands mid-row and every later repaint walks up and
+   * erases the wrong rows.
+   */
+  let outputAtLineStart = true;
+
+  /** Strip CSI/SGR escapes so a chunk's VISIBLE tail can be inspected. */
+  const stripEscapes = (raw: string): string => raw.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '');
+
+  /** Record where a chunk left the cursor, ignoring escape-only chunks. */
+  const trackOutputTail = (chunk: string): void => {
+    const visible = stripEscapes(chunk);
+    if (visible === '') {
+      return;
+    }
+    outputAtLineStart = /[\r\n]$/.test(visible);
+  };
+
   const writePrompt = (): void => {
     if (disposed) return;
+    if (!outputAtLineStart) {
+      // The line above ended without a newline (a '^C', a `printf`, a build
+      // log cut short): break it so the prompt starts at column 0.
+      term.write('\r\n');
+    }
     term.write(promptText());
+    outputAtLineStart = false;
     // A fresh prompt starts a fresh line: the cursor now sits on the prompt's
     // own row, whatever the line before it left behind.
     paintedCaretRow = caretCell(promptWidth()).row;
@@ -411,6 +457,7 @@ export function openCmdPane(options: CmdPaneOptions): CmdPaneHandle {
       term.write('\x1b[' + paintedCaretRow + 'A');
     }
     term.write('\r\x1b[J' + promptText() + body);
+    outputAtLineStart = false;
 
     // Row the cursor lands on after that write, measured from the VISIBLE width
     // (prompt included) because the prompt is part of what wraps.
@@ -696,6 +743,7 @@ export function openCmdPane(options: CmdPaneOptions): CmdPaneHandle {
     historyIndex = -1;
     draft = '';
     term.write('\r\n');
+    outputAtLineStart = true;
     // The submitted line is behind us now: the cursor is on a fresh row, so the
     // next repaint must not walk back up over the command that was just run.
     paintedCaretRow = 0;
@@ -755,12 +803,16 @@ export function openCmdPane(options: CmdPaneOptions): CmdPaneHandle {
       case 'data':
         if (event.data) {
           term.write(event.data);
+          // Remember where this chunk left the screen cursor: a chunk that does
+          // not end in a newline means the next prompt must break the line first.
+          trackOutputTail(event.data);
         }
         return;
 
       case 'clear':
         // A `clear` built-in: wipe the screen the way a terminal would.
         term.write('\x1b[2J\x1b[H');
+        outputAtLineStart = true;
         // The cursor is at the top-left now, so there is no painted line above
         // it to walk back up over.
         paintedCaretRow = 0;
@@ -776,6 +828,7 @@ export function openCmdPane(options: CmdPaneOptions): CmdPaneHandle {
       case 'error':
         if (event.message) {
           term.write(RED + event.message + RESET + '\r\n');
+          outputAtLineStart = true;
         }
         return;
 
@@ -804,6 +857,7 @@ export function openCmdPane(options: CmdPaneOptions): CmdPaneHandle {
     if (phase === 'running') {
       if (raw === '\u0003') {
         term.write('^C');
+        outputAtLineStart = false;
         if (sessionId && bridge && typeof bridge.cmdInterrupt === 'function') {
           void bridge.cmdInterrupt(sessionId);
         }
@@ -840,6 +894,19 @@ export function openCmdPane(options: CmdPaneOptions): CmdPaneHandle {
         }
         return;
 
+      case '\u001b[3~': // Delete (FORWARD)
+        // The same rule as Backspace, but the character AFTER the caret goes.
+        // Handled explicitly because an escape the switch does not claim falls
+        // into `default:` below and would type its '[3~' tail into the buffer.
+        if (deleteSelection()) {
+          return;
+        }
+        if (cursor < input.length) {
+          input = input.slice(0, cursor) + input.slice(cursor + 1);
+          redrawLine();
+        }
+        return;
+
       case '\u0003': // Ctrl+C with nothing running: drop the line, new prompt
         term.write('^C\r\n');
         input = '';
@@ -850,6 +917,7 @@ export function openCmdPane(options: CmdPaneOptions): CmdPaneHandle {
         // The dropped line is behind us: the prompt below starts on a fresh row,
         // so there is no painted line above it to walk back up over.
         paintedCaretRow = 0;
+        outputAtLineStart = true;
         writePrompt();
         return;
 
@@ -858,6 +926,7 @@ export function openCmdPane(options: CmdPaneOptions): CmdPaneHandle {
         // The screen is blank and the cursor is at the top-left, so the repaint
         // below draws the line from scratch rather than over the old one.
         paintedCaretRow = 0;
+        outputAtLineStart = true;
         redrawLine();
         return;
 
@@ -953,6 +1022,12 @@ export function openCmdPane(options: CmdPaneOptions): CmdPaneHandle {
       }
 
       default: {
+        // An escape sequence the switch above does not claim (Delete, PgUp,
+        // Ctrl/Alt+arrow, a function key, ...) is NOT text: dropping its ESC
+        // would leave the '[3~'-style tail behind and type that into the line.
+        if (isEscapeSequence(raw)) {
+          return;
+        }
         // Printable text (a keystroke, or a whole paste delivered by the
         // browser's own paste event). Newlines inside a paste become spaces so
         // a multi-line paste can never submit itself.
