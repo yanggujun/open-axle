@@ -28,7 +28,8 @@
  *     tree the way a terminal would, instead of only the shell's child.
  */
 
-import { spawn, type ChildProcess } from 'child_process';
+import type { ChildProcess } from 'child_process';
+import { platformShellFlags, platformSpawn, platformSpawnOptions } from './cmdPlatform';
 import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as os from 'os';
@@ -1177,13 +1178,19 @@ export class CmdSessionManager {
       // exists (see the SHELL_RC_FILES notes above), so aliases, PATH edits and
       // exported variables from ~/.bashrc reach the build exactly as they do in
       // the user's own terminal.
-      child = spawn(shell, shellFlags(shell, line), {
+      // cmd.exe has no '-c' switch: platformShellFlags() supplies '/d /s /c'
+      // on Windows and returns null on POSIX, where shellFlags() is used
+      // unchanged. platformSpawnOptions() is an empty object off Windows, so
+      // the spread below adds nothing there.
+      const args = platformShellFlags(shell, line) || shellFlags(shell, line);
+      child = platformSpawn(shell, args, {
         cwd: session.cwd,
         env: session.env,
         // Detached on POSIX puts the command in its OWN process group, which is
         // what lets interrupt() signal the whole tree with -pid.
         detached: IS_POSIX,
-        stdio: ['pipe', 'pipe', 'pipe']
+        stdio: ['pipe', 'pipe', 'pipe'],
+        ...platformSpawnOptions()
       });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
