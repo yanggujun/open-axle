@@ -1986,6 +1986,21 @@ let pollTimer: number | null = null;
 /** Guard so a slow listing never overlaps the next tick of the loop. */
 let pollInFlight = false;
 
+/**
+ * Render epoch, bumped by {@link clearDirTracking} whenever the listing is
+ * reloaded for a NEW working directory (or torn down).
+ *
+ * Every render and every poll pass captures the epoch when it starts and
+ * compares it again after each await: work that was already in flight when the
+ * working directory changed must be DROPPED instead of painted. An SSH listing
+ * easily outlives the click that switched to a local folder - without this, the
+ * late remote listing was painted over the freshly rendered local one AND
+ * re-registered the remote directory with the poll loop, which then kept
+ * repainting it: the tab looked stuck on the remote folder although the working
+ * directory had really changed.
+ */
+let renderEpoch = 0;
+
 /** Normalize a path for ancestor/descendant comparison (sep + trailing). */
 function normalizeDirPath(dir: string): string {
   return dir.replace(/\\/g, '/').replace(/\/+$/, '');
@@ -2050,6 +2065,13 @@ async function pollExpandedDirs(): Promise<void> {
     return;
   }
 
+  // Capture the epoch of THIS pass: when the working directory changes while a
+  // listing is in flight (clearDirTracking bumps the epoch) the result belongs
+  // to the previous directory and must be dropped instead of repainted - a slow
+  // SSH listing otherwise overwrote the freshly rendered local listing and
+  // re-registered the remote folder with the poll loop.
+  const epoch = renderEpoch;
+
   pollInFlight = true;
   try {
     for (const key of keys) {
@@ -2057,6 +2079,8 @@ async function pollExpandedDirs(): Promise<void> {
       if (!expandedDirs.has(key)) continue;
       const entry = dirRegistry.get(key);
       if (!entry) continue;
+      // A newer working directory superseded this pass: stop immediately.
+      if (epoch !== renderEpoch) return;
 
       let fresh: string | null = null;
       try {
@@ -2079,6 +2103,13 @@ async function pollExpandedDirs(): Promise<void> {
         continue;
       }
 
+      // The working directory may have changed while the listing was in
+      // flight: drop the result instead of repainting the old tree.
+      if (epoch !== renderEpoch) return;
+      // The folder may also have been collapsed (or the tab disposed) in the
+      // meantime, which removed it from the tracking registry.
+      if (!expandedDirs.has(key) || dirRegistry.get(key) !== entry) continue;
+
       if (fresh === null || dirSignatures.get(key) === fresh) continue;
 
       // Contents changed: remember the new signature and repaint in place.
@@ -2090,7 +2121,12 @@ async function pollExpandedDirs(): Promise<void> {
       }
     }
   } finally {
-    pollInFlight = false;
+    // Only release the in-flight flag when this pass still owns the current
+    // epoch: a newer pass started after a working-directory change must not
+    // have its own flag cleared by this (now stale) one.
+    if (epoch === renderEpoch) {
+      pollInFlight = false;
+    }
   }
 }
 
@@ -2120,6 +2156,10 @@ function forgetSubtree(dir: string): void {
  */
 function clearDirTracking(): void {
   stopPolling();
+  // Invalidate every render / poll pass that is already in flight: whatever it
+  // is listing belongs to the OLD working directory and must not be painted
+  // (nor re-registered with the poll loop) after this point.
+  renderEpoch++;
   expandedDirs.clear();
   dirRegistry.clear();
   dirSignatures.clear();
@@ -2467,18 +2507,11 @@ async function renderDir(container: HTMLElement, dir: string): Promise<void> {
     return;
   }
 
-  // Register this directory with the background poll loop so a change on disk
-  // is picked up on the next tick and this exact spot is re-listed in place,
-  // without any per-directory OS watcher.
+  // Capture the epoch of this render: when the working directory changes while
+  // the listing is in flight (clearDirTracking bumps the epoch) this result
+  // belongs to the previous directory and must be dropped instead of painted.
+  const epoch = renderEpoch;
   const trackKey = dirKey('local', dir);
-  dirRegistry.set(trackKey, {
-    container,
-    rerender: () => renderDir(container, dir),
-    kind: 'local',
-    dir,
-  });
-  expandedDirs.add(trackKey);
-  startPolling();
 
   let entries: DirEntry[] = [];
   try {
@@ -2487,6 +2520,23 @@ async function renderDir(container: HTMLElement, dir: string): Promise<void> {
     console.error('[filesTab] listEntries failed for', dir, e);
     entries = [];
   }
+
+  // A newer working directory started while we awaited: drop this listing
+  // BEFORE it can paint anything or re-register the old directory.
+  if (epoch !== renderEpoch) return;
+
+  // Register this directory with the background poll loop so a change on disk
+  // is picked up on the next tick and this exact spot is re-listed in place,
+  // without any per-directory OS watcher. This happens AFTER the staleness
+  // check so a stale render can never re-track the previous directory.
+  dirRegistry.set(trackKey, {
+    container,
+    rerender: () => renderDir(container, dir),
+    kind: 'local',
+    dir,
+  });
+  expandedDirs.add(trackKey);
+  startPolling();
 
   // Cache the signature of what is about to be painted: the poll loop compares
   // each fresh listing against it and only repaints directories that changed.
@@ -2683,14 +2733,25 @@ async function renderRemoteDir(
     return dir;
   }
 
+  // Capture the epoch of this render: an SSH listing is slow enough to outlive
+  // the click that switched to a LOCAL folder, and a late remote result must
+  // never be painted over the freshly rendered local listing nor re-register
+  // the remote folder with the poll loop (which kept the tab stuck on remote).
+  const epoch = renderEpoch;
+
   let result: RemoteDirResult;
   try {
     result = await axle.listRemoteDir(server, dir || undefined, true, currentModelName ?? undefined);
   } catch (e) {
     console.error('[filesTab] listRemoteDir failed for', dir, e);
+    if (epoch !== renderEpoch) return dir;
     hintInto(container, 'Remote listing failed: ' + (e instanceof Error ? e.message : String(e)));
     return dir;
   }
+
+  // A newer working directory started while we awaited: drop this listing
+  // BEFORE it can paint anything or re-register the old remote directory.
+  if (epoch !== renderEpoch) return result.path || dir;
 
   if (result.error) {
     hintInto(container, result.error);
@@ -2703,7 +2764,8 @@ async function renderRemoteDir(
   // Register this remote directory with the SAME background poll loop used for
   // local folders, so ssh:// directories refresh by themselves too (an OS
   // filesystem watcher can never see a remote host). The listing just fetched
-  // is cached as the baseline the loop compares against.
+  // is cached as the baseline the loop compares against. This happens AFTER
+  // the staleness check so a stale render cannot re-track the previous folder.
   const trackKey = dirKey('remote', basePath, server);
   dirRegistry.set(trackKey, {
     container,
@@ -3074,6 +3136,9 @@ async function loadRoot(): Promise<void> {
   }
 
   await renderDir(bodyEl, rootPath);
+  // A newer load started while the listing was being painted: leave the
+  // toolbar state to that newer load.
+  if (token !== loadToken) return;
   updateActionButtons();
 }
 
